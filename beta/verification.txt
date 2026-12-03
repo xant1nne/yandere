@@ -1,0 +1,90 @@
+Проверка beta — 2026-11-28, Europe/Kiev
+
+Итог: офлайн-проверки и нативный parse KV3 в отдельном процессе пройдены;
+рендер в игре ещё не проверен.
+Команда: .\beta\verify.ps1
+Exit code: 0
+Полный локальный вывод: beta/target/research/verification-run.txt
+
+Изоляция
+beta/Cargo.toml содержит собственный [workspace].
+В Cargo.toml, src и loader нет ссылки beta/yandere_world_beta.
+Изменения этой задачи записывались только в beta.
+В worktree уже были изменения и удаления до этой задачи; они сохранены.
+
+Форматирование / компиляция / lint
+cargo fmt --manifest-path beta/Cargo.toml -- --check: PASS
+cargo test --manifest-path beta/Cargo.toml --offline: PASS, 10 tests
+cargo clippy --manifest-path beta/Cargo.toml --offline --all-targets --no-deps -- -D warnings: PASS
+Предупреждение зависимости: vendor/parking_lot_core-0.9.12 использует
+устаревшее std::u32::MAX. Код vendor не менялся.
+
+Покрытие тестов
+Два независимых переключателя записи, coherent mode/color snapshot.
+Отклонение неизвестного режима меню, включая Wireframe=3.
+Отключённый update не требует игры и не ставит hooks.
+Отрицательные, чрезмерные счётчики, reset output buffer.
+Нулевые/переполненные/невалидные адреса и диапазоны.
+Entity-owner filter для base world objects.
+Все три output ranges: fixed, overflow, duplicate.
+Только новые matching-scene примитивы меняют оба material-поля и RGB.
+Сохранение исходного alpha при любой выбранной material slot.
+Проверка обоих callbacks с управляемым original и material-for-mode:
+original вызывается ровно один раз, старый примитив не меняется, три режима
+и выключение проверены целиком от callback до нового примитива.
+Layout KeyValues3=16 bytes, align=8, FormatId=24 bytes.
+Unit-тесты не вызывают реальный CreateMaterial и не устанавливают hooks игры.
+
+Локальные DLL, read-only PE audit
+tier0.dll SHA256:
+0BCD160DFA72D9F97FBF85095D59BAAD18FCA61F20D840E83A5BD9F7635D5C32
+scenesystem.dll SHA256:
+3D73E223E09DA84D507F661316FD2D01C24F85D6403F3D8850DC4AB868103352
+Base slot RVA 0x5E5D90 -> function RVA 0x7D7C0: PASS
+Aggregate slot RVA 0x5E4538 -> function RVA 0x41F30: PASS
+CreateMaterial: уникальная сигнатура, RVA 0x3AF00
+KeyValues3 constructor в tier0: уникальная сигнатура, RVA 0x2150B0
+KeyValues3 destructor в tier0: уникальная сигнатура, RVA 0x21B8A0
+LoadKV3 text: точный экспорт с шестью аргументами, RVA 0x1249E0;
+исполнен в отдельном процессе с настоящим tier0.dll.
+engine2 build global на диске = 0xFFFFFFFF, заполняется во время запуска.
+Офлайн номер сборки не подтверждён; runtime gate требует 14201.
+
+Материалы / ресурсы
+Все три KV3 разбираются Source2Viewer-CLI 21.2 --kv_flatten: PASS
+Все 7 resource references находятся в установленном csgo/pak01_dir.vpk.
+Чистый Rust decoder проекта не поддерживает форматы этих трёх текстур;
+их декодирование и проверку pixel values выполнил официальный CLI.
+default_mask_tga_fde710a5: 1x1 RGBA 255,255,255,255
+default_normal_tga_7be61377: 1x1 RGBA 128,128,128,255
+default_ao_tga_559f1ac6: 1x1 RGBA 255,255,255,255
+В shader feature metadata локального csgo_complex_pc_50_features.vcs
+присутствуют g_flMetalness, g_flModelTintAmount, g_vColorTint,
+F_METALNESS_TEXTURE, F_PAINT_VERTEX_COLORS, F_TRANSLUCENT;
+packed normal использует HemiOctIsoRoughness_RG_B.
+
+Нативная проверка KV3
+cargo run --manifest-path beta/Cargo.toml --offline --example verify_native_kv3
+Plastic: constructor -> LoadKV3 -> destructor PASS.
+Flat: constructor -> LoadKV3 -> destructor PASS.
+Metallic: constructor -> LoadKV3 -> destructor PASS.
+Невалидный KV3: ParseFailed, destructor вызван через RAII; PASS.
+Тест использует src/kv3.rs, тот же backend подключён к CreateMaterial в beta.
+Загружался только tier0 в собственный executable штатным LoadLibraryExW.
+Никакой код не загружался в адресное пространство игры.
+
+Дополнительный разбор ABI
+Дизассемблирование локальных DLL через Capstone/pefile подтвердило:
+tier0 constructor возвращает переданный адрес, header/payload занимают 16 bytes;
+LoadKV3 text имеет 6 аргументов по mangled export;
+CreateMaterial использует rdx=out handle, r8=name, r9=KV3, ещё два stack args;
+aggregate GeneratePrimitives использует rdx=scene object, r8=view, r9=output;
+material поля примитива +0x20/+0x28; mode resolver vtable slot +0x30
+получает scene view layer +0x30.
+Рабочий дизассемблер не загружал игровые DLL как исполняемый код.
+
+Оставшаяся проверка
+В этой сессии процесс cs2 не запущен. src не подключался, loader не запускался.
+Нативное создание трёх engine materials, реальная передача instance tint,
+покрытие геометрии карты, внешний вид, смена карты и shutdown в игре
+остаются непроверенными. Офлайн PASS не доказывает runtime работоспособность.

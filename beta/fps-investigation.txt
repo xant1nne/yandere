@@ -1,0 +1,54 @@
+FPS regression investigation, 2026-11-28
+
+Reference: C:\yandere-rust-backup-20261128-2124
+Second snapshot: C:\yandere-rust-backup-20261128-2132-ambience-blur
+User-reported baseline: about 250 FPS. Not independently benchmarked here.
+
+Compared source hashes against both snapshots. The 21:24 differences were:
+feature Cargo dependency, app integration comment, world-material backend,
+postprocess settings/backend/HLSL/compiled shader, Present postprocess gate,
+and menu controls. The 21:32 source already contains the ambience/blur changes.
+No blanket restore of unrelated settings or shaders was performed.
+
+Evidence from the last Desktop/yandere_log.txt run:
+FPS about 79.8 with beta enabled=false, hooks=false, ready=false.
+Movement diagnostics accumulated 4,122,352 us after 940 CreateMove calls;
+the Present CPU hook was about 104 us, not a complete engine/GPU frame.
+Later FPS dropped to about 3.1, but the frame-count-based diagnostics did not
+print another beta state before exit. Thus that log cannot prove the exact
+material state or GPU bottleneck at the slowest point.
+
+Corrections:
+1. Removed per-draw VirtualQuery/checked process-memory helpers from the native
+   GeneratePrimitives path. Its unsafe precondition is live engine-owned
+   callback objects/output spans, as for the original native method. Startup
+   slot checks and material creation still use checked reads.
+2. MAX_PRIM_RANGE=4096 now limits an individual append, not the global output
+   count/capacity. Frame-wide counters may reach MAX_BUFFER_COUNT=1<<20.
+   A regression test covers a valid append after 4224 existing primitives.
+3. Inactive world material returns before the backend control mutex. An
+   unchanged active Config avoids repeated hook-slot checks each frame.
+4. CreateMove immediately forwards to original while command features are
+   disabled. It does not validate command pointers, read buttons/movement,
+   or acquire settings locks in this state. The enable bit is published by
+   on_frame from the actual combat/movement configuration.
+5. Removed the unconditional per-frame settings write forcing allow_writes.
+6. Material diagnostics run every 2 seconds, including at low FPS, and log
+   grade, blur, command_active, backend errors and primitive counters.
+Build marker: beta-world-v12-fast-draw-idle-command-gate.
+
+Validation:
+11 beta unit tests PASS, including native callback tests and large-count case.
+23 feature unit tests PASS, including the command-feature gate.
+cargo check --workspace PASS.
+beta/verify.ps1 PASS, including clippy and native tier0 parse/destructor.
+Full run output: target/research/verification-fps-fix.txt within beta.
+
+Runtime limit:
+CS2 is not running in this session. These checks do not prove restored 250 FPS
+or correct appearance of materials on a map. Both the new executable and an
+unchanged binary copy of the 21:24 reference are supplied for the same-scene
+comparison; Desktop/yandere_log.txt now distinguishes the new build marker.
+
+Original reference EXE SHA256:
+BAB0E4552F812E028254ED4BE955123F9C8B5236171C7D588ECB91C9F379EADE

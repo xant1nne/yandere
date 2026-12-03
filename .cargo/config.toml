@@ -1,0 +1,6 @@
+# Config: the manual-mapped payload imports the OS-managed dynamic CRT.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=-crt-static", "-C", "link-args=/DYNAMICBASE"]
+
+[term]
+verbose = false

@@ -1,0 +1,17 @@
+# Config block:
+# MAX_SCHEDULED = 16384
+# MAX_DATABASE_KEYS = 65536
+# MAX_DATABASE_DEPTH = 16
+# MAX_DATABASE_BYTES = 16 * 1024 * 1024
+
+[package]
+name = "yandere_lua"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+yandere_config = { workspace = true }
+mlua = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }

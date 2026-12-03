@@ -1,0 +1,10 @@
+[package]
+name = "yandere_core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+yandere_config = { workspace = true }
+parking_lot = { workspace = true }
+windows = { workspace = true }

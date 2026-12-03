@@ -1,0 +1,27 @@
+# Config block: loader is a standalone binary; extra windows features are additive to the
+# workspace dependency so ToolHelp and raw PE structs stay available without editing the root manifest.
+[package]
+name = "yandere_loader"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+autobins = false
+
+# The GUI embeds the release payload and its matching dynamic Rust runtime.
+[[bin]]
+name = "yandere_loader"
+path = "src/bin/yandere_gui.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemServices",
+    "Win32_System_WindowsProgramming",
+] }
+yandere_config = { workspace = true }
+yandere_render = { workspace = true }
+
+[dev-dependencies]
+yandere_core = { workspace = true }
+image = { workspace = true }

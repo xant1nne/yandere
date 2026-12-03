@@ -1,0 +1,15 @@
+[package]
+name = "yandere_feature"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+yandere_config = { workspace = true }
+yandere_core = { workspace = true }
+yandere_resources = { workspace = true }
+yandere_render = { workspace = true }
+parking_lot = { workspace = true }
+yandere_world_beta = { path = "../../beta" }
+serde = { workspace = true }
+serde_json = { workspace = true }

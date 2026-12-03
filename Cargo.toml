@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+exclude = ["beta"]
+members = [
+    "src/config",
+    "src/core",
+    "src/render",
+    "src/feature",
+    "src/resources",
+    "src/lua",
+    "loader",
+    "src/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Leek"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gltf = { version = "1", features = ["import"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+parking_lot = "0.12"
+windows = { version = "0.62", features = [
+    "Media_Control",
+    "Storage_Streams",
+    "Foundation_Collections",
+    "Win32_System_WinRT",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+mlua = { version = "0.12", features = ["luajit52", "vendored", "send"] }
+yandere_config = { path = "src/config" }
+yandere_core = { path = "src/core" }
+yandere_render = { path = "src/render" }
+yandere_feature = { path = "src/feature" }
+yandere_resources = { path = "src/resources" }
+yandere_lua = { path = "src/lua" }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[patch.crates-io]
+# The manual-mapped payload uses OS-managed FLS rather than compiler TLS.
+parking_lot = { path = "vendor/parking_lot-0.12.5" }
+parking_lot_core = { path = "vendor/parking_lot_core-0.9.12" }

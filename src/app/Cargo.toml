@@ -1,0 +1,17 @@
+[package]
+name = "yandere"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+name = "yandere"
+crate-type = ["cdylib"]
+
+[dependencies]
+yandere_config = { workspace = true }
+yandere_core = { workspace = true }
+yandere_render = { workspace = true }
+yandere_feature = { workspace = true }
+yandere_lua = { workspace = true }
+parking_lot = { workspace = true }

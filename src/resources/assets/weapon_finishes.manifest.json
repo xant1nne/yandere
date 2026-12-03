@@ -1,0 +1,1976 @@
+[
+  {
+    "id": 62,
+    "name": "cu_spring_nova",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_spring_nova.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/spring_nova_psd_d111b6c5.vtex"
+  },
+  {
+    "id": 125,
+    "name": "cu_xray_p250",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xray_p250.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/xray_p250_psd_9df2b045.vtex"
+  },
+  {
+    "id": 154,
+    "name": "cu_broken_path_famas",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_broken_path_famas.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/broken_path_famas_psd_4e004d59.vtex"
+  },
+  {
+    "id": 155,
+    "name": "cu_bullet_rain_m4a1",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bullet_rain_m4a1.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/bullet_rain_m4_psd_fe634e01.vtex"
+  },
+  {
+    "id": 156,
+    "name": "cu_catskulls_p90",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_catskulls_p90.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/catskulls_psd_b2ea519d.vtex"
+  },
+  {
+    "id": 158,
+    "name": "cu_walnut_nova",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_walnut_nova.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/walnut_nova_psd_3800a052.vtex"
+  },
+  {
+    "id": 180,
+    "name": "cu_fireserpent_ak47_bravo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fireserpent_ak47_bravo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/fireserpent_ak47_psd_dca9103c.vtex"
+  },
+  {
+    "id": 181,
+    "name": "cu_favela_awp",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_favela_awp.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/favela_awp_psd_2ebbcc9f.vtex"
+  },
+  {
+    "id": 182,
+    "name": "cu_dragon_p90_bravo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_dragon_p90_bravo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/dragon_p90_psd_884b2356.vtex"
+  },
+  {
+    "id": 190,
+    "name": "cu_season_elites_bravo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_season_elites_bravo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/season_elites_psd_a20355b4.vtex"
+  },
+  {
+    "id": 215,
+    "name": "cu_xray_m4",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xray_m4.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/xray_m4_tga_47abe396.vtex"
+  },
+  {
+    "id": 222,
+    "name": "cu_shark",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_shark.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/bloodinthewater_ssg08_psd_807c76be.vtex"
+  },
+  {
+    "id": 255,
+    "name": "cu_m4_asimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4_asimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/zone9_m4_tga_4d4858a6.vtex"
+  },
+  {
+    "id": 256,
+    "name": "cu_sawedoff_octopump",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_octopump.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/octopump_tga_a2cc3643.vtex"
+  },
+  {
+    "id": 257,
+    "name": "cu_m4a1-s_elegant",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1-s_elegant.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1-s_ct_elegant_update_tga_1e3e99af.vtex"
+  },
+  {
+    "id": 258,
+    "name": "cu_p250_refined",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_refined.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_orange_gun_refined_tga_978edd81.vtex"
+  },
+  {
+    "id": 259,
+    "name": "cu_awp_cobra",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_cobra.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/elegantredawpend_tga_16433627.vtex"
+  },
+  {
+    "id": 263,
+    "name": "cu_skull_nova",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_skull_nova.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_skull_16_tga_c153221e.vtex"
+  },
+  {
+    "id": 279,
+    "name": "cu_awp_asimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_asimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/zone9_awp_tga_4704fba9.vtex"
+  },
+  {
+    "id": 280,
+    "name": "cu_aug_chameleonaire",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_chameleonaire.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/chameleonaire_tga_29f1b37f.vtex"
+  },
+  {
+    "id": 281,
+    "name": "cu_ump_corporal",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump_corporal.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/corporal_ump-45_tga_b3e5725e.vtex"
+  },
+  {
+    "id": 282,
+    "name": "cu_ak47_cobra",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_cobra.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/elegantredv1_1_tga_515b3d45.vtex"
+  },
+  {
+    "id": 283,
+    "name": "cu_p90_trigon",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_trigon.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/faceit_p90_tga_20cc62fb.vtex"
+  },
+  {
+    "id": 284,
+    "name": "cu_mac10_redhot",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_redhot.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac-10_redhot_psd_342ca38b.vtex"
+  },
+  {
+    "id": 286,
+    "name": "cu_nova_antique",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_antique.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_antique_tga_837a9dfa.vtex"
+  },
+  {
+    "id": 290,
+    "name": "cu_usp_elegant",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_elegant.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp-s_ct_elegant_update_tga_742e05a9.vtex"
+  },
+  {
+    "id": 291,
+    "name": "cu_mag7_heaven",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_heaven.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m2_psd_222d1e29.vtex"
+  },
+  {
+    "id": 300,
+    "name": "cu_pinstripe_ak47",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_pinstripe_ak47.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/pinstripe_ak47_psd_a386e156.vtex"
+  },
+  {
+    "id": 302,
+    "name": "cu_ak47_rubber",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_rubber.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/rubber_ak47_tga_4435c442.vtex"
+  },
+  {
+    "id": 303,
+    "name": "cu_tec9_asiimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_asiimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/asiimov_tec09_tga_b90fea1e.vtex"
+  },
+  {
+    "id": 305,
+    "name": "cu_aug_progressiv",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_progressiv.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/progressiv_aug_tga_161b3442.vtex"
+  },
+  {
+    "id": 306,
+    "name": "cu_bizon_antique",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_antique.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/antique_bizon_tga_f2620404.vtex"
+  },
+  {
+    "id": 307,
+    "name": "cu_retribution",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_retribution.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/retribution_beretta_tga_a8159c68.vtex"
+  },
+  {
+    "id": 309,
+    "name": "cu_m4a1_howling",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1_howling.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/howling_m4a1_psd_bc1585da.vtex"
+  },
+  {
+    "id": 310,
+    "name": "cu_mac10_decay",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_decay.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/decay_mac10_psd_842a0f45.vtex"
+  },
+  {
+    "id": 311,
+    "name": "cu_p90_scorpius",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_scorpius.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/scorpius_reborn_p90_tga_c7cc31ab.vtex"
+  },
+  {
+    "id": 312,
+    "name": "cu_scar_cyrex",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_scar_cyrex.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cyrex_scar_tga_d7b17cb7.vtex"
+  },
+  {
+    "id": 313,
+    "name": "cu_usp_spitfire",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_spitfire.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/spitfire_usp_tga_5bf9ff06.vtex"
+  },
+  {
+    "id": 314,
+    "name": "cu_xm1014_heaven_guard",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_heaven_guard.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/heaven_guard_xm1014_tga_cfb6f625.vtex"
+  },
+  {
+    "id": 316,
+    "name": "cu_panther_ak47",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_panther_ak47.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/panther_ak47_psd_937ade5c.vtex"
+  },
+  {
+    "id": 317,
+    "name": "cu_bratatat_negev",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bratatat_negev.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/bratatat_negev_psd_4d896dcd.vtex"
+  },
+  {
+    "id": 318,
+    "name": "cu_usp_sandpapered",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_sandpapered.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/usp-s_sandpapered_psd_a2650d43.vtex"
+  },
+  {
+    "id": 321,
+    "name": "cu_m4a1-s_silence",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1-s_silence.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/m4a1-s_silence_psd_d2756235.vtex"
+  },
+  {
+    "id": 336,
+    "name": "cu_titanstorm",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_titanstorm.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_titanstorm_tga_d8a8233e.vtex"
+  },
+  {
+    "id": 337,
+    "name": "cu_korupt",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_korupt.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_korupt_psd_72ca0d23.vtex"
+  },
+  {
+    "id": 339,
+    "name": "cu_kaiman",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_kaiman.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_kaiman_tga_3b0b5856.vtex"
+  },
+  {
+    "id": 340,
+    "name": "cu_well_traveled_ak47",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_well_traveled_ak47.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/well_traveled_psd_eb4f034.vtex"
+  },
+  {
+    "id": 341,
+    "name": "cu_green_leather_ak47",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_green_leather_ak47.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/green_leather_psd_73b39e2a.vtex"
+  },
+  {
+    "id": 342,
+    "name": "cu_brown_leather_p90",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_brown_leather_p90.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/brown_leather_p90_psd_5508c9dd.vtex"
+  },
+  {
+    "id": 343,
+    "name": "cu_luggage_mac10",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_luggage_mac10.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/luggage_mac10_psd_152963bd.vtex"
+  },
+  {
+    "id": 344,
+    "name": "cu_medieval_dragon_awp",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_medieval_dragon_awp.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/dragon_awp_psd_c32b3005.vtex"
+  },
+  {
+    "id": 345,
+    "name": "cu_green_leather_sawedoff",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_green_leather_sawedoff.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/green_leather_sawedoff_psd_721aa922.vtex"
+  },
+  {
+    "id": 346,
+    "name": "cu_luggage_p2000",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_luggage_p2000.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/leather_p2000_psd_5c7cb692.vtex"
+  },
+  {
+    "id": 348,
+    "name": "cu_leather_xm1014",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_leather_xm1014.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/leather_xm1014_psd_17135b71.vtex"
+  },
+  {
+    "id": 349,
+    "name": "cu_bizon-osiris",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon-osiris.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/osiris_tga_b005dd1b.vtex"
+  },
+  {
+    "id": 350,
+    "name": "cu_c75a-tiger",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_c75a-tiger.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cz-75-tiger_psd_5f6c2701.vtex"
+  },
+  {
+    "id": 351,
+    "name": "cu_deagle_aureus",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_deagle_aureus.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/deagle_aureus_psd_e2fa6bd2.vtex"
+  },
+  {
+    "id": 353,
+    "name": "cu_glock-liquescent",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock-liquescent.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/liquescent_tga_b08dd6d4.vtex"
+  },
+  {
+    "id": 354,
+    "name": "cu_mp7-commander",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7-commander.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7-commander_psd_bb3b13e.vtex"
+  },
+  {
+    "id": 355,
+    "name": "cu_negev_titanstorm",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_titanstorm.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mach_negev_titanstorm_psd_9aa2c6ae.vtex"
+  },
+  {
+    "id": 356,
+    "name": "cu_nova_koi",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_koi.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_koi_tga_c02e825c.vtex"
+  },
+  {
+    "id": 357,
+    "name": "cu_p2000_ivory",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_ivory.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_ivory_tga_9636f60f.vtex"
+  },
+  {
+    "id": 359,
+    "name": "cu_p90-asiimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90-asiimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/zone9_p90_tga_cbd9ab48.vtex"
+  },
+  {
+    "id": 360,
+    "name": "cu_m4a1s_cyrex",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_cyrex.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1_cyrex_psd_c07bf908.vtex"
+  },
+  {
+    "id": 363,
+    "name": "cu_luggage_sg553",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_luggage_sg553.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/luggage_sg553_psd_e46402f1.vtex"
+  },
+  {
+    "id": 364,
+    "name": "cu_luggage_usp-s",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_luggage_usp-s.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/luggage_usp-s_psd_dac1d657.vtex"
+  },
+  {
+    "id": 379,
+    "name": "cu_cerbrus_galil",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cerbrus_galil.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/cerbrus_galil_psd_899c7401.vtex"
+  },
+  {
+    "id": 380,
+    "name": "cu_tribute_ak47",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tribute_ak47.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tribute_ak47_psd_7182608a.vtex"
+  },
+  {
+    "id": 384,
+    "name": "cu_m4a4_griffin",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_griffin.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_griffin_psd_6c24b269.vtex"
+  },
+  {
+    "id": 386,
+    "name": "cu_mp9_chevron",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_chevron.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_chevron_tga_caec96ed.vtex"
+  },
+  {
+    "id": 387,
+    "name": "cu_fiveseven_urban_hazard",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_urban_hazard.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_urban_hazard_tga_e7e56a3f.vtex"
+  },
+  {
+    "id": 389,
+    "name": "cu_p2000_fire_elemental",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_fire_elemental.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_fire_tga_4ed9b145.vtex"
+  },
+  {
+    "id": 391,
+    "name": "cu_scar20_intervention",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_scar20_intervention.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/scar20_intervention_tga_749e40f8.vtex"
+  },
+  {
+    "id": 393,
+    "name": "cu_xm1014_caritas",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_caritas.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/xm1014_caritas_tga_1690ec46.vtex"
+  },
+  {
+    "id": 396,
+    "name": "cu_elites_urbanstorm",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_elites_urbanstorm.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/eliteurbanstorm_tga_2ed32d9d.vtex"
+  },
+  {
+    "id": 398,
+    "name": "cu_galil_abrasion",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_abrasion.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_abrasion_tga_69e27e.vtex"
+  },
+  {
+    "id": 400,
+    "name": "cu_m4a4_ancestral",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_ancestral.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_ancestral_tga_44ce85f3.vtex"
+  },
+  {
+    "id": 401,
+    "name": "cu_m249_sektor",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m249_sektor.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m249_sektor_psd_9ffae2c7.vtex"
+  },
+  {
+    "id": 403,
+    "name": "cu_mp9_deadly_poison",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_deadly_poison.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_deadly_poison_tga_a49aad.vtex"
+  },
+  {
+    "id": 404,
+    "name": "cu_p250_mandala",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_mandala.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_mandala_tga_83af5ec9.vtex"
+  },
+  {
+    "id": 405,
+    "name": "cu_sawedoff_deva",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_deva.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_deva_psd_b7614ca6.vtex"
+  },
+  {
+    "id": 422,
+    "name": "cu_ak47_mastery",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_mastery.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_mastery_tga_f06de145.vtex"
+  },
+  {
+    "id": 427,
+    "name": "cu_fiveseven_banana",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_banana.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_banana_tga_65e5d3f3.vtex"
+  },
+  {
+    "id": 428,
+    "name": "cu_galil_eco",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_eco.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_eco_tga_6ffb0bfb.vtex"
+  },
+  {
+    "id": 430,
+    "name": "cu_m4a1_hyper_beast",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1_hyper_beast.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4_hyper_beast_tga_3dc4cb26.vtex"
+  },
+  {
+    "id": 431,
+    "name": "cu_mag7_redhot",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_redhot.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_redhot_v2_psd_9e2c3b73.vtex"
+  },
+  {
+    "id": 433,
+    "name": "cu_mac10_neonrider",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_neonrider.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_neonrider_psd_ec089576.vtex"
+  },
+  {
+    "id": 434,
+    "name": "cu_sawedoff_origami",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_origami.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ori_sawed_psd_93575e2a.vtex"
+  },
+  {
+    "id": 435,
+    "name": "cu_cz75_precision",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cz75_precision.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/precision_cz75_tga_b96ba98f.vtex"
+  },
+  {
+    "id": 438,
+    "name": "cu_chronos_g3sg1",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_chronos_g3sg1.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/chronos_g3sg1_psd_3a10bf44.vtex"
+  },
+  {
+    "id": 449,
+    "name": "cu_poseidon",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_poseidon.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/poseidon_m4_psd_c2354cdc.vtex"
+  },
+  {
+    "id": 455,
+    "name": "cu_anime_aug",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_anime_aug.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/anime_aug_psd_2c5b3106.vtex"
+  },
+  {
+    "id": 474,
+    "name": "cu_ak47_courage_alt",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_courage_alt.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_courage_tga_8d0ab285.vtex"
+  },
+  {
+    "id": 475,
+    "name": "cu_awp_hyper_beast",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_hyper_beast.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_hyper_beast_tga_ab5fb9eb.vtex"
+  },
+  {
+    "id": 476,
+    "name": "cu_cz75a_chastizer",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cz75a_chastizer.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cz75a_chastizer_tga_427a4955.vtex"
+  },
+  {
+    "id": 478,
+    "name": "cu_galilar_particles",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galilar_particles.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/particles_tga_45896ab4.vtex"
+  },
+  {
+    "id": 480,
+    "name": "cu_m4a4_evil_daimyo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_evil_daimyo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/daimyo_evil_greyred_tga_2d957e7d.vtex"
+  },
+  {
+    "id": 481,
+    "name": "cu_mp7_nemsis",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_nemsis.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nemesis_mp7_tga_14a5bac9.vtex"
+  },
+  {
+    "id": 483,
+    "name": "cu_negev_annihilator",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_annihilator.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_annihilator_tga_b9a78d8d.vtex"
+  },
+  {
+    "id": 484,
+    "name": "cu_nova_ranger",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_ranger.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_ranger_tga_ebd8cbb2.vtex"
+  },
+  {
+    "id": 486,
+    "name": "cu_p90_mastery",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_mastery.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p90_mastery_tga_ede3bd3a.vtex"
+  },
+  {
+    "id": 487,
+    "name": "cu_sg553_cyrex",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_cyrex.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg_cyrex_tga_f9c7ca12.vtex"
+  },
+  {
+    "id": 488,
+    "name": "cu_ump45_uproar",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump45_uproar.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump45_uproar_tga_3cc322d4.vtex"
+  },
+  {
+    "id": 489,
+    "name": "cu_usp_progressiv",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_progressiv.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usps_progressiv_tga_30617742.vtex"
+  },
+  {
+    "id": 490,
+    "name": "cu_ak47_winter_sport",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_winter_sport.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_winter_sport_psd_69989563.vtex"
+  },
+  {
+    "id": 491,
+    "name": "cu_dualberretta_dragons",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_dualberretta_dragons.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/dualberretta_dragons_tga_3c1ac1ab.vtex"
+  },
+  {
+    "id": 492,
+    "name": "cu_famas_lenta",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_famas_lenta.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/famas_lenta_tga_15798427.vtex"
+  },
+  {
+    "id": 498,
+    "name": "cu_mac10_alekhya_duo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_alekhya_duo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_alekhya_duo_psd_69b0c2ae.vtex"
+  },
+  {
+    "id": 499,
+    "name": "cu_mag7_myrcene",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_myrcene.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_myrcene_psd_10447232.vtex"
+  },
+  {
+    "id": 500,
+    "name": "cu_mp7_classified",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_classified.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7_classified_tga_8e55a0b8.vtex"
+  },
+  {
+    "id": 503,
+    "name": "cu_ssg08_technicality",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_technicality.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_technicality_tga_f95597dc.vtex"
+  },
+  {
+    "id": 504,
+    "name": "cu_usp_kill_confirmed",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_kill_confirmed.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_kill_confirmed_tga_d5d60230.vtex"
+  },
+  {
+    "id": 506,
+    "name": "cu_ak47_point_disarray",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_point_disarray.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_point_disarray_tga_94f6d095.vtex"
+  },
+  {
+    "id": 508,
+    "name": "cu_bizon_noxious",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_noxious.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_noxious_tga_9110b8b2.vtex"
+  },
+  {
+    "id": 510,
+    "name": "cu_fiveseven_retrobution",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_retrobution.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_retrobution_tga_8ebcb7ee.vtex"
+  },
+  {
+    "id": 511,
+    "name": "cu_g3sg1_executioner",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_g3sg1_executioner.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/g3sg1_executioner_tga_d91665b0.vtex"
+  },
+  {
+    "id": 514,
+    "name": "cu_negev_impact",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_impact.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_impact_tga_1973d03b.vtex"
+  },
+  {
+    "id": 516,
+    "name": "cu_p90_shapewood",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_shapewood.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p90_shapewood_tga_b551f386.vtex"
+  },
+  {
+    "id": 520,
+    "name": "cu_tec9_avalanche",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_avalanche.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tec9_avalanche_tga_813624ee.vtex"
+  },
+  {
+    "id": 525,
+    "name": "cu_awp_mastery",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_mastery.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_mastery_tga_2412ea95.vtex"
+  },
+  {
+    "id": 526,
+    "name": "cu_bizon_citizen",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_citizen.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_citizen_tga_f96739db.vtex"
+  },
+  {
+    "id": 530,
+    "name": "cu_fiveseven_augmented",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_augmented.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_augmented_tga_3c69da4.vtex"
+  },
+  {
+    "id": 537,
+    "name": "cu_nova_hyperbeast",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_hyperbeast.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_hyperbeast_tga_93249599.vtex"
+  },
+  {
+    "id": 538,
+    "name": "cu_ssg08_necropos",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_necropos.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_necropos_tga_1b9207ec.vtex"
+  },
+  {
+    "id": 541,
+    "name": "cu_aug_swallows",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_swallows.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/aug_swallows_tga_582d2108.vtex"
+  },
+  {
+    "id": 547,
+    "name": "cu_m249_spectre",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m249_spectre.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m249_spectre_tga_5ea3c449.vtex"
+  },
+  {
+    "id": 548,
+    "name": "cu_m4a1s_soultaker",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_soultaker.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_soultaker_psd_78f9dae5.vtex"
+  },
+  {
+    "id": 551,
+    "name": "cu_p250_asiimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_asiimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_asiimov_tga_97ab6c7d.vtex"
+  },
+  {
+    "id": 553,
+    "name": "cu_sg553_atlas",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_atlas.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_atlas_tga_8e439669.vtex"
+  },
+  {
+    "id": 556,
+    "name": "cu_ump45_primalsaber",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump45_primalsaber.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump45_primalsaber_tga_1d2223f9.vtex"
+  },
+  {
+    "id": 557,
+    "name": "cu_xm1014_spectrum",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_spectrum.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/xm1014_spectrum_tga_22fe5665.vtex"
+  },
+  {
+    "id": 558,
+    "name": "cu_bayonet_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bayonet_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/bayonet_lore_psd_1fa74bd9.vtex"
+  },
+  {
+    "id": 559,
+    "name": "cu_flip_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_flip_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/flip_lore_psd_b5c0140e.vtex"
+  },
+  {
+    "id": 560,
+    "name": "cu_gut_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_gut_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/gut_lore_psd_81bab364.vtex"
+  },
+  {
+    "id": 561,
+    "name": "cu_karam_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_karam_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/karam_lore_psd_1f0bc8a6.vtex"
+  },
+  {
+    "id": 562,
+    "name": "cu_m9_bay_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m9_bay_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/m9_bay_lore_psd_959976e6.vtex"
+  },
+  {
+    "id": 585,
+    "name": "cu_five_seven_daimyo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_five_seven_daimyo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/five_seven_daimyo_majestic_nose8c_srgb_3_tga_4e0063db.vtex"
+  },
+  {
+    "id": 586,
+    "name": "cu_glock_wasteland_rebel",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_wasteland_rebel.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_wasteland_rebel_tga_c70b64a.vtex"
+  },
+  {
+    "id": 588,
+    "name": "cu_m4a4_desolate_space",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_desolate_space.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_desolatespace2_tga_eb1445d6.vtex"
+  },
+  {
+    "id": 595,
+    "name": "cu_r8_cybersport",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_r8_cybersport.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/revolver_cybersport_tga_9c20e94.vtex"
+  },
+  {
+    "id": 596,
+    "name": "cu_sawed_off_lime",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawed_off_lime.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawed_off_lime_tga_67f5360b.vtex"
+  },
+  {
+    "id": 600,
+    "name": "cu_ak47_anarchy",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_anarchy.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/anarchy_ak47_tga_d15e7870.vtex"
+  },
+  {
+    "id": 607,
+    "name": "cu_glock18_weasel",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock18_weasel.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock18_weasel1j_tga_b2d63981.vtex"
+  },
+  {
+    "id": 608,
+    "name": "cu_mag7_tribal",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_tribal.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_tribal03_tga_7c3f39f5.vtex"
+  },
+  {
+    "id": 609,
+    "name": "cu_mp9_narcis",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_narcis.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_narcis_tga_b57c0bb8.vtex"
+  },
+  {
+    "id": 611,
+    "name": "cu_p90_grimm",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_grimm.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p90_grimm_tga_10595bf5.vtex"
+  },
+  {
+    "id": 613,
+    "name": "cu_sg556_triarch",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg556_triarch.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_triarch_tga_ef6594e1.vtex"
+  },
+  {
+    "id": 615,
+    "name": "cu_ump45_metritera",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump45_metritera.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump_metritera_tga_c0775f6a.vtex"
+  },
+  {
+    "id": 620,
+    "name": "cu_purple_huntsman",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_purple_huntsman.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/knife_tactical_purple_psd_3732ffd2.vtex"
+  },
+  {
+    "id": 624,
+    "name": "cu_ssg08_dragonfire_scope",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_dragonfire_scope.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_dragonfire_tga_48503bb4.vtex"
+  },
+  {
+    "id": 629,
+    "name": "cu_galil_ar-camo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_ar-camo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_ar_camo_tga_3b33133c.vtex"
+  },
+  {
+    "id": 631,
+    "name": "cu_m4a1_flashback",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1_flashback.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1_flashback_tga_d24cc0a4.vtex"
+  },
+  {
+    "id": 637,
+    "name": "cu_usp_cyrex",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_cyrex.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_cyrex_tga_78bbeb9a.vtex"
+  },
+  {
+    "id": 638,
+    "name": "cu_wp_sawedoff",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_wp_sawedoff.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawed_off_wasteland_princess_tga_4eec7868.vtex"
+  },
+  {
+    "id": 640,
+    "name": "cu_awp_psychopath",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_psychopath.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_psychopath_tga_a2633db8.vtex"
+  },
+  {
+    "id": 642,
+    "name": "cu_blueprint_scar",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_blueprint_scar.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/blueprint_scar_tga_b657eee1.vtex"
+  },
+  {
+    "id": 645,
+    "name": "cu_desert_eagle_corroden",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_desert_eagle_corroden.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/desert_eagle_corroden_tga_4cebf184.vtex"
+  },
+  {
+    "id": 646,
+    "name": "cu_fiveseven_vein",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_vein.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_vein_tga_79747915.vtex"
+  },
+  {
+    "id": 653,
+    "name": "cu_usps_noir",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usps_noir.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usps_noir_tga_1d04ac58.vtex"
+  },
+  {
+    "id": 657,
+    "name": "cu_usps_blueprint",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usps_blueprint.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usps_blueprint_tga_3adeb8f1.vtex"
+  },
+  {
+    "id": 660,
+    "name": "cu_fiveseven_hyperbeast",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_hyperbeast.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_hyperbeast_tga_e8e93cf7.vtex"
+  },
+  {
+    "id": 661,
+    "name": "cu_galil_candychaos",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_candychaos.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_candychaos_tga_2661be9d.vtex"
+  },
+  {
+    "id": 662,
+    "name": "cu_awp_hannya",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_hannya.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_hannya_tga_964cf23b.vtex"
+  },
+  {
+    "id": 663,
+    "name": "cu_m4a1s_metritera",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_metritera.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_metritera_psd_88455081.vtex"
+  },
+  {
+    "id": 664,
+    "name": "cu_m4a4_hellfire",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_hellfire.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_hellfire_psd_c9c7672.vtex"
+  },
+  {
+    "id": 667,
+    "name": "cu_p2000_hunter",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_hunter.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_hunter_tga_da78973b.vtex"
+  },
+  {
+    "id": 668,
+    "name": "cu_p250_axiom",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_axiom.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_axiom_psd_d3c4ef44.vtex"
+  },
+  {
+    "id": 670,
+    "name": "cu_ssg08_deathshead",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_deathshead.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_deathshead_tga_92a9fa15.vtex"
+  },
+  {
+    "id": 674,
+    "name": "cu_aug_orange_triangle",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_orange_triangle.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/aug_orange_triangle_tga_78529e34.vtex"
+  },
+  {
+    "id": 676,
+    "name": "cu_bizon_all_in",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_all_in.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_all_in_tga_a0acbd6.vtex"
+  },
+  {
+    "id": 678,
+    "name": "cu_p250_cybercroc",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_cybercroc.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_cybercroc_tga_eaa7c0ce.vtex"
+  },
+  {
+    "id": 679,
+    "name": "cu_mp9_goo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_goo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_goo_tga_6761f340.vtex"
+  },
+  {
+    "id": 680,
+    "name": "cu_glock_indigo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_indigo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_indigo_tga_65b1d91e.vtex"
+  },
+  {
+    "id": 688,
+    "name": "cu_ump45_x-ray_machine",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump45_x-ray_machine.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump45_x-ray_machine_tga_bb23196e.vtex"
+  },
+  {
+    "id": 692,
+    "name": "cu_bizon_riot",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_riot.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_riot_tga_a6306ed8.vtex"
+  },
+  {
+    "id": 695,
+    "name": "cu_m4a4_neo_noir",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_neo_noir.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_neo_noir_psd_6fe1b8ce.vtex"
+  },
+  {
+    "id": 697,
+    "name": "cu_mp9_black_sand",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_black_sand.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_black_sand_tga_17dfce7c.vtex"
+  },
+  {
+    "id": 700,
+    "name": "cu_p2000_urban_hazard",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_urban_hazard.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_urban_hazard_tga_df778a74.vtex"
+  },
+  {
+    "id": 704,
+    "name": "cu_ump45_white_fang",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump45_white_fang.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump45_white_fang_tga_10667504.vtex"
+  },
+  {
+    "id": 705,
+    "name": "cu_usp_cut",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_cut.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_cut_tga_75345a7.vtex"
+  },
+  {
+    "id": 706,
+    "name": "cu_xm1014_oxide_blaze",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_oxide_blaze.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/xm1014_oxide_blaze_tga_5d54f4c0.vtex"
+  },
+  {
+    "id": 707,
+    "name": "cu_ak_neon_rider",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak_neon_rider.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak_neon_rider_tga_c77a29db.vtex"
+  },
+  {
+    "id": 709,
+    "name": "cu_cz75_eco",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cz75_eco.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cz75_eco_tga_83533660.vtex"
+  },
+  {
+    "id": 714,
+    "name": "cu_m4a1s_nightmare",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_nightmare.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_nightmare_tga_29de559c.vtex"
+  },
+  {
+    "id": 715,
+    "name": "cu_mp9_vein",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_vein.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_vein_tga_d28d6e74.vtex"
+  },
+  {
+    "id": 716,
+    "name": "cu_nova_toy_soldier",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_toy_soldier.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_toysoldier_tga_8670af35.vtex"
+  },
+  {
+    "id": 720,
+    "name": "cu_sawedoff_devourer",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_devourer.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_devourer_tga_dad0e50c.vtex"
+  },
+  {
+    "id": 721,
+    "name": "cu_r8_survivalist",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_r8_survivalist.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/r8_survivalist_tga_157bff44.vtex"
+  },
+  {
+    "id": 722,
+    "name": "cu_tec9_snake",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_snake.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tec9_snake_tga_83b3afe6.vtex"
+  },
+  {
+    "id": 723,
+    "name": "cu_famas_owl_orange",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_famas_owl_orange.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/famas_owl_orange_tga_dbd237a0.vtex"
+  },
+  {
+    "id": 724,
+    "name": "cu_ak_island_floral",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak_island_floral.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/ak_island_floral_tga_9d08b820.vtex"
+  },
+  {
+    "id": 734,
+    "name": "cu_mp9_island_floral",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_island_floral.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/mp9_island_floral_tga_c6a3d5f2.vtex"
+  },
+  {
+    "id": 747,
+    "name": "cu_dual_elites_rally",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_dual_elites_rally.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/dual_elites_rally_psd_7ee3016c.vtex"
+  },
+  {
+    "id": 750,
+    "name": "cu_sg553_rally",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_rally.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/sg553_rally_psd_96382280.vtex"
+  },
+  {
+    "id": 801,
+    "name": "cu_ak47_asiimov",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_asiimov.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_asiimov_tga_a212f12a.vtex"
+  },
+  {
+    "id": 802,
+    "name": "cu_ump_arrows",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump_arrows.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump_arrows_tga_49328edd.vtex"
+  },
+  {
+    "id": 803,
+    "name": "cu_awp_neonoir",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_neonoir.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_neonoir_tga_a60fa4.vtex"
+  },
+  {
+    "id": 808,
+    "name": "cu_glock18_corroden",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock18_corroden.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock18_corroden_tga_13c48dd.vtex"
+  },
+  {
+    "id": 814,
+    "name": "cu_sawedoff_black_sand",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_black_sand.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_black_sand_tga_f93b8d6a.vtex"
+  },
+  {
+    "id": 817,
+    "name": "cu_usp_flashback",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_flashback.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_flashback_tga_87982ed0.vtex"
+  },
+  {
+    "id": 836,
+    "name": "cu_ak47_aztec",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_aztec.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_aztec_tga_a27648de.vtex"
+  },
+  {
+    "id": 837,
+    "name": "cu_five_seven_angry",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_five_seven_angry.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/five_seven_angry_tga_27364f6a.vtex"
+  },
+  {
+    "id": 838,
+    "name": "cu_awp_viper",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_viper.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_viper_tga_262e140b.vtex"
+  },
+  {
+    "id": 839,
+    "name": "cu_tec9_bamboo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_bamboo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tec9_bamboo_tga_e0dbb1c5.vtex"
+  },
+  {
+    "id": 843,
+    "name": "cu_revolver_oppressor",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_revolver_oppressor.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/revolver_oppressor_tga_6571754e.vtex"
+  },
+  {
+    "id": 845,
+    "name": "cu_aug_momentum",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_momentum.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/aug_momentum_tga_50dfae0d.vtex"
+  },
+  {
+    "id": 847,
+    "name": "cu_mp7_racketeer",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_racketeer.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7_racketeer_psd_60b23e15.vtex"
+  },
+  {
+    "id": 849,
+    "name": "cu_p90_offworld",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_offworld.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p90_offworld_psd_8dc8604e.vtex"
+  },
+  {
+    "id": 850,
+    "name": "cu_xm1014_incinerator",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_incinerator.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/xm1014_incinerator_tga_be03ada4.vtex"
+  },
+  {
+    "id": 884,
+    "name": "cu_bizon_road_warrior",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_road_warrior.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_road_warrior_tga_97d5e776.vtex"
+  },
+  {
+    "id": 886,
+    "name": "cu_aug_whitefang",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_aug_whitefang.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/aug_whitefang_tga_4f69f8e.vtex"
+  },
+  {
+    "id": 887,
+    "name": "cu_awp_virus",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_virus.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_virus_tga_44958577.vtex"
+  },
+  {
+    "id": 890,
+    "name": "cu_nova_featherswing",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_featherswing.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_featherswing_tga_2241b575.vtex"
+  },
+  {
+    "id": 891,
+    "name": "cu_g3sg1_blacksand",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_g3sg1_blacksand.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/g3sg1_blacksand_tga_49a161a6.vtex"
+  },
+  {
+    "id": 893,
+    "name": "cu_mp7_replica",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_replica.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7_replica_tga_bee60907.vtex"
+  },
+  {
+    "id": 894,
+    "name": "cu_p2000_obsidian",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_obsidian.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_obsidian_tga_1d2e7648.vtex"
+  },
+  {
+    "id": 897,
+    "name": "cu_sg553_reactor",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_reactor.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_reactor_tga_fed86a56.vtex"
+  },
+  {
+    "id": 899,
+    "name": "cu_ssg08_tickler",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_tickler.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_tickler_tga_58b1661e.vtex"
+  },
+  {
+    "id": 904,
+    "name": "cu_famas_nuke_tension",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_famas_nuke_tension.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/famas_nuclear_tension_tga_31af1f29.vtex"
+  },
+  {
+    "id": 905,
+    "name": "cu_tec9_flash",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_flash.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tec9_flash_tga_806d39b3.vtex"
+  },
+  {
+    "id": 906,
+    "name": "cu_fiveseven_gsg9",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_gsg9.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_gsg9_tga_fede3503.vtex"
+  },
+  {
+    "id": 910,
+    "name": "cu_mp9_hydra",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_hydra.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_hydra_tga_88c26a77.vtex"
+  },
+  {
+    "id": 911,
+    "name": "cu_p90_nostalgia",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_nostalgia.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p90_nostalgia_tga_d51b90a.vtex"
+  },
+  {
+    "id": 914,
+    "name": "cu_scar_assault",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_scar_assault.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/scar_assault_tga_5434d6b7.vtex"
+  },
+  {
+    "id": 916,
+    "name": "cu_ump_bomb",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump_bomb.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump_bomb_tga_eab0663a.vtex"
+  },
+  {
+    "id": 917,
+    "name": "cu_awp_wildfire",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_wildfire.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_wildfire_tga_caffb6f7.vtex"
+  },
+  {
+    "id": 918,
+    "name": "cu_glock_hero",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_hero.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_hero_tga_ee6b191e.vtex"
+  },
+  {
+    "id": 941,
+    "name": "cu_ak-47_phantom_disruptor",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak-47_phantom_disruptor.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak-47_phantom_disruptor_tga_ff848803.vtex"
+  },
+  {
+    "id": 943,
+    "name": "cu_awp_vein",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_vein.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_vein_tga_70ffe83d.vtex"
+  },
+  {
+    "id": 944,
+    "name": "cu_cz75_cerakote",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cz75_cerakote.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cz75_cerakote_tga_bf8fe07c.vtex"
+  },
+  {
+    "id": 945,
+    "name": "cu_deagle_replica",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_deagle_replica.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/deagle_replica_tga_87d903f4.vtex"
+  },
+  {
+    "id": 946,
+    "name": "cu_m4a1s_csgo2048",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_csgo2048.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_csgo2048_tga_696958d5.vtex"
+  },
+  {
+    "id": 947,
+    "name": "cu_mac10_nacre",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_nacre.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_nacre_psd_5ef19757.vtex"
+  },
+  {
+    "id": 949,
+    "name": "cu_mp5_desert_strike",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp5_desert_strike.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp5_desert_strike_tga_762805db.vtex"
+  },
+  {
+    "id": 950,
+    "name": "cu_negev_prototype",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_prototype.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_prototype_tga_3915efea.vtex"
+  },
+  {
+    "id": 953,
+    "name": "cu_sawedoff_apocalypto",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_apocalypto.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_apocalypto_tga_8d67b7a7.vtex"
+  },
+  {
+    "id": 955,
+    "name": "cu_sg553_darkwing",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_darkwing.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_darkwing_psd_797482eb.vtex"
+  },
+  {
+    "id": 956,
+    "name": "cu_ssg08_fever_dream",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_fever_dream.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_fever_dream_tga_761ab14f.vtex"
+  },
+  {
+    "id": 957,
+    "name": "cu_glock18_warmaiden",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock18_warmaiden.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock18_warmaiden_tga_8ee088b9.vtex"
+  },
+  {
+    "id": 958,
+    "name": "cu_negev_ultralight",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_ultralight.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_ultralight_tga_504958b7.vtex"
+  },
+  {
+    "id": 959,
+    "name": "cu_ak47_anubis",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_anubis.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_anubis_tga_fdec5ded.vtex"
+  },
+  {
+    "id": 961,
+    "name": "cu_mag7_monster_call",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_monster_call.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_monster_call_psd_1bc18d0c.vtex"
+  },
+  {
+    "id": 962,
+    "name": "cu_deag_printstream",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_deag_printstream.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/deag_printstream_tga_cbcc3122.vtex"
+  },
+  {
+    "id": 963,
+    "name": "cu_glock_eyecontact",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_eyecontact.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_eyecontact_tga_348e9778.vtex"
+  },
+  {
+    "id": 965,
+    "name": "cu_mac10_isoonna",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_isoonna.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_isoonna_psd_28a90613.vtex"
+  },
+  {
+    "id": 967,
+    "name": "cu_ssg08_mainframe",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_mainframe.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_mainframe_tga_3bc63c9b.vtex"
+  },
+  {
+    "id": 968,
+    "name": "cu_p250_cassette",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_cassette.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_casette_tga_bb645f01.vtex"
+  },
+  {
+    "id": 970,
+    "name": "cu_xm1014_amulet_blue",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_amulet_blue.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/xm1014_amulet_blue_tga_2a9c2ec5.vtex"
+  },
+  {
+    "id": 971,
+    "name": "cu_m4a4_queenfairy",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_queenfairy.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_queenfairy_psd_ba4240e6.vtex"
+  },
+  {
+    "id": 979,
+    "name": "cu_five_seven_diary",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_five_seven_diary.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/five_seven_diary_tga_e8f9ab29.vtex"
+  },
+  {
+    "id": 982,
+    "name": "cu_p250_infect",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_infect.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_infect_tga_9e5c180d.vtex"
+  },
+  {
+    "id": 983,
+    "name": "cu_m249_deep_relief",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m249_deep_relief.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m249_deep_relief_tga_13253ea.vtex"
+  },
+  {
+    "id": 984,
+    "name": "cu_m4a1s_printstream",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_printstream.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_printstream_tga_85488b2f.vtex"
+  },
+  {
+    "id": 985,
+    "name": "cu_m4a4_cyberpunk",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_cyberpunk.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_cyberpunk_tga_6349d1c6.vtex"
+  },
+  {
+    "id": 987,
+    "name": "cu_nova_polymer",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_nova_polymer.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/nova_polymer_tga_362c6db5.vtex"
+  },
+  {
+    "id": 988,
+    "name": "cu_glock_noir",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_noir.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_noir_tga_6b1ef4ef.vtex"
+  },
+  {
+    "id": 989,
+    "name": "cu_ssg08_chromatic",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_chromatic.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg08_chromatic_tga_57bd24dc.vtex"
+  },
+  {
+    "id": 991,
+    "name": "cu_usp_krokos",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_krokos.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_krokos_tga_87d35af2.vtex"
+  },
+  {
+    "id": 1000,
+    "name": "cu_jaguar_p90",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_jaguar_p90.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/jaguar_leather_p90_psd_8b12c682.vtex"
+  },
+  {
+    "id": 1001,
+    "name": "cu_m4a1_snake",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1_snake.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/snake_m4a1s_psd_b3c4f7b.vtex"
+  },
+  {
+    "id": 1003,
+    "name": "cu_ump_crime_scene",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump_crime_scene.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/ump_crimescene_psd_83ae095d.vtex"
+  },
+  {
+    "id": 1004,
+    "name": "cu_ak_xray",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak_xray.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/ak_xray_psd_2070a7cd.vtex"
+  },
+  {
+    "id": 1018,
+    "name": "cu_ak_jaguar",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak_jaguar.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/jaguar_ak47_psd_7c8eea26.vtex"
+  },
+  {
+    "id": 1036,
+    "name": "cu_cz75_whirlwind",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_cz75_whirlwind.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/cz75_whirlwind_tga_61b68aff.vtex"
+  },
+  {
+    "id": 1037,
+    "name": "cu_mp9_food_chain",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_food_chain.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_food_chain_tga_c5778d2a.vtex"
+  },
+  {
+    "id": 1038,
+    "name": "cu_galil_chroma_pink",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_chroma_pink.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_chroma_pink_tga_e246c628.vtex"
+  },
+  {
+    "id": 1041,
+    "name": "cu_m4a4_love",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_love.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_love_psd_1763349d.vtex"
+  },
+  {
+    "id": 1043,
+    "name": "cu_negev_devtexture",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_devtexture.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_devtexture_tga_9d0b23f2.vtex"
+  },
+  {
+    "id": 1045,
+    "name": "cu_mac10_portable",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_portable.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_portable_psd_527df114.vtex"
+  },
+  {
+    "id": 1050,
+    "name": "cu_deag_trigger_discipline",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_deag_trigger_discipline.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/deag_trigger_discipline_tga_f94db79e.vtex"
+  },
+  {
+    "id": 1052,
+    "name": "cu_ssg08_scorpion",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg08_scorpion.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/ssg08_scorpion_tga_9b1cf1c8.vtex"
+  },
+  {
+    "id": 1067,
+    "name": "cu_mac10_propaganda",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_propaganda.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/mac10_propaganda_psd_3e60a521.vtex"
+  },
+  {
+    "id": 1082,
+    "name": "cu_vertigo_fiveseven",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_vertigo_fiveseven.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/vertigo_57_tga_a28a74c7.vtex"
+  },
+  {
+    "id": 1084,
+    "name": "cu_sg553_caution",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_caution.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/sg553_caution_tga_338ea7f3.vtex"
+  },
+  {
+    "id": 1090,
+    "name": "cu_deagle_kitch",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_deagle_kitch.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/deagle_kitch_tga_5e797d1.vtex"
+  },
+  {
+    "id": 1092,
+    "name": "cu_famas_spectron",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_famas_spectron.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/famas_spectron_tga_82dbbf4f.vtex"
+  },
+  {
+    "id": 1095,
+    "name": "cu_g3sg1_tacticalmap",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_g3sg1_tacticalmap.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/g3sg1_tacticalmap_tga_b6c261b0.vtex"
+  },
+  {
+    "id": 1096,
+    "name": "cu_mp7_khaki",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_khaki.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7_khaki_tga_a7e0aaee.vtex"
+  },
+  {
+    "id": 1098,
+    "name": "cu_mac10_toybox",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_toybox.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_toybox_psd_a0e9a8b8.vtex"
+  },
+  {
+    "id": 1100,
+    "name": "cu_glock_snackattack",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_snackattack.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_snackattack_tga_6f7cd7f8.vtex"
+  },
+  {
+    "id": 1101,
+    "name": "cu_ssg_overtake",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ssg_overtake.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ssg_overtake_tga_489a93d3.vtex"
+  },
+  {
+    "id": 1102,
+    "name": "cu_usp_black_lotus",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_black_lotus.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_black_lotus_tga_5e85ea82.vtex"
+  },
+  {
+    "id": 1104,
+    "name": "cu_bowie_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bowie_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/bowie_lore_psd_5dddfb9e.vtex"
+  },
+  {
+    "id": 1105,
+    "name": "cu_butterfly_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_butterfly_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/butterfly_lore_psd_bfbdc349.vtex"
+  },
+  {
+    "id": 1106,
+    "name": "cu_falchion_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_falchion_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/falchion_lore_psd_7c1c337.vtex"
+  },
+  {
+    "id": 1107,
+    "name": "cu_huntsman_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_huntsman_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/huntsman_lore_psd_5b095b2c.vtex"
+  },
+  {
+    "id": 1108,
+    "name": "cu_push_lore",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_push_lore.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/push_lore_psd_b184495.vtex"
+  },
+  {
+    "id": 1125,
+    "name": "cu_bizon_spacecat",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_bizon_spacecat.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/bizon_spacecat_tga_f3e08497.vtex"
+  },
+  {
+    "id": 1126,
+    "name": "cu_elites_beware",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_elites_beware.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/elites_beware_tga_3c0d30b6.vtex"
+  },
+  {
+    "id": 1128,
+    "name": "cu_fiveseven_alpha_omega",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_fiveseven_alpha_omega.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/fiveseven_alpha_omega_tga_b2a2e8cd.vtex"
+  },
+  {
+    "id": 1129,
+    "name": "cu_g3sg1_glade",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_g3sg1_glade.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/g3sg1_glade_tga_9d7d9e97.vtex"
+  },
+  {
+    "id": 1131,
+    "name": "cu_mac10_pixie",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_pixie.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_pixie_psd_e4fd8c7d.vtex"
+  },
+  {
+    "id": 1132,
+    "name": "cu_mag7_predictor",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_predictor.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_predictor_psd_e2973851.vtex"
+  },
+  {
+    "id": 1133,
+    "name": "cu_mp7_fear",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp7_fear.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp7_fear_tga_7c72e3a8.vtex"
+  },
+  {
+    "id": 1136,
+    "name": "cu_usp_to_hell",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_to_hell.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_to_hell_tga_439978c3.vtex"
+  },
+  {
+    "id": 1138,
+    "name": "cu_p2k_flying_dream",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2k_flying_dream.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2k_flying_dream_tga_67f306b8.vtex"
+  },
+  {
+    "id": 1140,
+    "name": "cu_sawedoff_ouija",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_ouija.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_ouija_psd_656e1870.vtex"
+  },
+  {
+    "id": 1141,
+    "name": "cu_ak47_nightwish",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_nightwish.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_nightwish_tga_44363f88.vtex"
+  },
+  {
+    "id": 1142,
+    "name": "cu_usp_printstream",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_usp_printstream.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/usp_printstream_tga_2d067cd8.vtex"
+  },
+  {
+    "id": 1143,
+    "name": "cu_ak47_cogthings",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak47_cogthings.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak47_cogthings_tga_c09541d.vtex"
+  },
+  {
+    "id": 1144,
+    "name": "cu_awp_chroma_pink",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_awp_chroma_pink.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/awp_chroma_pink_tga_aa96878e.vtex"
+  },
+  {
+    "id": 1147,
+    "name": "cu_galil_destroyer",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_galil_destroyer.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/galil_destroyer_tga_21f81700.vtex"
+  },
+  {
+    "id": 1148,
+    "name": "cu_m249_downvote",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m249_downvote.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m249_downvote_tga_fae5f58e.vtex"
+  },
+  {
+    "id": 1149,
+    "name": "cu_m4a4_elite_tactical",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_elite_tactical.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_elite_tactical_tga_f8da443f.vtex"
+  },
+  {
+    "id": 1150,
+    "name": "cu_mac10_monkeyflage",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_monkeyflage.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_monkeyflage_tga_f3768ab8.vtex"
+  },
+  {
+    "id": 1151,
+    "name": "cu_sg553_cyber_dragon",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_cyber_dragon.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_cyber_dragon_tga_7e7ec9d5.vtex"
+  },
+  {
+    "id": 1152,
+    "name": "cu_negev_clear_sky",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_negev_clear_sky.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/negev_clear_sky_tga_b8555ae3.vtex"
+  },
+  {
+    "id": 1155,
+    "name": "cu_sawedoff_kisslove",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sawedoff_kisslove.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sawedoff_kisslove_tga_9d9248d5.vtex"
+  },
+  {
+    "id": 1156,
+    "name": "cu_dual_elites_evil_flora",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_dual_elites_evil_flora.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/dual_elites_evil_flora_tga_9637c568.vtex"
+  },
+  {
+    "id": 1220,
+    "name": "cu_mag7_insomnia",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mag7_insomnia.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mag7_insomnia_tga_bccd36e3.vtex"
+  },
+  {
+    "id": 1221,
+    "name": "cu_ak_head_shot_holo",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ak_head_shot_holo.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ak_head_shot_holo_tga_e7ce68e7.vtex"
+  },
+  {
+    "id": 1223,
+    "name": "cu_m4a1s_feeding_frenzy",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a1s_feeding_frenzy.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a1s_feeding_frenzy_tga_55fcf821.vtex"
+  },
+  {
+    "id": 1224,
+    "name": "cu_p2000_decline",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p2000_decline.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p2000_decline_tga_ff31a5a6.vtex"
+  },
+  {
+    "id": 1225,
+    "name": "cu_mp9_superlight",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp9_superlight.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp9_superlight_tga_6b60f581.vtex"
+  },
+  {
+    "id": 1227,
+    "name": "cu_glock_moon_rabbit",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_moon_rabbit.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/glock_moon_rabbit_tga_229c779e.vtex"
+  },
+  {
+    "id": 1228,
+    "name": "cu_m4a4_temukau",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m4a4_temukau.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/m4a4_temukau_tga_ba3a649d.vtex"
+  },
+  {
+    "id": 1229,
+    "name": "cu_mac10_sakkaku",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_sakkaku.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mac10_sakkaku_tga_813d026d.vtex"
+  },
+  {
+    "id": 1230,
+    "name": "cu_p250_rebuilt",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p250_rebuilt.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/p250_rebuilt_tga_5b113209.vtex"
+  },
+  {
+    "id": 1231,
+    "name": "cu_mp5sd_quick_liquidation",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mp5sd_quick_liquidation.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/mp5sd_quick_liquidation_tga_e39e1dfe.vtex"
+  },
+  {
+    "id": 1234,
+    "name": "cu_sg553_cyberforce",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_sg553_cyberforce.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/sg553_cyberforce_tga_1e9c73c3.vtex"
+  },
+  {
+    "id": 1235,
+    "name": "cu_tec9_freedom",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_freedom.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/tec9_freedom_tga_97c8d4c1.vtex"
+  },
+  {
+    "id": 1236,
+    "name": "cu_ump_clutch_kick",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_ump_clutch_kick.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/workshop/ump_clutch_kick_psd_23252db8.vtex"
+  },
+  {
+    "id": 1240,
+    "name": "cu_glock_ramzes",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_glock_ramzes.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/glock_ramzes_tga_f3751afd.vtex"
+  },
+  {
+    "id": 1241,
+    "name": "cu_famas_holo_ocean",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_famas_holo_ocean.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/famas_holo_ocean_tga_ab3bb79f.vtex"
+  },
+  {
+    "id": 1242,
+    "name": "cu_m249_scarab",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_m249_scarab.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/m249_scarab_tga_ee2d5574.vtex"
+  },
+  {
+    "id": 1244,
+    "name": "cu_mac10_scarab",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_mac10_scarab.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/mac10_scarab_tga_a39bc155.vtex"
+  },
+  {
+    "id": 1250,
+    "name": "cu_p90_scarab_of_wisdom",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_p90_scarab_of_wisdom.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/p90_scarab_of_wisdom_tga_1340f2dc.vtex"
+  },
+  {
+    "id": 1252,
+    "name": "cu_tec9_mummy",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_tec9_mummy.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/tec9_mummy_tga_a4c8e968.vtex"
+  },
+  {
+    "id": 1254,
+    "name": "cu_xm1014_pharaoh",
+    "material": "materials/models/weapons/customization/paints/vmats/cu_xm1014_pharaoh.vmat_c",
+    "pattern": "materials/models/weapons/customization/paints/custom/xm1014_pharaoh_tga_c6cbbad5.vtex"
+  }
+]
