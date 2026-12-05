@@ -219,14 +219,8 @@ impl Runtime {
         let mut due = Vec::new();
         {
             let mut scheduled = self.scheduled.lock();
-            let mut index = 0;
-            while index < scheduled.len() {
-                if scheduled[index].due_ms <= now_ms {
-                    due.push(scheduled.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
+            // Stable linear extraction avoids repeatedly shifting the entire queue.
+            due.extend(scheduled.extract_if(.., |job| job.due_ms <= now_ms));
         }
 
         for job in due {
@@ -317,6 +311,31 @@ mod regression_tests {
         let _ = std::fs::remove_file(path);
         result
     }
+    #[test]
+    fn scheduled_extraction_keeps_due_order_and_future_jobs() {
+        let runtime = Runtime::new().unwrap();
+        script(
+            &runtime,
+            r#"
+            order=''
+            time.Schedule(3600, function() order=order..'F' end)
+            time.Schedule(0, function() order=order..'1' end)
+            time.Schedule(3600, function() order=order..'G' end)
+            time.Schedule(0, function() order=order..'2' end)
+        "#,
+        )
+        .unwrap();
+        runtime.tick(epoch_millis() as u64 + 100).unwrap();
+        assert_eq!(runtime.lua.globals().get::<String>("order").unwrap(), "12");
+        assert_eq!(runtime.scheduled.lock().len(), 2);
+        runtime.tick(epoch_millis() as u64 + 3_700_000).unwrap();
+        assert_eq!(
+            runtime.lua.globals().get::<String>("order").unwrap(),
+            "12FG"
+        );
+        assert!(runtime.scheduled.lock().is_empty());
+    }
+
     #[test]
     fn event_can_unsubscribe_itself_and_another_callback() {
         let runtime = Runtime::new().unwrap();

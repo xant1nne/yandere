@@ -302,6 +302,8 @@ mod tests {
         settings.ui.hit_logs = true;
         settings.ui.hud_pos[1] = [0.25, 0.75];
         settings.ui.hud_pos[2] = [0.6, 0.4];
+        settings.ui.spotify_pos = [0.4, 0.8];
+        settings.visual.tracers.tracer_style = 1;
         settings.esp.weapon = true;
         settings.esp.ammo = true;
         settings.visual.chams.enemy.enabled = true;
@@ -320,6 +322,8 @@ mod tests {
         assert!(loaded.misc.motion_blur.enabled);
         assert!(loaded.ui.hit_logs);
         assert_eq!(loaded.ui.hud_pos, settings.ui.hud_pos);
+        assert_eq!(loaded.ui.spotify_pos, settings.ui.spotify_pos);
+        assert_eq!(loaded.visual.tracers.tracer_style, 1);
         assert!(loaded.esp.weapon);
         assert!(loaded.esp.ammo);
         assert!(loaded.visual.chams.enemy.enabled);

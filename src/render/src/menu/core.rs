@@ -78,8 +78,16 @@ const DEFAULT_H: f32 = 620.0;
 const NEW_SIDEBAR_W: f32 = 184.0;
 const PREVIEW_TAB: usize = 2;
 const CONFIG_TAB: usize = 6;
-const NEW_TABS: [&str; 7] = [
-    "Ragebot", "Legitbot", "Players", "Visuals", "Skins", "Misc", "Config",
+const EXTENSIONS_TAB: usize = 7;
+const NEW_TABS: [&str; 8] = [
+    "Ragebot",
+    "Legitbot",
+    "Players",
+    "Visuals",
+    "Skins",
+    "Misc",
+    "Config",
+    "Extensions",
 ];
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -208,13 +216,40 @@ mod panel_tests {
     }
 
     #[test]
+    fn extensions_are_reachable_in_both_layouts_and_render_both_pages() {
+        let state = GameState::new();
+        let mut menu = Menu::new();
+        let mut list = DrawList::new();
+        let style = Style::new(state.settings().menu.accent);
+        list.begin(1280.0, 720.0);
+        let width = (1000.0 - 32.0) / NEW_TABS.len() as f32;
+        menu.ui
+            .test_pointer(16.0 + width * 7.5, HEADER_H + 14.0, true, 0.0);
+        menu.draw_top_navigation(&mut list, 0.0, 0.0, 1000.0, &style);
+        assert_eq!(menu.tab, EXTENSIONS_TAB);
+        menu.tab = 0;
+        menu.ui
+            .test_pointer(50.0, HEADER_H + 18.0 + 7.0 * 34.0 + 8.0, true, 0.0);
+        menu.draw_sidebar_v2(&mut list, 0.0, 0.0, 620.0, &style);
+        assert_eq!(menu.tab, EXTENSIONS_TAB);
+        menu.ui.test_pointer(-100.0, -100.0, false, 0.0);
+        for subtab in 0..2 {
+            menu.subtab = subtab;
+            list.begin(1280.0, 720.0);
+            menu.draw_content_v2(&mut list, &state, 0.0, 0.0, 1000.0, 620.0, &style);
+            assert!(!list.vertices().is_empty());
+        }
+        assert_eq!(CONFIG_TAB, 6);
+    }
+
+    #[test]
     fn visual_subtabs_and_misc_render_controls() {
         let state = GameState::new();
         let mut menu = Menu::new();
         let style = Style::new([120, 180, 255, 255]);
         let mut list = DrawList::new();
         let mut counts = Vec::new();
-        for subtab in 0..3 {
+        for subtab in 0..SUBTABS[3].len() {
             menu.subtab = subtab;
             list.begin(1280.0, 720.0);
             menu.draw_visuals_real(&mut list, &state, 100.0, 100.0, 640.0, 460.0, &style);
@@ -223,18 +258,23 @@ mod panel_tests {
         assert_ne!(counts[0], counts[1]);
         assert_ne!(counts[1], counts[2]);
         assert_ne!(counts[0], counts[2]);
-        assert_eq!(SUBTABS[5], &["movement"]);
-        menu.subtab = 0;
-        list.begin(1280.0, 720.0);
-        menu.draw_misc_real(&mut list, &state, 100.0, 100.0, 640.0, 460.0, &style);
-        assert!(!list.vertices().is_empty());
+        assert_ne!(counts[0], counts[3]);
+        assert_eq!(SUBTABS[3][3], "removals");
+        assert_eq!(SUBTABS[3][4], "camera / viewmodel");
+        assert_eq!(SUBTABS[5], &["movement", "recorder", "interface"]);
+        for subtab in 0..3 {
+            menu.subtab = subtab;
+            list.begin(1280.0, 720.0);
+            menu.draw_misc_real(&mut list, &state, 100.0, 100.0, 640.0, 460.0, &style);
+            assert!(!list.vertices().is_empty());
+        }
     }
 }
 
 pub fn is_menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
-const PAGE_TITLES: [&str; 7] = [
+const PAGE_TITLES: [&str; 8] = [
     "Ragebot",
     "Legitbot",
     "Players",
@@ -242,7 +282,24 @@ const PAGE_TITLES: [&str; 7] = [
     "Skins",
     "Miscellaneous",
     "Configuration",
+    "Extensions",
 ];
+
+fn random_pattern_seed() -> i32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut x = nanos ^ (nanos >> 17) ^ 0x517c_c1b7_2722_0a95;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    (x % 1000) as i32 + 1
+}
+
+fn is_pattern_finish(paint_kit_id: u32) -> bool {
+    paint_kit_id != 0 && !yandere_resources::weapon_finishes::has_texture(paint_kit_id)
+}
 
 const WEAPON_GROUPS: [&str; 6] = [
     "Pistols",
@@ -319,19 +376,19 @@ const BOX_STYLES: [&str; 2] = ["full", "cornered"];
 const DISPLAY_TYPES: [&str; 3] = ["text", "icon", "text + icon"];
 const FLAG_NAMES: [&str; 5] = ["distance", "money", "armor", "scoped", "bomb"];
 const ITEM_GROUPS: [&str; 6] = ["pistols", "smgs", "rifles", "snipers", "heavy", "grenades"];
-const WEATHER_TYPES: [&str; 3] = ["snow", "rain", "stars"];
 const WORLD_MATERIAL_TYPES: [&str; 3] = ["Flat", "Plastic", "Metallic"];
 
 const RARITY_COLORS: [Color; 8] = [[138, 138, 138, 255]; 8];
 
-const SUBTABS: [&[&str]; 7] = [
+const SUBTABS: [&[&str]; 8] = [
     &["aimbot"],
     &["aimbot"],
     &["enemies", "allies"],
-    &["esp", "scene", "weather"],
+    &["esp", "world", "weather", "removals", "camera / viewmodel"],
     &["guns", "knives", "gloves", "agents"],
-    &["movement"],
+    &["movement", "recorder", "interface"],
     &["general"],
+    &["scripts", "api"],
 ];
 
 pub struct Menu {
@@ -766,9 +823,12 @@ impl Menu {
         }
         self.load_ui_settings(state);
         let previous_hud_pos = self.ext.hud_pos;
+        let previous_spotify_pos = self.ext.spotify_pos;
         self.draw_hud_widgets(dl, state, screen_w, screen_h);
-        if self.ext.hud_pos != previous_hud_pos {
-            state.settings_mut().ui.hud_pos = self.ext.hud_pos;
+        if self.ext.hud_pos != previous_hud_pos || self.ext.spotify_pos != previous_spotify_pos {
+            let mut settings = state.settings_mut();
+            settings.ui.hud_pos = self.ext.hud_pos;
+            settings.ui.spotify_pos = self.ext.spotify_pos;
         }
         if !self.open || self.tab != PREVIEW_TAB {
             crate::native_preview::clear_request();
@@ -824,7 +884,7 @@ impl Menu {
                 s.menu.y
             };
             let accent = if s.menu.accent == [120, 180, 255, 255] {
-                [213, 112, 157, 255]
+                [224, 104, 154, 255]
             } else {
                 s.menu.accent
             };
@@ -917,7 +977,7 @@ impl Menu {
     }
 
     fn draw_top_navigation(&mut self, dl: &mut DrawList, mx: f32, my: f32, mw: f32, s: &Style) {
-        let tabs = [0, 1, 2, 3, 4, 5, 6];
+        let tabs = 0..NEW_TABS.len();
         let width = ((mw - 32.0) / tabs.len() as f32).max(1.0);
         let mut x = mx + 16.0;
         let y = my + HEADER_H;
@@ -943,7 +1003,7 @@ impl Menu {
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
                 crate::skin_inspect::park();
-            crate::item_preview::clear_request();
+                crate::item_preview::clear_request();
                 self.ui.close_overlays();
                 self.skin_dragging = false;
             }
@@ -955,7 +1015,7 @@ impl Menu {
     fn draw_sidebar_v2(&mut self, dl: &mut DrawList, mx: f32, my: f32, mh: f32, s: &Style) {
         let x = mx + 12.0;
         let width = NEW_SIDEBAR_W - 8.0;
-        for (slot, idx) in [0, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
+        for (slot, idx) in (0..NEW_TABS.len()).enumerate() {
             let y = my + HEADER_H + 18.0 + slot as f32 * 34.0;
             if y + 30.0 > my + mh {
                 break;
@@ -976,7 +1036,7 @@ impl Menu {
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
                 crate::skin_inspect::park();
-            crate::item_preview::clear_request();
+                crate::item_preview::clear_request();
                 self.ui.close_overlays();
                 self.skin_dragging = false;
             }
@@ -1007,12 +1067,17 @@ impl Menu {
             return;
         }
 
+        if self.tab == EXTENSIONS_TAB {
+            self.draw_extensions(dl, x, y, w, h, s);
+            return;
+        }
         if self.tab == CONFIG_TAB {
             self.draw_config(dl, state, x, y, w, h, s);
             return;
         }
         if self.tab == 5 {
-            self.draw_misc_real(dl, state, x, y, w, h, s);
+            self.draw_top_bar(dl, x, y, w, s);
+            self.draw_misc_real(dl, state, x, y + SUBTAB_BAR_H, w, h - SUBTAB_BAR_H, s);
             return;
         }
         if self.tab <= 5 {
@@ -1162,47 +1227,19 @@ impl Menu {
                     "Enemy",
                     "Team",
                     "Local",
-                    "Viewmodel weapon",
-                    "Arms",
                     "Enemy ragdoll",
                     "Team ragdoll",
                     "Local ragdoll",
                 ],
                 s,
             );
-            let preset = match (*selected).min(7) {
+            let preset = match (*selected).min(5) {
                 0 => &mut chams.enemy,
                 1 => &mut chams.team,
                 2 => &mut chams.local,
-                3 => &mut chams.weapon,
-                4 => &mut chams.arms,
-                i => &mut chams.ragdoll[i - 5],
+                i => &mut chams.ragdoll[i - 3],
             };
-            ui.checkbox(dl, "enabled##chams", &mut preset.enabled, s);
-            for (name, layer) in [
-                ("secondary", &mut preset.secondary),
-                ("primary", &mut preset.primary),
-                ("overlay", &mut preset.overlay),
-            ] {
-                ui.checkbox(dl, &format!("{name}##chams"), &mut layer.enabled, s);
-                ui.popup(
-                    dl,
-                    &format!("##chams_{name}"),
-                    POPUP_W,
-                    100.0,
-                    s,
-                    |ui, dl| {
-                        ui.combo(
-                            dl,
-                            &format!("material##chams_{name}"),
-                            &mut layer.material,
-                            &yandere_resources::CHAM_MATERIALS,
-                            s,
-                        );
-                        ui.color_picker(dl, &format!("color##chams_{name}"), &mut layer.color, s);
-                    },
-                );
-            }
+            super::camera::chams_controls(ui, dl, preset, "player_chams", s);
             ui.text(
                 dl,
                 "Through-wall materials are marked (iz).",
@@ -1224,14 +1261,125 @@ impl Menu {
         h: f32,
         s: &Style,
     ) {
-        let subtab = self.subtab.min(2);
+        let subtab = self.subtab.min(4);
+        if subtab == 4 {
+            let mut settings = state.settings_mut();
+            super::camera::draw(&mut self.ui, dl, &mut settings.visual, x, y, w, h, s);
+            return;
+        }
+        if subtab == 2 {
+            let mut settings = state.settings_mut();
+            let ambience = &mut settings.visual.ambience;
+            super::weather::draw(&mut self.ui, dl, ambience, x, y, w, h, s);
+            self.ext.weather_on = ambience.weather_on;
+            self.ext.weather_type = ambience.weather;
+            self.ext.weather_col = ambience.weather_color;
+            return;
+        }
         let mut settings = state.settings_mut();
         let settings_ref = &mut *settings;
         let surface = &mut settings_ref.combat.penetration_crosshair;
         let visual = &mut settings_ref.visual;
         let ambience = &mut visual.ambience;
         let items = &mut visual.items;
+        let tracers = &mut visual.tracers;
         let pp = &mut settings_ref.postprocess;
+        if subtab == 3 {
+            let col_w = (w - GAP) * 0.5;
+            self.ui.child(dl, x, y, col_w, h, true, s, |ui, dl| {
+                ui.heading(dl, "Removals", s);
+                ui.checkbox(
+                    dl,
+                    "Remove scope overlay",
+                    &mut visual.viewmodel.remove_scope,
+                    s,
+                );
+                ui.checkbox(
+                    dl,
+                    "Remove / reduce flash",
+                    &mut visual.viewmodel.remove_flash,
+                    s,
+                );
+                if visual.viewmodel.remove_flash {
+                    ui.slider_f32(
+                        dl,
+                        "Flash max alpha",
+                        &mut visual.viewmodel.flash_alpha,
+                        0.0,
+                        255.0,
+                        0,
+                        "",
+                        s,
+                    );
+                }
+                ui.checkbox(
+                    dl,
+                    "No visual recoil",
+                    &mut visual.viewmodel.no_visual_recoil,
+                    s,
+                );
+                ui.checkbox(dl, "Reduce smoke effects", &mut ambience.smoke_removal, s);
+                ui.checkbox(dl, "Remove 3d skybox", &mut self.ext.remove_3d_skybox, s);
+                ui.checkbox(dl, "Remove skybox fog", &mut self.ext.remove_skybox_fog, s);
+            });
+            self.ui
+                .child(dl, x + col_w + GAP, y, col_w, h, true, s, |ui, dl| {
+                    ui.heading(dl, "Custom scope", s);
+                    let scope = &mut visual.viewmodel;
+                    ui.checkbox(dl, "Enable##custom_scope", &mut scope.custom_scope, s);
+                    if scope.custom_scope {
+                        ui.combo(
+                            dl,
+                            "Mode##custom_scope",
+                            &mut scope.custom_scope_mode,
+                            &["Gradient", "Lines"],
+                            s,
+                        );
+                        if scope.custom_scope_mode == 0 {
+                            ui.slider_f32(
+                                dl,
+                                "Gap##custom_scope",
+                                &mut scope.custom_scope_gap,
+                                0.0,
+                                60.0,
+                                0,
+                                " px",
+                                s,
+                            );
+                            ui.slider_f32(
+                                dl,
+                                "Length##custom_scope",
+                                &mut scope.custom_scope_length,
+                                40.0,
+                                400.0,
+                                0,
+                                " px",
+                                s,
+                            );
+                            ui.color_picker(
+                                dl,
+                                "Color##custom_scope",
+                                &mut scope.custom_scope_color,
+                                s,
+                            );
+                        } else {
+                            ui.text(
+                                dl,
+                                "Black lines / fixed 1 px / no blur or spread scaling",
+                                s.text_dim,
+                                0.8,
+                            );
+                        }
+                        ui.text(
+                            dl,
+                            "Custom scope also removes the native scope overlay.",
+                            s.text_dim,
+                            0.8,
+                        );
+                    }
+                });
+            return;
+        }
         if subtab == 0 {
             let col_w = ((w - GAP) * 0.5).max(160.0);
             let right_x = x + col_w + GAP;
@@ -1240,35 +1388,6 @@ impl Menu {
                     ui.heading(dl, "World ESP", s);
                     ui.separator(dl, s);
                     ui.checkbox(dl, "Penetration surface marker", &mut surface.enabled, s);
-                    ui.checkbox(dl, "Custom scope", &mut visual.viewmodel.custom_scope, s);
-                    if visual.viewmodel.custom_scope {
-                        ui.slider_f32(
-                            dl,
-                            "scope gap",
-                            &mut visual.viewmodel.custom_scope_gap,
-                            0.0,
-                            60.0,
-                            0,
-                            " px",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "scope length",
-                            &mut visual.viewmodel.custom_scope_length,
-                            40.0,
-                            400.0,
-                            0,
-                            " px",
-                            s,
-                        );
-                        ui.color_picker(
-                            dl,
-                            "scope color##scope",
-                            &mut visual.viewmodel.custom_scope_color,
-                            s,
-                        );
-                    }
                     ui.checkbox(dl, "dropped weapons", &mut items.enabled, s);
                     if items.enabled {
                         ui.multicombo(
@@ -1304,18 +1423,45 @@ impl Menu {
                 });
             self.ui
                 .child(dl, right_x, y, col_w, h.min(460.0), true, s, |ui, dl| {
-                    ui.heading(dl, "Removals & Local", s);
-                    ui.separator(dl, s);
-                    ui.checkbox(dl, "reduce smoke effects", &mut ambience.smoke_removal, s);
-                    ui.checkbox(dl, "remove 3d skybox", &mut self.ext.remove_3d_skybox, s);
-                    ui.checkbox(dl, "remove skybox fog", &mut self.ext.remove_skybox_fog, s);
-                    ui.separator(dl, s);
-                    ui.text(
-                        dl,
-                        "Flash and recoil removals stay hidden until a backend is wired.",
-                        s.text_dim,
-                        0.85,
-                    );
+                    ui.heading(dl, "Bullet tracers", s);
+                    ui.checkbox(dl, "Enable##bullet_tracers", &mut tracers.bullet_tracers, s);
+                    if tracers.bullet_tracers {
+                        ui.combo(
+                            dl,
+                            "Style##bullet_tracers",
+                            &mut tracers.tracer_style,
+                            &crate::tracers::STYLE_NAMES,
+                            s,
+                        );
+                        if tracers.tracer_style != 1 {
+                            ui.color_picker(
+                                dl,
+                                "Color##bullet_tracers",
+                                &mut tracers.tracer_color,
+                                s,
+                            );
+                        }
+                        ui.slider_f32(
+                            dl,
+                            "Width##bullet_tracers",
+                            &mut tracers.tracer_width,
+                            0.5,
+                            4.0,
+                            1,
+                            " px",
+                            s,
+                        );
+                        ui.slider_f32(
+                            dl,
+                            "Lifetime##bullet_tracers",
+                            &mut tracers.tracer_lifetime,
+                            0.1,
+                            3.0,
+                            1,
+                            " s",
+                            s,
+                        );
+                    }
                 });
         } else if subtab == 1 {
             let col_gap = 10.0;
@@ -1499,404 +1645,6 @@ impl Menu {
                     ui.separator(dl, s);
                 },
             );
-        } else {
-            self.ui.child(dl, x, y, w, h.min(460.0), true, s, |ui, dl| {
-                if subtab == 1 {
-                    ui.heading(dl, "Atmosphere presets", s);
-                    if ui.button(dl, "Moonlit", 90.0, 24.0, s) {
-                        self.ext.world_color = true;
-                        self.ext.world_col = [130, 158, 204, 255];
-                        ambience.lighting = true;
-                        ambience.lighting_intensity = 0.75;
-                        ambience.fog = true;
-                        ambience.fog_density = 0.08;
-                        ambience.fog_end = 6500.0;
-                        self.ext.weather_on = true;
-                        self.ext.weather_type = 0;
-                        self.ext.weather_col = [195, 221, 255, 210];
-                        ambience.weather_density = 2200.0;
-                        ambience.weather_wind = 0.35;
-                        ambience.ambient_particles = false;
-                    }
-                    ui.same_line();
-                    if ui.button(dl, "Ember", 90.0, 24.0, s) {
-                        self.ext.world_color = true;
-                        self.ext.world_col = [230, 173, 132, 255];
-                        ambience.lighting = true;
-                        ambience.lighting_intensity = 0.85;
-                        ambience.fog = false;
-                        self.ext.weather_on = false;
-                        ambience.ambient_particles = true;
-                        ambience.particle_style = 1;
-                        ambience.particle_color = [255, 174, 77, 210];
-                        ambience.particle_density = 130.0;
-                    }
-                    ui.same_line();
-                    if ui.button(dl, "Aurora", 90.0, 24.0, s) {
-                        self.ext.world_color = true;
-                        self.ext.world_col = [137, 207, 194, 255];
-                        ambience.lighting = true;
-                        ambience.lighting_intensity = 0.8;
-                        ambience.fog = false;
-                        self.ext.weather_on = true;
-                        self.ext.weather_type = 2;
-                        self.ext.weather_col = [159, 238, 222, 220];
-                        ambience.weather_density = 1800.0;
-                        ambience.ambient_particles = true;
-                        ambience.particle_style = 0;
-                        ambience.particle_color = [184, 255, 205, 180];
-                        ambience.particle_density = 60.0;
-                    }
-                    ui.separator(dl, s);
-                }
-                if subtab == 0 {
-                    ui.heading(dl, "World overlay", s);
-                    ui.separator(dl, s);
-                    ui.checkbox(dl, "fire area", &mut self.ext.fire_area, s);
-                    ui.popup(dl, "##fire_area_real", POPUP_W, 56.0, s, |ui, dl| {
-                        ui.color_picker(dl, "color##fire_real", &mut self.ext.fire_area_col, s);
-                    });
-                }
-                if subtab == 1 {
-                    const PP_PRESETS: [&str; 9] = [
-                        "Custom",
-                        "Competitive",
-                        "Vibrant",
-                        "Cinematic",
-                        "High Contrast",
-                        "Cold",
-                        "Warm",
-                        "Night Vision",
-                        "Desaturated",
-                    ];
-                    ui.heading(dl, "Ambience", s);
-                    ui.separator(dl, s);
-                    ui.checkbox(dl, "enable ambience##pp", &mut pp.enabled, s);
-                    ui.checkbox(dl, "motion blur##pp", &mut pp.motion_blur, s);
-                    if pp.motion_blur {
-                        ui.slider_f32(
-                            dl,
-                            "blur strength##pp",
-                            &mut pp.motion_blur_strength,
-                            0.0,
-                            2.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.checkbox(dl, "forward blur##pp", &mut pp.motion_blur_forward, s);
-                    }
-                    if pp.enabled {
-                        let mut preset_idx = pp.preset.min(PP_PRESETS.len() - 1);
-                        if ui.combo(dl, "look preset##pp", &mut preset_idx, &PP_PRESETS, s) {
-                            pp.apply_preset(preset_idx);
-                        }
-                        ui.color_picker(dl, "tint color##pp", &mut pp.world_tint, s);
-                        ui.slider_f32(
-                            dl,
-                            "tint intensity##pp",
-                            &mut pp.world_tint_strength,
-                            0.0,
-                            1.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "temperature##pp",
-                            &mut pp.temperature,
-                            -1.0,
-                            1.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(dl, "tint##pp", &mut pp.tint, -1.0, 1.0, 2, "", s);
-                        ui.slider_f32(dl, "vibrance##pp", &mut pp.vibrance, -1.0, 1.0, 2, "", s);
-                        ui.slider_f32(dl, "saturation##pp", &mut pp.saturation, 0.0, 2.0, 2, "", s);
-                        ui.slider_f32(dl, "exposure##pp", &mut pp.exposure, -1.5, 1.5, 2, "", s);
-                        ui.slider_f32(dl, "contrast##pp", &mut pp.contrast, 0.5, 2.0, 2, "", s);
-                        ui.slider_f32(
-                            dl,
-                            "highlights##pp",
-                            &mut pp.highlights,
-                            -1.0,
-                            1.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(dl, "shadows##pp", &mut pp.shadows, -1.0, 1.0, 2, "", s);
-                        ui.slider_f32(dl, "gamma##pp", &mut pp.gamma, 0.5, 2.0, 2, "", s);
-                        ui.slider_f32(dl, "sharpen##pp", &mut pp.sharpen, 0.0, 1.5, 2, "", s);
-                        ui.slider_f32(dl, "clarity##pp", &mut pp.clarity, -1.0, 1.0, 2, "", s);
-                        ui.slider_f32(
-                            dl,
-                            "hdr toning##pp",
-                            &mut pp.hdr_toning,
-                            -1.0,
-                            1.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(dl, "bloom##pp", &mut pp.bloom, 0.0, 1.0, 2, "", s);
-                        ui.slider_f32(dl, "nightmode##pp", &mut pp.nightmode, 0.0, 1.0, 2, "", s);
-                        ui.slider_f32(dl, "vignette##pp", &mut pp.vignette, 0.0, 1.0, 2, "", s);
-                    }
-                    ui.separator(dl, s);
-                    ui.checkbox(dl, "world material", &mut self.ext.world_mat, s);
-                    ui.popup(dl, "##world_material_real", POPUP_W, 88.0, s, |ui, dl| {
-                        ui.combo(
-                            dl,
-                            "material",
-                            &mut self.ext.world_mat_type,
-                            &WORLD_MATERIAL_TYPES,
-                            s,
-                        );
-                        ui.color_picker(
-                            dl,
-                            "color##world_material_real",
-                            &mut self.ext.world_mat_col,
-                            s,
-                        );
-                    });
-                    ui.checkbox(dl, "world color", &mut self.ext.world_color, s);
-                    ui.popup(dl, "##world_color_real", POPUP_W, 56.0, s, |ui, dl| {
-                        ui.color_picker(dl, "color##world_real", &mut self.ext.world_col, s);
-                    });
-                    ui.separator(dl, s);
-                    ui.heading(dl, "Scene", s);
-                    ui.checkbox(dl, "remove 3d skybox", &mut self.ext.remove_3d_skybox, s);
-                    ui.checkbox(dl, "remove skybox fog", &mut self.ext.remove_skybox_fog, s);
-                    ui.separator(dl, s);
-                    ui.heading(dl, "Lighting", s);
-                    ui.checkbox(dl, "lighting", &mut ambience.lighting, s);
-                    if ambience.lighting {
-                        ui.slider_f32(
-                            dl,
-                            "intensity##light",
-                            &mut ambience.lighting_intensity,
-                            0.0,
-                            4.0,
-                            2,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.separator(dl, s);
-                    ui.heading(dl, "Fog", s);
-                    ui.checkbox(dl, "fog override", &mut ambience.fog, s);
-                    if ambience.fog {
-                        ui.slider_f32(
-                            dl,
-                            "density##fog",
-                            &mut ambience.fog_density,
-                            0.0,
-                            1.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "end##fog",
-                            &mut ambience.fog_end,
-                            0.0,
-                            20_000.0,
-                            0,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.separator(dl, s);
-                    ui.heading(dl, "Post", s);
-                    ui.checkbox(dl, "bloom", &mut ambience.bloom, s);
-                    if ambience.bloom {
-                        ui.slider_f32(
-                            dl,
-                            "strength##bloom",
-                            &mut ambience.bloom_strength,
-                            0.0,
-                            4.0,
-                            2,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.checkbox(dl, "gamma", &mut ambience.gamma, s);
-                    if ambience.gamma {
-                        ui.slider_f32(
-                            dl,
-                            "value##gamma",
-                            &mut ambience.gamma_value,
-                            0.5,
-                            4.0,
-                            2,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.checkbox(dl, "depth of field", &mut ambience.dof, s);
-                    if ambience.dof {
-                        ui.slider_f32(
-                            dl,
-                            "near blur##dof",
-                            &mut ambience.dof_near_blurry,
-                            0.0,
-                            2_000.0,
-                            0,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "far blur##dof",
-                            &mut ambience.dof_far_blurry,
-                            0.0,
-                            2_000.0,
-                            0,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.separator(dl, s);
-                }
-                if subtab == 2 {
-                    ui.heading(dl, "Weather", s);
-                    ui.checkbox(dl, "weather", &mut self.ext.weather_on, s);
-                    if self.ext.weather_on {
-                        ui.combo(
-                            dl,
-                            "type##weather_real",
-                            &mut self.ext.weather_type,
-                            &WEATHER_TYPES,
-                            s,
-                        );
-                        ui.color_picker(dl, "color##weather_real", &mut self.ext.weather_col, s);
-                        ui.slider_f32(
-                            dl,
-                            "density##rain",
-                            &mut ambience.weather_density,
-                            0.0,
-                            10_000.0,
-                            0,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "speed##weather",
-                            &mut ambience.weather_speed,
-                            0.1,
-                            4.0,
-                            2,
-                            "",
-                            s,
-                        );
-                        ui.slider_f32(
-                            dl,
-                            "wind##weather",
-                            &mut ambience.weather_wind,
-                            -2.0,
-                            2.0,
-                            2,
-                            "",
-                            s,
-                        );
-                    }
-                    if self.ext.weather_on && self.ext.weather_type == 1 {
-                        ui.checkbox(dl, "wet world", &mut ambience.wet_world, s);
-                        if ambience.wet_world {
-                            ui.slider_f32(
-                                dl,
-                                "wetness##rain_world",
-                                &mut ambience.wet_world_density,
-                                0.0,
-                                4.0,
-                                2,
-                                "",
-                                s,
-                            );
-                            ui.slider_f32(
-                                dl,
-                                "ripple speed##rain_world",
-                                &mut ambience.wet_world_speed,
-                                0.0,
-                                4.0,
-                                2,
-                                "",
-                                s,
-                            );
-                        }
-                    }
-                    if self.ext.weather_on && self.ext.weather_type == 1 {
-                        ui.checkbox(dl, "lightning", &mut ambience.rain_lightning, s);
-                        ui.popup(
-                            dl,
-                            "##rain_lightning_options",
-                            POPUP_W,
-                            132.0,
-                            s,
-                            |ui, dl| {
-                                ui.color_picker(
-                                    dl,
-                                    "bolt color##storm",
-                                    &mut ambience.rain_lightning_color,
-                                    s,
-                                );
-                                ui.slider_f32(
-                                    dl,
-                                    "interval##storm",
-                                    &mut ambience.rain_lightning_interval,
-                                    2.0,
-                                    60.0,
-                                    1,
-                                    "s",
-                                    s,
-                                );
-                                ui.slider_f32(
-                                    dl,
-                                    "duration##storm",
-                                    &mut ambience.rain_lightning_duration,
-                                    0.15,
-                                    0.8,
-                                    2,
-                                    "s",
-                                    s,
-                                );
-                            },
-                        );
-                    }
-                    ui.checkbox(dl, "ambient particles", &mut ambience.ambient_particles, s);
-                    if ambience.ambient_particles {
-                        ui.combo(
-                            dl,
-                            "style##particles",
-                            &mut ambience.particle_style,
-                            &["Fireflies", "Embers"],
-                            s,
-                        );
-                        ui.color_picker(dl, "color##particles", &mut ambience.particle_color, s);
-                        ui.slider_f32(
-                            dl,
-                            "density##particles",
-                            &mut ambience.particle_density,
-                            0.0,
-                            192.0,
-                            0,
-                            "",
-                            s,
-                        );
-                    }
-                    ui.separator(dl, s);
-                }
-                if subtab == 1 {
-                    ui.heading(dl, "Smoke", s);
-                    ui.checkbox(dl, "reduce smoke effects", &mut ambience.smoke_removal, s);
-                }
-            });
         }
         self.ext.lighting = ambience.lighting;
         self.ext.lighting_int = ambience.lighting_intensity;
@@ -1914,7 +1662,6 @@ impl Menu {
         h: f32,
         s: &Style,
     ) {
-        use crate::skin_inspect::Request;
         use yandere_config::settings::AppliedSkin;
         use yandere_config::skin_catalog::{paint_kit, PAINT_CATALOG};
         let mut settings = state.settings_mut();
@@ -2148,7 +1895,7 @@ impl Menu {
                 self.skin_scroll = 0;
                 self.skin_dragging = false;
                 crate::skin_inspect::park();
-            crate::item_preview::clear_request();
+                crate::item_preview::clear_request();
                 return;
             }
             let label = paint_kit(self.skin_draft.paint_kit_id)
@@ -2220,13 +1967,16 @@ impl Menu {
                     );
                     ui.slider_i32(
                         dl,
-                        "Seed##skin_opt_seed",
+                        "Pattern (Seed)##skin_opt_seed",
                         &mut self.skin_draft.seed,
                         0,
                         1000,
                         "",
                         s,
                     );
+                    if ui.button(dl, "Random pattern", 132.0, 22.0, s) {
+                        self.skin_draft.seed = random_pattern_seed();
+                    }
                     ui.wear_slider(dl, "Wear##skin_opt_wear", &mut self.skin_draft.wear, s);
                     let mut st_idx = usize::from(self.skin_draft.stattrak);
                     if ui.combo(dl, "StatTrak##skin_opt_st", &mut st_idx, &STATTRAK_MODES, s) {
@@ -2409,7 +2159,12 @@ impl Menu {
                     && !self.ui.overlay_blocking()
                     && self.ui.inside(card_rect.0, card_rect.1, cw, ch)
                 {
-                    self.skin_draft.paint_kit_id = kit.id;
+                    if self.skin_draft.paint_kit_id != kit.id {
+                        self.skin_draft.paint_kit_id = kit.id;
+                        if is_pattern_finish(kit.id) {
+                            self.skin_draft.seed = random_pattern_seed();
+                        }
+                    }
                 }
                 dl.inventory_icon(
                     item.def_index,
@@ -2441,15 +2196,7 @@ impl Menu {
                     s.text,
                 );
             }
-            crate::skin_inspect::set_request(Some(Request {
-                rect: [rect.0, rect.1, rect.2, model_h],
-                definition: item.def_index,
-                paint: self.skin_draft.paint_kit_id,
-                yaw: skins.inspect_yaw,
-                pitch: skins.inspect_pitch,
-                zoom: skins.inspect_zoom,
-                show_model: true,
-            }));
+            crate::skin_inspect::set_request(None);
             crate::item_preview::set_request(crate::item_preview::ItemRequest {
                 x: rect.0,
                 y: rect.1,
@@ -2460,20 +2207,25 @@ impl Menu {
                 seed: self.skin_draft.seed,
                 wear: self.skin_draft.wear,
             });
-            if !crate::skin_inspect::capture_ready() {
-                let message = crate::skin_inspect::error()
-                    .unwrap_or_else(|| "Preparing weapon mesh...".into());
-                dl.text(rect.0 + 12.0, rect.1 + 14.0, &message, s.text_dim, 0.8);
-            } else if self.skin_draft.paint_kit_id != 0
-                && !yandere_resources::weapon_finishes::has_texture(self.skin_draft.paint_kit_id)
-            {
-                dl.text(
-                    rect.0 + 12.0,
-                    rect.1 + 14.0,
-                    "Preview: base finish",
-                    s.text_dim,
-                    0.8,
-                );
+            if is_pattern_finish(self.skin_draft.paint_kit_id) {
+                let pat_x = rect.0 + 12.0;
+                let pat_y = rect.1 + 10.0;
+                let pat_w = 190.0;
+                self.ui
+                    .child(dl, pat_x, pat_y, pat_w, 54.0, false, s, |ui, dl| {
+                        ui.slider_i32(
+                            dl,
+                            "Pattern##skin_inline_pattern",
+                            &mut self.skin_draft.seed,
+                            0,
+                            1000,
+                            "",
+                            s,
+                        );
+                        if ui.button(dl, "Random", 78.0, 20.0, s) {
+                            self.skin_draft.seed = random_pattern_seed();
+                        }
+                    });
             }
             if self
                 .ui
@@ -2620,7 +2372,7 @@ impl Menu {
         crate::skin_inspect::park();
     }
 
-    /// Three-column layout from His yandere-minimal.html; existing actions stay connected.
+    /// Two-column groups fill the selected page; existing actions stay connected.
     fn draw_misc_real(
         &mut self,
         dl: &mut DrawList,
@@ -2632,30 +2384,12 @@ impl Menu {
         s: &Style,
     ) {
         let mut settings = state.settings_mut();
-        let first = w * 1.12 / 3.12;
-        let other = w / 3.12;
-        let inset = 22.0;
-        dl.line(x + first, y, x + first, y + h, 1.0, s.border);
-        dl.line(
-            x + first + other,
-            y,
-            x + first + other,
-            y + h,
-            1.0,
-            s.border,
-        );
-        self.ui.child(
-            dl,
-            x,
-            y,
-            (first - inset).max(100.0),
-            h,
-            false,
-            s,
-            |ui, dl| {
+        let panel_w = (w - GAP) * 0.5;
+        if self.subtab == 0 {
+            self.ui.child(dl, x, y, panel_w, h, true, s, |ui, dl| {
                 let misc = &mut settings.misc;
 
-                ui.separator(dl, s);
+                ui.heading(dl, "Movement", s);
                 ui.bound_checkbox(
                     dl,
                     "Bunny hop",
@@ -2664,7 +2398,6 @@ impl Menu {
                     s,
                     movement_binding,
                 );
-                ui.checkbox(dl, "Predict landing", &mut misc.movement.prediction_bhop, s);
                 ui.checkbox(dl, "Auto strafe", &mut misc.autostrafe, s);
                 ui.bound_checkbox(
                     dl,
@@ -2677,56 +2410,91 @@ impl Menu {
                 ui.checkbox(dl, "Mini jump", &mut misc.movement.mini_jump, s);
                 ui.bound_checkbox(
                     dl,
-                    "Edge jump",
-                    &mut misc.movement.edgejump,
-                    &mut misc.movement.edgejump_bind,
+                    "Auto peek",
+                    &mut misc.movement.auto_peek,
+                    &mut misc.movement.auto_peek_bind,
                     s,
                     movement_binding,
                 );
-                ui.checkbox(dl, "Edge stop", &mut misc.movement.edgestop, s);
-                ui.separator(dl, s);
-                ui.bound_checkbox(
-                    dl,
-                    "Edge guide",
-                    &mut misc.movement.edgebug,
-                    &mut misc.movement.edge_guide_bind,
-                    s,
-                    movement_binding,
-                );
-                ui.bound_checkbox(
-                    dl,
-                    "Pixel surf",
-                    &mut misc.movement.pixel_surf,
-                    &mut misc.movement.surf_bind,
-                    s,
-                    movement_binding,
-                );
-                if misc.movement.pixel_surf {
-                    ui.checkbox(
+                if misc.movement.auto_peek {
+                    ui.combo(
                         dl,
-                        "Pixel surf silent",
-                        &mut misc.movement.pixel_surf_silent,
+                        "Auto peek mode",
+                        &mut misc.movement.auto_peek_mode,
+                        &["On Shot", "Default"],
                         s,
                     );
                 }
-                ui.text(
+                ui.bound_checkbox(
                     dl,
-                    "Forecast and guide modes are experimental.",
-                    s.text_dim,
-                    0.8,
+                    "Slow walk",
+                    &mut misc.movement.slow_walk,
+                    &mut misc.movement.slow_walk_bind,
+                    s,
+                    movement_binding,
                 );
-            },
-        );
-        self.ui.child(
-            dl,
-            x + first + inset,
-            y,
-            (other - inset * 2.0).max(100.0),
-            h,
-            false,
-            s,
-            |ui, dl| {
+                if misc.movement.slow_walk {
+                    ui.slider_f32(
+                        dl,
+                        "Slow walk speed",
+                        &mut misc.movement.slow_walk_speed,
+                        0.10,
+                        0.80,
+                        2,
+                        "x",
+                        s,
+                    );
+                }
+            });
+            self.ui
+                .child(dl, x + panel_w + GAP, y, panel_w, h, true, s, |ui, dl| {
+                    let misc = &mut settings.misc;
+                    ui.heading(dl, "Edges & surfaces", s);
+                    ui.bound_checkbox(
+                        dl,
+                        "Edge jump",
+                        &mut misc.movement.edgejump,
+                        &mut misc.movement.edgejump_bind,
+                        s,
+                        movement_binding,
+                    );
+                    ui.checkbox(dl, "Edge stop", &mut misc.movement.edgestop, s);
+                    ui.bound_checkbox(
+                        dl,
+                        "Edge guide",
+                        &mut misc.movement.edgebug,
+                        &mut misc.movement.edge_guide_bind,
+                        s,
+                        movement_binding,
+                    );
+                    ui.bound_checkbox(
+                        dl,
+                        "Pixel surf",
+                        &mut misc.movement.pixel_surf,
+                        &mut misc.movement.surf_bind,
+                        s,
+                        movement_binding,
+                    );
+                    if misc.movement.pixel_surf {
+                        ui.checkbox(
+                            dl,
+                            "Pixel surf silent",
+                            &mut misc.movement.pixel_surf_silent,
+                            s,
+                        );
+                    }
+                    ui.text(
+                        dl,
+                        "Forecast and guide modes are experimental.",
+                        s.text_dim,
+                        0.8,
+                    );
+                });
+        }
+        if self.subtab == 1 {
+            self.ui.child(dl, x, y, panel_w, h, true, s, |ui, dl| {
                 use crate::movement_ui::{self, Action};
+                ui.heading(dl, "Practice recorder", s);
                 ui.text_input(
                     dl,
                     "##route_name",
@@ -2766,93 +2534,96 @@ impl Menu {
                 if ui.command_row(dl, "Abort playback", "Esc", true, s) {
                     movement_ui::action(Action::Stop, &self.route_name, 0);
                 }
-                ui.separator(dl, s);
-                ui.checkbox(dl, "Show timeline", &mut self.route_timeline, s);
-                ui.disabled_check(dl, "Autosave after recording", s);
-                let cursor = ui.cursor();
-                let button_w = (ui.avail_w() - 8.0) * 0.5;
-                if ui.button(dl, "Save", button_w, 38.0, s) {
-                    movement_ui::action(Action::Save, &self.route_name, 0);
-                }
-                ui.same_line();
-                if ui.button(dl, "Load", button_w, 38.0, s) {
-                    movement_ui::action(Action::Load, &self.route_name, 0);
-                }
-                // Outline only these two reference buttons; other controls keep their own surfaces.
-                for bx in [cursor.x, cursor.x + button_w + 8.0] {
-                    dl.outline_rounded(bx, cursor.y, button_w, 38.0, 4.0, 1.0, [44, 44, 44, 255]);
-                }
-                if info.total > 0 || info.record_active || info.play_active || info.status != "Idle"
-                {
-                    ui.mono(
-                        dl,
-                        &format!("{} / {}  {}", info.cursor, info.total, info.status),
-                        s,
-                    );
-                }
-                if self.route_timeline && info.total > 0 {
-                    if !ui.mouse_down() {
-                        self.route_seek = info.cursor.min(info.total - 1) as i32;
+            });
+            self.ui
+                .child(dl, x + panel_w + GAP, y, panel_w, h, true, s, |ui, dl| {
+                    use crate::movement_ui::{self, Action};
+                    let info = movement_ui::info();
+                    ui.heading(dl, "Route storage & timeline", s);
+                    ui.checkbox(dl, "Show timeline", &mut self.route_timeline, s);
+                    ui.disabled_check(dl, "Autosave after recording", s);
+                    let cursor = ui.cursor();
+                    let button_w = (ui.avail_w() - 8.0) * 0.5;
+                    if ui.button(dl, "Save", button_w, 38.0, s) {
+                        movement_ui::action(Action::Save, &self.route_name, 0);
                     }
-                    if ui.timeline(dl, &mut self.route_seek, info.total, s) {
-                        movement_ui::action(
-                            Action::Seek,
-                            &self.route_name,
-                            self.route_seek as usize,
+                    ui.same_line();
+                    if ui.button(dl, "Load", button_w, 38.0, s) {
+                        movement_ui::action(Action::Load, &self.route_name, 0);
+                    }
+                    // Outline only these two reference buttons; other controls keep their own surfaces.
+                    for bx in [cursor.x, cursor.x + button_w + 8.0] {
+                        dl.outline_rounded(
+                            bx,
+                            cursor.y,
+                            button_w,
+                            38.0,
+                            4.0,
+                            1.0,
+                            [44, 44, 44, 255],
                         );
                     }
-                }
-            },
-        );
-        self.ui.child(
-            dl,
-            x + first + other + inset,
-            y,
-            (other - inset).max(100.0),
-            h,
-            false,
-            s,
-            |ui, dl| {
+                    if info.total > 0
+                        || info.record_active
+                        || info.play_active
+                        || info.status != "Idle"
+                    {
+                        ui.mono(
+                            dl,
+                            &format!("{} / {}  {}", info.cursor, info.total, info.status),
+                            s,
+                        );
+                    }
+                    if self.route_timeline && info.total > 0 {
+                        if !ui.mouse_down() {
+                            self.route_seek = info.cursor.min(info.total - 1) as i32;
+                        }
+                        if ui.timeline(dl, &mut self.route_seek, info.total, s) {
+                            movement_ui::action(
+                                Action::Seek,
+                                &self.route_name,
+                                self.route_seek as usize,
+                            );
+                        }
+                    }
+                });
+        }
+        if self.subtab == 2 {
+            self.ui.child(dl, x, y, panel_w, h, true, s, |ui, dl| {
                 let misc = &mut settings.misc;
+                ui.heading(dl, "HUD & media", s);
                 ui.checkbox(dl, "Watermark", &mut misc.watermark, s);
                 ui.checkbox(dl, "Hotkeys", &mut self.ext.hotkeys_hud, s);
                 ui.checkbox(dl, "Spectators", &mut self.ext.spectator_list, s);
-                ui.checkbox(dl, "Indicators", &mut self.ext.indicators_hud, s);
                 ui.checkbox(dl, "Spotify player", &mut self.ext.spotify_hud, s);
                 ui.separator(dl, s);
+                ui.heading(dl, "Events & radar", s);
                 ui.checkbox(dl, "Hit log", &mut misc.hit_log, s);
                 ui.checkbox(dl, "Miss log", &mut misc.miss_log, s);
                 ui.checkbox(dl, "Reveal radar", &mut misc.reveal_radar, s);
-                ui.separator(dl, s);
-                let vm = &mut settings.visual.viewmodel;
-                ui.checkbox(dl, "Third person", &mut vm.thirdperson, s);
-                ui.popup(dl, "##camera_third_person", POPUP_W, 90.0, s, |ui, dl| {
-                    ui.slider_f32(dl, "distance", &mut vm.tp_dist, 35.0, 200.0, 0, "", s);
-                    ui.slider_f32(dl, "collision radius", &mut vm.tp_hull, 0.0, 20.0, 1, "", s);
-                });
-                ui.checkbox(dl, "Viewmodel", &mut vm.adjust, s);
-                ui.popup(dl, "##camera_viewmodel", POPUP_W, 150.0, s, |ui, dl| {
-                    for (index, label) in
-                        ["offset x", "offset y", "offset z"].into_iter().enumerate()
-                    {
-                        ui.slider_f32(dl, label, &mut vm.offset[index], -10.0, 10.0, 1, "", s);
-                    }
-                    ui.slider_f32(dl, "fov", &mut vm.offset[3], 54.0, 90.0, 0, "", s);
-                });
-                ui.checkbox(dl, "Camera FOV", &mut vm.fov_override, s);
-                ui.popup(dl, "##camera_fov_live", POPUP_W, 120.0, s, |ui, dl| {
-                    ui.slider_f32(dl, "fov", &mut vm.fov_value, 60.0, 150.0, 0, "", s);
-                    ui.checkbox(dl, "scoped override", &mut vm.scoped_fov_override, s);
-                    ui.slider_f32(dl, "scoped fov", &mut vm.scoped_fov, 10.0, 90.0, 0, "", s);
-                });
-                ui.layout_segment(dl, &mut self.top_nav, s);
-                settings.menu.layout = if self.top_nav {
-                    MenuLayout::TopTabs
-                } else {
-                    MenuLayout::Sidebar
-                };
-            },
-        );
+            });
+            self.ui.child(
+                dl,
+                x + panel_w + GAP,
+                y,
+                (w - panel_w - GAP).max(100.0),
+                h,
+                true,
+                s,
+                |ui, dl| {
+                    ui.heading(dl, "Menu appearance", s);
+                    ui.color_picker(dl, "Accent color", &mut settings.menu.accent, s);
+                    ui.separator(dl, s);
+                    ui.heading(dl, "Navigation", s);
+                    ui.layout_segment(dl, &mut self.top_nav, s);
+                    settings.menu.layout = if self.top_nav {
+                        MenuLayout::TopTabs
+                    } else {
+                        MenuLayout::Sidebar
+                    };
+                },
+            );
+        }
         self.ext.jumpbug = settings.misc.movement.jumpbug;
         self.ext.mini_jump = settings.misc.movement.mini_jump;
         self.ext.edgejump = settings.misc.movement.edgejump;
@@ -2863,6 +2634,11 @@ impl Menu {
     fn menu_covers(&self, x: f32, y: f32) -> bool {
         let (mx, my, mw, mh) = self.menu_rect;
         x >= mx && x <= mx + mw && y >= my && y <= my + mh
+    }
+
+    fn menu_overlaps_rect(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let (mx, my, mw, mh) = self.menu_rect;
+        self.ui.overlay_blocking() || (x < mx + mw && x + w > mx && y < my + mh && y + h > my)
     }
 
     /// Port of C++ `ui::position`: normalized placement plus header drag with 4px snapping.
@@ -2886,7 +2662,12 @@ impl Menu {
                 (my + ny.clamp(0.0, 1.0) * (screen_h - my * 2.0 - h).max(0.0)).floor(),
             )
         };
-        let (nx, ny) = (self.ext.hud_pos[id][0], self.ext.hud_pos[id][1]);
+        let position = if id == 2 {
+            self.ext.spotify_pos
+        } else {
+            self.ext.hud_pos[id]
+        };
+        let (nx, ny) = (position[0], position[1]);
         let (mut x, mut y) = place(nx, ny);
         let mouse = self.ui.mouse();
         let down = self.ui.mouse_down();
@@ -2912,7 +2693,11 @@ impl Menu {
             let snap = |v: f32| (v / 4.0).round() * 4.0;
             let new_nx = ((snap(mouse.x - self.hud_drag_offset.x) - mx) / free_w).clamp(0.0, 1.0);
             let new_ny = ((snap(mouse.y - self.hud_drag_offset.y) - my) / free_h).clamp(0.0, 1.0);
-            self.ext.hud_pos[id] = [new_nx, new_ny];
+            if id == 2 {
+                self.ext.spotify_pos = [new_nx, new_ny];
+            } else {
+                self.ext.hud_pos[id] = [new_nx, new_ny];
+            }
             (x, y) = place(new_nx, new_ny);
         }
         (x, y)
@@ -2935,132 +2720,38 @@ impl Menu {
 
         crate::music::set_art_rect(None);
         if self.ext.spotify_hud {
-            if let Some(track) = crate::music::snapshot() {
-                let w = 380.0;
-                let h = 126.0;
-                static SPOTIFY_POS: parking_lot::Mutex<Option<(f32, f32)>> =
-                    parking_lot::Mutex::new(None);
-                static SPOTIFY_DRAG: parking_lot::Mutex<Option<(f32, f32)>> =
-                    parking_lot::Mutex::new(None);
-                let (mut x, mut y) = {
-                    let mut pos = SPOTIFY_POS.lock();
-                    *pos.get_or_insert_with(|| {
-                        (((screen_w - w) * 0.5).max(8.0), (screen_h - 146.0).max(8.0))
-                    })
-                };
-                if self.open {
-                    let mouse = self.ui.mouse();
-                    let down = self.ui.mouse_down();
-                    let mut drag = SPOTIFY_DRAG.lock();
-                    if !down {
-                        *drag = None;
-                    } else if drag.is_none()
-                        && self.ui.mouse_clicked()
-                        && !self.ui.overlay_blocking()
-                        && !self.menu_covers(mouse.x, mouse.y)
-                        && mouse.x >= x
-                        && mouse.x < x + w
-                        && mouse.y >= y
-                        && mouse.y < y + 66.0
-                    {
-                        *drag = Some((mouse.x - x, mouse.y - y));
-                    }
-                    if let Some((ox, oy)) = *drag {
-                        x = (mouse.x - ox).clamp(8.0, (screen_w - w - 8.0).max(8.0));
-                        y = (mouse.y - oy).clamp(8.0, (screen_h - h - 8.0).max(8.0));
-                        *SPOTIFY_POS.lock() = Some((x, y));
-                    }
-                } else {
-                    *SPOTIFY_DRAG.lock() = None;
+            let track = crate::music::snapshot();
+            let (x, y) = self.place_hud(
+                2,
+                crate::hud::MUSIC_WIDTH,
+                crate::hud::MUSIC_HEIGHT,
+                screen_w,
+                screen_h,
+                crate::hud::HEADER_HEIGHT,
+            );
+            let mouse = self.ui.mouse();
+            let can_interact =
+                self.open && !self.ui.overlay_blocking() && !self.menu_covers(mouse.x, mouse.y);
+            let hovered = can_interact
+                .then(|| {
+                    crate::hud::music_controls(x, y)
+                        .iter()
+                        .position(|&rect| crate::hud::contains(rect, mouse.x, mouse.y))
+                })
+                .flatten();
+            crate::hud::draw_music(dl, x, y, track.as_ref(), s.accent, hovered);
+            if track.as_ref().is_some_and(|track| track.art.is_some()) {
+                let rect = crate::hud::music_art_rect(x, y);
+                let visible =
+                    !self.open || !self.menu_overlaps_rect(rect.0, rect.1, rect.2, rect.3);
+                if visible {
+                    crate::music::set_art_rect(Some(rect));
                 }
-                x = x.clamp(8.0, (screen_w - w - 8.0).max(8.0));
-                y = y.clamp(8.0, (screen_h - h - 8.0).max(8.0));
-                dl.chamfered_panel(x, y, w, h, 5.0, [8, 8, 10, 240], [36, 36, 40, 255]);
-                dl.rect(x + 14.0, y, 42.0, 2.0, s.text);
-                dl.rect_rounded(x + 12.0, y + 14.0, 76.0, 76.0, 3.0, s.elevated);
-                if !self.open || !self.menu_covers(x + 50.0, y + 52.0) {
-                    crate::music::set_art_rect(Some((x + 14.0, y + 16.0, 72.0, 72.0)));
+            }
+            if track.is_some() && self.ui.mouse_clicked() {
+                if let Some(index) = hovered {
+                    crate::music::command(index as u8 + 1);
                 }
-                dl.text(x + 100.0, y + 12.0, "SPOTIFY", s.text, 0.75);
-                let status = if track.playing { "PLAYING" } else { "PAUSED" };
-                dl.text(
-                    x + w - 14.0 - dl.text_width(status, 0.65),
-                    y + 13.0,
-                    status,
-                    s.text_dim,
-                    0.65,
-                );
-                let title = if track.title.trim().is_empty() {
-                    "Unknown title"
-                } else {
-                    track.title.as_str()
-                };
-                let title = dl.truncate(title, w - 114.0, 1.0);
-                let artist = dl.truncate(&track.artist, w - 114.0, 0.85);
-                dl.text(x + 100.0, y + 30.0, &title, s.text, 1.0);
-                dl.text(x + 100.0, y + 49.0, &artist, s.text_dim, 0.85);
-                for (i, id) in ["##music_previous", "##music_play", "##music_next"]
-                    .iter()
-                    .enumerate()
-                {
-                    let bx = x + 100.0 + i as f32 * 38.0;
-                    if self.open && self.ui.button_at(dl, id, bx, y + 69.0, 30.0, 22.0, &s) {
-                        crate::music::command(i as u8 + 1);
-                    }
-                    let cx = bx + 15.0;
-                    let cy = y + 80.0;
-                    let color = if i == 1 { s.text } else { s.text_dim };
-                    match i {
-                        0 => {
-                            dl.rect(cx - 5.0, cy - 4.0, 1.5, 8.0, color);
-                            dl.convex_poly(
-                                &[(cx + 4.0, cy - 4.0), (cx - 3.0, cy), (cx + 4.0, cy + 4.0)],
-                                color,
-                            );
-                        }
-                        1 if track.playing => {
-                            dl.rect(cx - 4.0, cy - 4.0, 2.5, 8.0, color);
-                            dl.rect(cx + 1.5, cy - 4.0, 2.5, 8.0, color);
-                        }
-                        1 => dl.convex_poly(
-                            &[(cx - 3.0, cy - 5.0), (cx + 5.0, cy), (cx - 3.0, cy + 5.0)],
-                            color,
-                        ),
-                        _ => {
-                            dl.rect(cx + 4.0, cy - 4.0, 1.5, 8.0, color);
-                            dl.convex_poly(
-                                &[(cx - 4.0, cy - 4.0), (cx + 3.0, cy), (cx - 4.0, cy + 4.0)],
-                                color,
-                            );
-                        }
-                    }
-                }
-                let elapsed = if track.playing {
-                    track.sampled.elapsed().as_secs_f64()
-                } else {
-                    0.0
-                };
-                let position = (track.position + elapsed).clamp(0.0, track.duration.max(0.0));
-                let fraction = if track.duration > 0.0 {
-                    (position / track.duration) as f32
-                } else {
-                    0.0
-                };
-                dl.rect_rounded(x + 12.0, y + 99.0, w - 24.0, 3.0, 1.5, s.border);
-                dl.rect_rounded(x + 12.0, y + 99.0, (w - 24.0) * fraction, 3.0, 1.5, s.text);
-                let timestamp = |seconds: f64| {
-                    let t = seconds.max(0.0) as u64;
-                    format!("{}:{:02}", t / 60, t % 60)
-                };
-                dl.text(x + 12.0, y + 108.0, &timestamp(position), s.text_dim, 0.7);
-                let end = timestamp(track.duration);
-                dl.text(
-                    x + w - 12.0 - dl.text_width(&end, 0.7),
-                    y + 108.0,
-                    &end,
-                    s.text_dim,
-                    0.7,
-                );
             }
         }
 
@@ -3154,12 +2845,12 @@ impl Menu {
             dl.pop_clip();
         }
 
-        // Show actual configured movement binds and their published runtime state.
+        // Actual configured movement binds and published runtime activity.
         if self.ext.hotkeys_hud {
             let settings = state.settings();
             let movement = &settings.misc.movement;
             let (bhop, edgejump, jumpbug) = yandere_core::state::movement_activity();
-            let mut rows: Vec<(&str, String)> = Vec::new();
+            let mut rows = Vec::with_capacity(3);
             for (name, enabled, active, bind) in [
                 ("bhop", settings.misc.bhop, bhop, movement.bhop_bind),
                 (
@@ -3180,72 +2871,33 @@ impl Menu {
                 } else {
                     "hold"
                 };
-                let key = MOVEMENT_BIND_KEYS
-                    .iter()
-                    .position(|&key| key == bind.key)
-                    .map(|i| MOVEMENT_BIND_NAMES[i].to_owned())
-                    .unwrap_or_else(|| format!("VK {:02X}", bind.key));
-                let status = if active { "active" } else { "idle" };
-                let label = if bind.key == 0 {
-                    format!("{mode} / {status}")
+                let key = if bind.key == 0 {
+                    "on".to_owned()
                 } else {
-                    format!("{key} / {mode} / {status}")
+                    MOVEMENT_BIND_KEYS
+                        .iter()
+                        .position(|&key| key == bind.key)
+                        .map(|i| MOVEMENT_BIND_NAMES[i].to_owned())
+                        .unwrap_or_else(|| format!("VK {:02X}", bind.key))
                 };
-                rows.push((name, label));
+                rows.push(crate::hud::BindRow {
+                    name,
+                    key,
+                    mode,
+                    active,
+                });
             }
             drop(settings);
-            if rows.is_empty() && !self.open {
-                // An empty runtime widget is intentionally hidden outside menu edit mode.
-            } else {
-                let w = 248.0;
-                let header_h = 28.0;
-                let row_h = 24.0;
-                let h = header_h + rows.len() as f32 * row_h + 4.0;
-                let (x, y) = self.place_hud(1, w, h, screen_w, screen_h, header_h);
-                dl.hud_panel(x, y, w, h, s.accent);
-                dl.text(
-                    x + 12.0,
-                    (y + (header_h - th) * 0.5).floor(),
-                    "hotkeys",
-                    s.text,
-                    1.0,
+            if !rows.is_empty() || self.open {
+                let (x, y) = self.place_hud(
+                    1,
+                    crate::hud::BINDS_WIDTH,
+                    crate::hud::binds_height(rows.len()),
+                    screen_w,
+                    screen_h,
+                    crate::hud::HEADER_HEIGHT,
                 );
-                let count = rows.len().to_string();
-                let cw = dl.text_width(&count, 1.0);
-                dl.text(
-                    x + w - cw - 12.0,
-                    (y + (header_h - th) * 0.5).floor(),
-                    &count,
-                    s.text_dim,
-                    1.0,
-                );
-                dl.line(
-                    x + 1.0,
-                    y + header_h,
-                    x + w - 1.0,
-                    y + header_h,
-                    1.0,
-                    s.border,
-                );
-                for (i, (name, val)) in rows.iter().enumerate() {
-                    let ry = y + header_h + i as f32 * row_h;
-                    dl.rect(x + 4.0, ry + 8.0, 2.0, 8.0, s.text);
-                    dl.text(
-                        x + 12.0,
-                        (ry + (row_h - th) * 0.5).floor(),
-                        name,
-                        s.text,
-                        1.0,
-                    );
-                    let vw = dl.text_width(val, 1.0);
-                    dl.text(
-                        x + w - 12.0 - vw,
-                        (ry + (row_h - th) * 0.5).floor(),
-                        val,
-                        s.text,
-                        1.0,
-                    );
-                }
+                crate::hud::draw_binds(dl, x, y, &rows, s.accent);
             }
         }
 
@@ -3306,56 +2958,6 @@ impl Menu {
                         (ry + (row_h - th) * 0.5).floor(),
                         val,
                         s.text_dim,
-                        1.0,
-                    );
-                }
-            }
-        }
-
-        // 4) Status indicators: draggable panel.
-        if self.ext.indicators_hud {
-            let (bhop, edgejump, jumpbug) = yandere_core::state::movement_activity();
-            let mut rows: Vec<(&str, &str)> = Vec::new();
-            if bhop {
-                rows.push(("BHOP", "on"));
-            }
-            if edgejump {
-                rows.push(("EDGEJUMP", "on"));
-            }
-            if jumpbug {
-                rows.push(("JUMPBUG", "on"));
-            }
-            let speed = {
-                let snapshot = state.snapshot();
-                if snapshot.valid {
-                    let v = snapshot.local_velocity;
-                    Some(format!("{:.0} u/s", v.x.hypot(v.y)))
-                } else {
-                    None
-                }
-            };
-            if let Some(ref speed) = speed {
-                rows.insert(0, ("SPEED", speed.as_str()));
-            }
-            if rows.is_empty() && self.open {
-                rows.push(("MOVEMENT", "idle"));
-            }
-            if !rows.is_empty() || self.open {
-                let w = 150.0;
-                let row_h = 24.0;
-                let h = rows.len().max(1) as f32 * row_h + 4.0;
-                let (x, y) = self.place_hud(2, w, h, screen_w, screen_h, row_h);
-                dl.hud_panel(x, y, w, h, s.accent);
-                for (i, (k, v)) in rows.iter().enumerate() {
-                    let ry = y + 2.0 + i as f32 * row_h;
-                    dl.rect(x + 4.0, ry + 8.0, 2.0, 8.0, s.text);
-                    dl.text(x + 12.0, (ry + (row_h - th) * 0.5).floor(), k, s.text, 1.0);
-                    let vw = dl.text_width(v, 1.0);
-                    dl.text(
-                        x + w - 12.0 - vw,
-                        (ry + (row_h - th) * 0.5).floor(),
-                        v,
-                        s.text,
                         1.0,
                     );
                 }
@@ -3593,10 +3195,10 @@ impl Menu {
                 });
                 ui.checkbox(dl, "autostop##rage", &mut wg.autostop, s);
                 ui.checkbox(dl, "air autostop##rage", &mut wg.air_autostop, s);
-                ui.checkbox(dl, "prediction", &mut wg.extrapolation, s);
+                ui.checkbox(dl, "extrapolation", &mut wg.extrapolation, s);
                 ui.slider_i32(
                     dl,
-                    "prediction ticks",
+                    "extrapolation ticks",
                     &mut wg.extrapolation_ticks,
                     1,
                     12,
@@ -3719,6 +3321,110 @@ impl Menu {
             );
         });
         combat.legit.weapons = selected.min(5);
+    }
+
+    fn draw_extensions(&mut self, dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, s: &Style) {
+        use super::{extension_request, extension_status, ExtensionAction};
+        self.draw_top_bar(dl, x, y, w, s);
+        self.ui.child(
+            dl,
+            x,
+            y + SUBTAB_BAR_H,
+            w,
+            h - SUBTAB_BAR_H,
+            true,
+            s,
+            |ui, dl| {
+                if self.subtab == 1 {
+                    ui.heading(dl, "Yandere Lua API", s);
+                    for (title, detail) in [
+                        ("Math", "Vector / Vector2D / QAngle / Color / bit / table"),
+                        (
+                            "Data",
+                            "json.encode/decode / msgpack.pack/unpack / database",
+                        ),
+                        (
+                            "Time",
+                            "time.Schedule / GetEpochMilliseconds / GetUnixTime / GetLocalTime",
+                        ),
+                        ("Logging", "print / log.Print / log.Console / log.Event"),
+                        (
+                            "Lifecycle",
+                            "events.render / events.shutdown / defer(callback)",
+                        ),
+                    ] {
+                        ui.heading(dl, title, s);
+                        ui.text(dl, detail, s.text_dim, 0.8);
+                    }
+                    ui.separator(dl, s);
+                    ui.text(
+                        dl,
+                        "Render callbacks run on the Lua worker, without DrawList access.",
+                        s.text_dim,
+                        0.8,
+                    );
+                    ui.text(
+                        dl,
+                        "Game entities, memory, UI and UserCmd bindings are not exposed.",
+                        s.text_dim,
+                        0.8,
+                    );
+                    ui.text(
+                        dl,
+                        "Sandbox: 32 MiB / 1M instructions / 25 ms per call. JIT and FFI disabled.",
+                        s.text_dim,
+                        0.8,
+                    );
+                    ui.text(dl, "Full reference: docs/LUA-API.md", s.text_dim, 0.8);
+                    return;
+                }
+                ui.heading(dl, "Lua extensions", s);
+                let Some(status) = extension_status() else {
+                    ui.text(dl, "Waiting for Lua owner thread...", s.text_dim, 0.85);
+                    return;
+                };
+                ui.text(
+                    dl,
+                    if status.running {
+                        "Runtime active"
+                    } else {
+                        "Runtime stopped"
+                    },
+                    if status.running { s.accent } else { s.text_dim },
+                    1.0,
+                );
+                ui.text(dl, &status.message, s.text_dim, 0.85);
+                if ui.button(dl, "Reload all scripts", 154.0, 28.0, s) {
+                    extension_request(ExtensionAction::Reload);
+                }
+                ui.same_line();
+                if ui.button(dl, "Stop runtime", 130.0, 28.0, s) {
+                    extension_request(ExtensionAction::Stop);
+                }
+                ui.text(
+                    dl,
+                    "Reload recreates the shared Lua state and loads .lua files in name order.",
+                    s.text_dim,
+                    0.8,
+                );
+                ui.separator(dl, s);
+                ui.heading(dl, "Script library", s);
+                ui.text(dl, &status.directory, s.text_dim, 0.75);
+                if status.scripts.is_empty() {
+                    ui.text(
+                        dl,
+                        "No .lua scripts found in this folder.",
+                        s.text_dim,
+                        0.85,
+                    );
+                }
+                for (name, result) in &status.scripts {
+                    ui.text(dl, name, s.text, 1.0);
+                    ui.text(dl, result, s.text_dim, 0.8);
+                    ui.separator(dl, s);
+                }
+            },
+        );
     }
 
     fn draw_config(

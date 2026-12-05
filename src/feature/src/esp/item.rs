@@ -16,7 +16,8 @@ use yandere_render::DrawList;
 const ENTITY_IDENTITY_OFFSET: usize = 0x10;
 const INVALID_HANDLE: u32 = u32::MAX;
 const UNIT_TO_METRE: f32 = 0.0254;
-const DISCOVERY_INTERVAL: Duration = Duration::from_millis(300);
+const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
+const DISCOVERY_BATCH: usize = 32;
 const MAX_CACHED_ITEMS: usize = 96;
 
 #[derive(Clone)]
@@ -31,6 +32,9 @@ struct CachedItem {
 #[derive(Default)]
 struct ItemCache {
     refreshed_at: Option<Instant>,
+    candidates: Vec<usize>,
+    cursor: usize,
+    pending: Vec<CachedItem>,
     items: Vec<CachedItem>,
 }
 
@@ -63,9 +67,8 @@ fn format_weapon_label(designer_name: &str) -> Option<String> {
 }
 
 pub fn draw_dropped_items(dl: &mut DrawList, state: &GameState) {
-    let (enabled, max_dist, color, groups, display) = {
-        let settings = state.settings();
-        let items = &settings.visual.items;
+    let Some((enabled, max_dist, color, groups, display)) = state.try_settings().map(|s| {
+        let items = &s.visual.items;
         (
             items.enabled,
             items.max_distance,
@@ -73,6 +76,8 @@ pub fn draw_dropped_items(dl: &mut DrawList, state: &GameState) {
             items.groups.clone(),
             items.display,
         )
+    }) else {
+        return;
     };
     let snapshot = state.snapshot();
     if !enabled || !snapshot.valid || snapshot.screen_w <= 1.0 || snapshot.screen_h <= 1.0 {
@@ -83,14 +88,24 @@ pub fn draw_dropped_items(dl: &mut DrawList, state: &GameState) {
         .get_or_init(|| Mutex::new(ItemCache::default()))
         .lock();
     let now = Instant::now();
-    if cache
-        .refreshed_at
-        .is_none_or(|last| now.duration_since(last) >= DISCOVERY_INTERVAL)
+    if cache.cursor >= cache.candidates.len()
+        && cache
+            .refreshed_at
+            .is_none_or(|last| now.duration_since(last) >= DISCOVERY_INTERVAL)
     {
-        cache.items.clear();
-        let entries = unsafe { EntityList::iterate() };
-        for (_, entity) in entries {
-            if cache.items.len() >= MAX_CACHED_ITEMS {
+        cache.candidates = unsafe { EntityList::iterate() }
+            .into_iter()
+            .map(|(_, entity)| entity)
+            .collect();
+        cache.cursor = 0;
+        cache.pending.clear();
+        cache.refreshed_at = Some(now);
+    }
+    if cache.cursor < cache.candidates.len() {
+        let end = (cache.cursor + DISCOVERY_BATCH).min(cache.candidates.len());
+        for idx in cache.cursor..end {
+            let entity = cache.candidates[idx];
+            if cache.pending.len() >= MAX_CACHED_ITEMS {
                 break;
             }
             unsafe {
@@ -139,7 +154,7 @@ pub fn draw_dropped_items(dl: &mut DrawList, state: &GameState) {
                     43..=48 => 5,
                     _ => continue,
                 };
-                cache.items.push(CachedItem {
+                cache.pending.push(CachedItem {
                     definition,
                     group,
                     entity,
@@ -148,7 +163,10 @@ pub fn draw_dropped_items(dl: &mut DrawList, state: &GameState) {
                 });
             }
         }
-        cache.refreshed_at = Some(now);
+        cache.cursor = end;
+        if cache.cursor >= cache.candidates.len() {
+            cache.items = std::mem::take(&mut cache.pending);
+        }
     }
 
     let matrix = &snapshot.view_matrix;

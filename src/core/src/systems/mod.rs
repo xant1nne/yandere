@@ -5,6 +5,7 @@ pub mod entity;
 pub mod input;
 pub mod panorama;
 pub mod pawn;
+pub mod prediction;
 pub mod skin_status;
 pub mod state;
 pub mod tick;

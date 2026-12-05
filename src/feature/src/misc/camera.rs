@@ -4,9 +4,9 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use yandere_config::offsets::{
-    CSGO_INPUT_CAMERA_OFFSET, CSGO_INPUT_IN_THIRDPERSON, CSGO_INPUT_LIVE_VIEW_ANGLES,
-    VIEW_FLAG_EXPLICIT_ASPECT, VIEW_SETUP_ASPECT_RATIO, VIEW_SETUP_FLAGS, VIEW_SETUP_ORIGIN,
-    VIEW_SETUP_VIEW_ANGLE, VIEW_SETUP_WORLD_FOV,
+    CSGO_INPUT_CAMERA_OFFSET, CSGO_INPUT_IN_THIRDPERSON, VIEW_FLAG_EXPLICIT_ASPECT,
+    VIEW_SETUP_ASPECT_RATIO, VIEW_SETUP_FLAGS, VIEW_SETUP_ORIGIN, VIEW_SETUP_VIEW_ANGLE,
+    VIEW_SETUP_WORLD_FOV,
 };
 use yandere_core::{
     hooks::VTableHook,
@@ -110,34 +110,26 @@ unsafe extern "system" fn sync_angles(this: usize, slot: i32) {
     if original == 0 {
         return;
     }
-    let preserve = mutation::is_allowed()
-        && slot == 0
-        && PRESERVE_REQUESTED.load(Ordering::Acquire)
-        && Pawn::local().is_some_and(|p| p.alive());
+    let preserve =
+        mutation::is_allowed() && slot == 0 && PRESERVE_REQUESTED.load(Ordering::Acquire);
     let saved = if preserve {
-        modules::csgo_input()
-            .and_then(|input| memory::read::<[f32; 3]>(input + CSGO_INPUT_LIVE_VIEW_ANGLES))
-            .filter(|raw| raw.iter().all(|v| v.is_finite()))
-            .map(|raw| QAngle::new(raw[0], raw[1], raw[2]))
+        real_view().map(|(_, angles)| angles)
     } else {
         None
     };
     let call: SyncAnglesFn = std::mem::transmute(original);
     call(this, slot);
     if let Some(angles) = saved {
-        // Restore both persistent mouse view (+688) and active view via SetViewAngles
-        // from the clean +688 snapshot (never from contaminated GET_VIEW_ANGLES).
-        if let (Some(guard), Some(base), Some(input)) = (
-            mutation::acquire(),
-            modules::module_base("client.dll"),
-            modules::csgo_input(),
-        ) {
+        if let (Some(base), Some(input)) =
+            (modules::module_base("client.dll"), modules::csgo_input())
+        {
             let set: SetAnglesFn = std::mem::transmute(base + SET_VIEW_ANGLES_RVA);
-            restore_mouse_view(&guard, input, slot, angles, set);
+            set(input, slot, &angles);
         }
     }
 }
 
+#[cfg(test)]
 unsafe fn restore_mouse_view(
     guard: &mutation::MutationGuard,
     input: usize,
@@ -146,7 +138,7 @@ unsafe fn restore_mouse_view(
     set: SetAnglesFn,
 ) {
     if guard.write(
-        input + CSGO_INPUT_LIVE_VIEW_ANGLES,
+        input + yandere_config::offsets::CSGO_INPUT_LIVE_VIEW_ANGLES,
         [angles.pitch, angles.yaw, angles.roll],
     ) {
         set(input, slot, &angles);
@@ -163,28 +155,64 @@ fn restore_thirdperson() {
     }
 }
 
+fn normalize_deg(mut angle: f32) -> f32 {
+    while angle > 180.0 {
+        angle -= 360.0;
+    }
+    while angle < -180.0 {
+        angle += 360.0;
+    }
+    angle
+}
+
+fn angle_distance(a: QAngle, b: QAngle) -> f32 {
+    let dp = a.pitch - b.pitch;
+    let dy = normalize_deg(a.yaw - b.yaw);
+    dp.hypot(dy)
+}
+
 unsafe extern "system" fn override_view(this: usize, setup: usize) {
     let original = VIEW_ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return;
     }
-    // Capture persistent mouse view (+688) before native camera construction.
-    let input_view = modules::csgo_input()
-        .and_then(|input| memory::read::<[f32; 3]>(input + CSGO_INPUT_LIVE_VIEW_ANGLES))
-        .filter(|raw| raw.iter().all(|v| v.is_finite()))
-        .map(|raw| QAngle::new(raw[0], raw[1], raw[2]))
-        .or_else(|| real_view().map(|(_, angles)| angles));
+    // Use the active mouse frame consistently with AA and the surface crosshair.
+    let input_view = real_view().map(|(_, angles)| angles);
+    let preserve_camera = mutation::is_allowed() && PRESERVE_REQUESTED.load(Ordering::Acquire);
+    let thirdperson_requested = yandere_core::state()
+        .try_settings()
+        .is_some_and(|s| s.visual.viewmodel.thirdperson);
+    // Solas `CameraHold::BeforeViewSetup` (camera_hold.cpp:248-282):
+    // In first-person, temporarily align `pawn->m_angEyeAngles` with the mouse view
+    // so `OverrideView` renders the camera from mouse angles while the model keeps AA angles.
+    let mut saved_eye: Option<(usize, QAngle)> = None;
+    if preserve_camera && !thirdperson_requested {
+        if let (Some(view), Some(pawn), Some(eye_off)) = (
+            input_view,
+            Pawn::local().filter(|p| p.alive()),
+            crate::combat::weapon::field("C_CSPlayerPawn", "m_angEyeAngles"),
+        ) {
+            let eye_addr = pawn.address + eye_off;
+            if let Some(raw) = memory::read::<[f32; 3]>(eye_addr) {
+                if raw.iter().all(|v| v.is_finite()) {
+                    let eye = QAngle::new(raw[0], raw[1], raw[2]);
+                    if angle_distance(eye, view) > 0.01 {
+                        if let Some(guard) = mutation::acquire() {
+                            if guard.write(eye_addr, [view.pitch, view.yaw, 0.0]) {
+                                saved_eye = Some((eye_addr, eye));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let call: ViewFn = std::mem::transmute(original);
     call(this, setup);
-    let state = yandere_core::state();
-    let Some(settings) = state.try_settings() else {
-        restore_thirdperson();
-        return;
-    };
-    let cfg = settings.visual.viewmodel.clone();
-    let preserve_view = settings.combat.antiaim.enabled
-        || (settings.combat.ragebot.enabled && settings.combat.ragebot.silent);
-    drop(settings);
+    if let Some((eye_addr, eye)) = saved_eye {
+        // Restore model/pawn eye angles immediately after view setup.
+        memory::write(eye_addr, [eye.pitch, eye.yaw, eye.roll]);
+    }
     let Some(guard) = mutation::acquire() else {
         restore_thirdperson();
         return;
@@ -193,13 +221,37 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
         restore_thirdperson();
         return;
     }
+    let state = yandere_core::state();
+    let Some(settings) = state.try_settings() else {
+        restore_thirdperson();
+        return;
+    };
+    let cfg = settings.visual.viewmodel.clone();
+    drop(settings);
     let real_angles = input_view;
-    if cfg.thirdperson || preserve_view {
+    if cfg.no_visual_recoil {
         if let Some(angles) = real_angles {
             guard.write(
                 setup + VIEW_SETUP_VIEW_ANGLE,
                 [angles.pitch, angles.yaw, angles.roll],
             );
+        }
+    } else if preserve_camera && !cfg.thirdperson {
+        // Solas `CameraHold::AfterViewSetup`: if `setup->angles` was interpolated from
+        // command/model angles, shift it back to mouse view while preserving recoil punch.
+        if let (Some(view), Some((_, eye)), Some(raw)) = (
+            real_angles,
+            saved_eye,
+            memory::read::<[f32; 3]>(setup + VIEW_SETUP_VIEW_ANGLE),
+        ) {
+            if raw.iter().all(|v| v.is_finite()) {
+                let cam = QAngle::new(raw[0], raw[1], raw[2]);
+                if angle_distance(cam, eye) + 0.5 < angle_distance(cam, view) {
+                    let pitch = (cam.pitch + (view.pitch - eye.pitch)).clamp(-89.0, 89.0);
+                    let yaw = normalize_deg(cam.yaw + normalize_deg(view.yaw - eye.yaw));
+                    guard.write(setup + VIEW_SETUP_VIEW_ANGLE, [pitch, yaw, raw[2]]);
+                }
+            }
         }
     }
     if let Some(pawn) = Pawn::local().filter(|p| p.alive() && p.team().is_some_and(|t| t >= 2)) {
@@ -295,7 +347,8 @@ pub fn on_frame(state: &GameState) {
     if let Some(settings) = state.try_settings() {
         PRESERVE_REQUESTED.store(
             settings.combat.antiaim.enabled
-                || (settings.combat.ragebot.enabled && settings.combat.ragebot.silent),
+                || (settings.combat.ragebot.enabled && settings.combat.ragebot.silent)
+                || settings.misc.movement.pixel_surf,
             Ordering::Release,
         );
     }
@@ -331,6 +384,7 @@ pub fn on_frame(state: &GameState) {
 }
 
 pub fn shutdown() {
+    super::surface_crosshair::shutdown_scope();
     VIEW_ISOLATED.store(false, Ordering::Release);
     for hook in HOOKS.lock().drain(..) {
         unsafe {
@@ -346,6 +400,7 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yandere_config::offsets::CSGO_INPUT_LIVE_VIEW_ANGLES;
     const ACTIVE_TEST_VIEW: usize = 0x430;
     unsafe extern "system" fn set_frame(input: usize, _: i32, angles: *const QAngle) {
         memory::write(

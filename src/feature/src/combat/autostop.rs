@@ -1,122 +1,158 @@
-// Snappy counter-strafe autostop for Rage (ground + air) and Legit (ground).
-// Brakes against horizontal velocity into the accurate speed window rather than
-// dragging through a slow full stop to zero.
+// Config: selected-target HC feedback braking on ground and in air; no apex gate.
+// No raw offsets: pawn and command accessors own the verified layout.
 use yandere_core::math::Vec3;
 use yandere_core::pawn::Pawn;
-use yandere_core::usercmd::{
-    UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT,
-};
+use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT};
 
-const ACCURATE_GROUND_SPEED: f32 = 75.0;
-const AIR_MIN_SPEED: f32 = 20.0;
-const BRAKE_RAMP: f32 = 45.0;
-const BUTTON_DEADZONE: f32 = 0.15;
-
+const SPEED_EPSILON: f32 = 0.1;
+const FULL_BRAKE_DEFICIT: f32 = 0.25;
+const TICK_INTERVAL: f32 = 1.0 / 64.0;
+const REF_MAX_SPEED: f32 = 250.0;
+const DEFAULT_ACCELERATE: f32 = 5.5;
+const DEFAULT_FRICTION: f32 = 5.2;
+const DEFAULT_AIR_ACCELERATE: f32 = 12.0;
+const STOP_SPEED: f32 = 80.0;
 const MOVETYPE_NOCLIP: u8 = 7;
 const MOVETYPE_OBSERVER: u8 = 8;
 const MOVETYPE_LADDER: u8 = 9;
 
-/// Computes `(forward_move, left_move)` in `[-1.0, 1.0]` to counter-strafe `velocity`
-/// relative to `yaw_deg`. Returns `None` if no braking is needed.
-pub fn compute_brake(velocity: Vec3, yaw_deg: f32, on_ground: bool) -> Option<(f32, f32)> {
-    if !velocity.x.is_finite() || !velocity.y.is_finite() || !yaw_deg.is_finite() {
+// Request full counter-strafe when hitchance deficit is significant, and
+// proportional braking when close to the threshold, re-measuring HC next tick.
+fn target_speed(speed: f32, chance: f32, required: f32) -> Option<f32> {
+    if !speed.is_finite()
+        || !chance.is_finite()
+        || !required.is_finite()
+        || speed <= SPEED_EPSILON
+        || required <= 0.0
+        || chance >= required
+    {
+        return None;
+    }
+    let deficit = ((required - chance) / required).clamp(0.0, 1.0);
+    if deficit >= FULL_BRAKE_DEFICIT {
+        Some(0.0)
+    } else {
+        let factor = (1.0 - deficit / FULL_BRAKE_DEFICIT).clamp(0.0, 1.0);
+        Some(speed * factor)
+    }
+}
+
+fn compute_brake(
+    velocity: Vec3,
+    yaw: f32,
+    target: f32,
+    accel: f32,
+    friction: f32,
+) -> Option<(f32, f32)> {
+    if ![velocity.x, velocity.y, yaw, target, accel, friction]
+        .iter()
+        .all(|v| v.is_finite())
+        || accel <= 0.0
+        || friction < 0.0
+    {
         return None;
     }
     let speed = velocity.x.hypot(velocity.y);
-    if on_ground {
-        if speed <= ACCURATE_GROUND_SPEED {
-            return None;
-        }
-        let scale = ((speed - ACCURATE_GROUND_SPEED) / BRAKE_RAMP).clamp(0.35, 1.0);
-        Some(counter_vector(velocity.x, velocity.y, speed, yaw_deg, scale))
-    } else {
-        if speed <= AIR_MIN_SPEED {
-            return None;
-        }
-        let scale = ((speed - AIR_MIN_SPEED) / BRAKE_RAMP).clamp(0.4, 1.0);
-        Some(counter_vector(velocity.x, velocity.y, speed, yaw_deg, scale))
+    if !speed.is_finite() || speed <= SPEED_EPSILON || target < 0.0 || speed <= target {
+        return None;
     }
+    let after_friction = (speed - speed.max(STOP_SPEED) * friction * TICK_INTERVAL).max(0.0);
+    let excess = (after_friction - target).max(0.0);
+    let scale = (excess / (accel * REF_MAX_SPEED * TICK_INTERVAL)).clamp(0.0, 1.0);
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    Some((
+        (-(velocity.x * cos + velocity.y * sin) / speed * scale).clamp(-1.0, 1.0),
+        (-(-velocity.x * sin + velocity.y * cos) / speed * scale).clamp(-1.0, 1.0),
+    ))
 }
 
-fn counter_vector(vx: f32, vy: f32, speed: f32, yaw_deg: f32, scale: f32) -> (f32, f32) {
-    let rad = yaw_deg.to_radians();
-    let (sin_y, cos_y) = rad.sin_cos();
-    let v_fwd = vx * cos_y + vy * sin_y;
-    let v_left = -vx * sin_y + vy * cos_y;
-    let fwd = (-v_fwd / speed) * scale;
-    let left = (-v_left / speed) * scale;
-    (fwd.clamp(-1.0, 1.0), left.clamp(-1.0, 1.0))
-}
-
-/// Applies counter-strafe autostop to `cmd`.
-/// `allow_ground` enables ground braking; `allow_air` enables mid-air horizontal braking.
-pub fn apply(cmd: UserCmd, allow_ground: bool, allow_air: bool) -> bool {
-    if !allow_ground && !allow_air {
-        return false;
-    }
-    let Some(pawn) = (unsafe { Pawn::local() }) else {
+pub fn apply(cmd: UserCmd, chance: f32, required: f32, ground: bool, air: bool) -> bool {
+    let Some(pawn) = (unsafe { Pawn::local() }).filter(|p| p.alive()) else {
         return false;
     };
-    if !pawn.alive() {
-        return false;
-    }
     if matches!(
         pawn.move_type(),
-        Some(MOVETYPE_LADDER | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER)
+        None | Some(MOVETYPE_LADDER | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER)
     ) {
         return false;
     }
-    let flags = pawn.flags().unwrap_or(0);
+    let Some(flags) = pawn.flags() else {
+        return false;
+    };
     let on_ground = flags & FL_ONGROUND != 0;
-    if (on_ground && !allow_ground) || (!on_ground && !allow_air) {
+    if (on_ground && !ground) || (!on_ground && !air) {
         return false;
     }
-    let Some(velocity) = pawn.abs_velocity() else {
+    let Some(weapon) = super::weapon::Weapon::read_for_scan(cmd.client_tick(), false) else {
         return false;
     };
-    let Some(angles) = super::local_view_angles().or_else(|| cmd.view_angles()) else {
+    if !weapon.ready {
+        return false;
+    }
+    let (Some(velocity), Some(angles)) = (pawn.abs_velocity(), cmd.view_angles()) else {
         return false;
     };
-    let Some((fwd, left)) = compute_brake(velocity, angles.yaw, on_ground) else {
+    let Some(target) = target_speed(velocity.x.hypot(velocity.y), chance, required) else {
         return false;
     };
-
-    cmd.set_forward_move(fwd);
-    cmd.set_side_move(left);
-
-    let movement_buttons = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
-    cmd.clear_button_events(movement_buttons);
-    cmd.set_button(IN_FORWARD, fwd > BUTTON_DEADZONE);
-    cmd.set_button(IN_BACK, fwd < -BUTTON_DEADZONE);
-    cmd.set_button(IN_MOVELEFT, left > BUTTON_DEADZONE);
-    cmd.set_button(IN_MOVERIGHT, left < -BUTTON_DEADZONE);
-    true
+    let read = |name, default| {
+        crate::cvar::read_command_number(name)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(default, |v| v as f32)
+    };
+    let Some((forward, left)) = compute_brake(
+        velocity,
+        angles.yaw,
+        target,
+        if on_ground {
+            read("sv_accelerate", DEFAULT_ACCELERATE)
+        } else {
+            read("sv_airaccelerate", DEFAULT_AIR_ACCELERATE)
+        },
+        if on_ground {
+            read("sv_friction", DEFAULT_FRICTION)
+        } else {
+            0.0
+        },
+    ) else {
+        return false;
+    };
+    if !cmd.set_forward_move(forward) || !cmd.set_side_move(left) {
+        return false;
+    }
+    cmd.clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+    cmd.clear_analog_movement_events() && cmd.sync_movement_buttons()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn ground_brake_opposes_velocity_and_stops_at_accurate_window() {
-        // Running straight forward (+X) at yaw 0 -> full back brake (-1, 0).
-        let (fwd, left) = compute_brake(Vec3::new(250.0, 0.0, 0.0), 0.0, true).unwrap();
-        assert!((fwd - (-1.0)).abs() < 1e-4);
-        assert!(left.abs() < 1e-4);
-
-        // Strafing left (+Y) at yaw 0 -> full right brake (0, -1).
-        let (fwd, left) = compute_brake(Vec3::new(0.0, 250.0, 0.0), 0.0, true).unwrap();
-        assert!(fwd.abs() < 1e-4);
-        assert!((left - (-1.0)).abs() < 1e-4);
-
-        // Already inside accurate speed window -> no brake, do not freeze player.
-        assert!(compute_brake(Vec3::new(60.0, 0.0, 0.0), 0.0, true).is_none());
+    fn reached_hitchance_releases_movement_without_a_fixed_speed_floor() {
+        assert!(target_speed(250.0, 60.0, 60.0).is_none());
+        assert!(target_speed(250.0, 0.0, 0.0).is_none());
+        assert!(target_speed(20.0, 30.0, 60.0).unwrap() < 20.0);
+        assert!(target_speed(0.0, 0.0, 60.0).is_none());
+        assert!(target_speed(250.0, f32::NAN, 60.0).is_none());
+        assert!(compute_brake(Vec3::new(20.0, 0.0, 0.0), 0.0, 30.0, 5.5, 5.2).is_none());
+    }
+    #[test]
+    fn small_chance_deficit_keeps_more_speed_while_large_deficit_counter_strafes() {
+        let near = target_speed(250.0, 59.0, 60.0).unwrap();
+        let far = target_speed(250.0, 10.0, 60.0).unwrap();
+        assert!(near > far && near > 200.0);
+        assert_eq!(target_speed(250.0, 0.0, 60.0), Some(0.0));
+        let (f, s) = compute_brake(Vec3::new(250.0, 0.0, 0.0), 0.0, 0.0, 5.5, 5.2).unwrap();
+        assert!((f + 1.0).abs() < 0.0001 && s.abs() < 0.0001);
     }
 
     #[test]
-    fn air_brake_opposes_horizontal_drift_and_skips_tiny_speed() {
-        assert!(compute_brake(Vec3::new(10.0, 5.0, -200.0), 0.0, false).is_none());
-        let (fwd, left) = compute_brake(Vec3::new(180.0, 180.0, -150.0), 0.0, false).unwrap();
-        assert!(fwd < -0.6 && left < -0.6);
+    fn airborne_brake_uses_no_ground_friction_or_vertical_velocity_gate() {
+        let target = target_speed(250.0, 30.0, 60.0).unwrap();
+        let rising = compute_brake(Vec3::new(250.0, 0.0, 200.0), 0.0, target, 12.0, 0.0).unwrap();
+        let falling = compute_brake(Vec3::new(250.0, 0.0, -200.0), 0.0, target, 12.0, 0.0).unwrap();
+        assert_eq!(rising, falling);
+        assert!((rising.0 + 1.0).abs() < 0.0001);
+        assert!(target_speed(250.0, 60.0, 60.0).is_none());
     }
 }

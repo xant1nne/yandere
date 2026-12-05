@@ -15,7 +15,8 @@ Rust runtime embedded. The payload is manually mapped. Its imports are resolved
 in the target process; the matching dynamic Rust std and CRT use Windows loading
 so their static TLS is initialized by the OS. The payload itself has no static TLS.
 No launch-mode flag is forced or automatically added.
-The build script does not delete desktop files or copy anything to the desktop.
+After a successful build, the script copies `yandere.exe` to
+`%USERPROFILE%\OneDrive\Desktop\yandere.exe`.
 
 ## Interface
 
@@ -24,6 +25,10 @@ The build script does not delete desktop files or copy anything to the desktop.
 - `Sidebar` and `Top tabs` selector in the right Misc column. The choice is saved
   in the profile; new profiles default to Top tabs.
 - Shared rounded HUD surfaces for the watermark, hotkeys, spectators and indicators.
+- Camera, aspect ratio, viewmodel offsets/FOV and weapon/arm materials are in
+  `Visuals → Camera / viewmodel`. Player materials remain in `Players`.
+- Weather has separate precipitation and thunderstorm panels in `Visuals → Weather`.
+  HUD, media and menu layout remain in `Misc → Interface`.
 - Existing HUD visibility and dragging remain available; no new gameplay feature
   is introduced by this redesign.
 - The selected logo source is `src/render/src/assets/brand/yandere-minimal.png`.
@@ -58,7 +63,23 @@ calls are omitted so scripts cannot swallow the budget error indefinitely.
 
 The old hitchance calculation fabricated 100% confidence. The estimator now
 requires a known spread input; automatic firing stays off when that input is
-unknown. This tree contains no verified live spread/inaccuracy accessor.
+unknown. The current native spread/inaccuracy entry points are scoped to build 14201;
+hitchance still uses proxy geometry rather than native hitbox capsules.
+
+The current bhop and jumpbug are Rust ports of His local Celerity source:
+bhop preserves grounded input and clears jump in air; jumpbug uses a one-tick
+world ray plus a 2-unit floor probe, ducks before contact and jumps on ground.
+Their new in-game behavior remains unverified. Pixelsurf retains its existing implementation;
+no Pixelsurf implementation was found in the supplied Celerity tree.
+Movement routes now use version 2 with full movement subtick events and separate
+camera/command angles; version 1 routes must be recorded again.
+Requested backtrack blocks scanning with an explicit unavailable status until
+historical poses and server rewind are verified. Unknown native hitgroups use a
+conservative damage floor, never the selected bone's headshot multiplier.
+Enemy simulation history now retains first-seen sample timestamps independently
+of rebuilt local commands. Extrapolation uses a majority-validated tick interval,
+decaying observed acceleration, live gravity and bounded swept-hull collisions.
+All forecast traces share the scanner's trace/time budget; live poses are scanned first.
 
 ## Verification
 
@@ -76,7 +97,7 @@ cargo check --workspace --all-targets
 cargo test --workspace --lib
 ```
 
-Two resource integration tests require a local CS2 VPK and are explicitly ignored
+Three resource integration tests require local CS2 assets and are explicitly ignored
 by default. Run them with `cargo test -p yandere_resources --lib -- --ignored`.
 Do not treat successful cross-compilation as an in-game or GPU test.
 

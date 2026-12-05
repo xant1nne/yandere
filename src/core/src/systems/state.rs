@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use yandere_config::collections::HashMap;
 use yandere_config::{
-    offsets::{self, CONTROLLER_PING, DW_VIEW_MATRIX, OBSERVER_TARGET, PAWN_OBSERVER_SERVICES},
+    offsets::{
+        self, CONTROLLER_OBSERVER_PAWN, CONTROLLER_PING, CONTROLLER_PLAYER_PAWN, DW_VIEW_MATRIX,
+        OBSERVER_TARGET, PAWN_OBSERVER_SERVICES,
+    },
     Settings,
 };
 
@@ -109,6 +112,10 @@ fn trace(message: &str) {
 
 #[derive(Clone, Debug, Default)]
 pub struct PlayerSnapshot {
+    pub flags: u32,
+    pub collision_valid: bool,
+    pub simulation_tick: i32,
+    pub simulation_time: f32,
     pub index: usize,
     pub address: usize,
     pub health: i32,
@@ -143,7 +150,10 @@ struct CachedName {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub valid: bool,
+    /// Local observation stamp; never a server simulation timestamp.
+    pub observed_at: Option<Instant>,
     pub local_address: usize,
+    pub local_alive: bool,
     pub local_team: i32,
     pub local_origin: Vec3,
     pub local_velocity: Vec3,
@@ -154,6 +164,7 @@ pub struct Snapshot {
     pub screen_w: f32,
     pub screen_h: f32,
     pub players: Vec<PlayerSnapshot>,
+    /// Local pawn simulation tick sampled with this snapshot, not an input command tick.
     pub client_tick: u32,
 }
 
@@ -197,6 +208,10 @@ impl GameState {
     #[inline]
     pub fn snapshot(&self) -> RwLockReadGuard<'_, Snapshot> {
         self.snapshot.read()
+    }
+
+    pub fn try_snapshot(&self) -> Option<RwLockReadGuard<'_, Snapshot>> {
+        self.snapshot.try_read()
     }
 
     /// Cached pawn→name resolution. The snapshot walk only re-reads the
@@ -328,9 +343,11 @@ impl GameState {
             if let Some(local) = Pawn::local() {
                 if let Some(fields) = local.fields() {
                     snap.local_address = local.address;
+                    snap.local_alive = fields.health > 0 && fields.life_state == 0;
                     snap.local_team = fields.team;
                     snap.local_origin = fields.origin;
                     snap.local_velocity = fields.velocity;
+                    snap.client_tick = fields.simulation_tick.max(0) as u32;
                     if want_local_name {
                         snap.local_name = self.resolve_name(local.address);
                     }
@@ -343,29 +360,62 @@ impl GameState {
             }
             PROF_LOCAL_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             let t = std::time::Instant::now();
-            let entries = EntityList::iterate();
-            PROF_ENTRIES.fetch_add(entries.len() as u64, Ordering::Relaxed);
-            PROF_ITER_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let t = std::time::Instant::now();
-            for (index, instance) in entries {
-                if want_spectators && snap.local_address != 0 && instance != snap.local_address {
-                    let observer =
-                        crate::memory::read_ptr_unchecked(instance + PAWN_OBSERVER_SERVICES)
-                            .unwrap_or(0);
-                    if observer != 0 {
-                        let target =
-                            crate::memory::read_unchecked::<u32>(observer + OBSERVER_TARGET)
-                                .unwrap_or(u32::MAX);
-                        if target != u32::MAX
-                            && EntityList::slot((target & 0x7FFF) as usize)
-                                == Some(snap.local_address)
-                        {
-                            if let Some(name) = self.resolve_name(instance) {
-                                snap.spectators.push(name);
+            // Walk only the 64 player controller slots (1..=64) instead of scanning all
+            // 700-1000+ world entities (props, weapons, decals) every Present frame.
+            let mut entries = Vec::with_capacity(16);
+            for slot in 1..=64usize {
+                let Some(controller) = EntityList::slot(slot) else {
+                    continue;
+                };
+                if want_spectators && snap.local_address != 0 {
+                    if let Some(obs_handle) =
+                        crate::memory::read_unchecked::<u32>(controller + CONTROLLER_OBSERVER_PAWN)
+                    {
+                        if obs_handle != 0 && obs_handle != u32::MAX {
+                            if let Some(obs_pawn) = EntityList::slot((obs_handle & 0x7FFF) as usize)
+                            {
+                                if obs_pawn != snap.local_address {
+                                    let observer = crate::memory::read_ptr_unchecked(
+                                        obs_pawn + PAWN_OBSERVER_SERVICES,
+                                    )
+                                    .unwrap_or(0);
+                                    if observer != 0 {
+                                        let target = crate::memory::read_unchecked::<u32>(
+                                            observer + OBSERVER_TARGET,
+                                        )
+                                        .unwrap_or(u32::MAX);
+                                        if target != u32::MAX
+                                            && EntityList::slot((target & 0x7FFF) as usize)
+                                                == Some(snap.local_address)
+                                        {
+                                            if let Some(name) = self.resolve_name(obs_pawn) {
+                                                snap.spectators.push(name);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                let Some(pawn_handle) =
+                    crate::memory::read_unchecked::<u32>(controller + CONTROLLER_PLAYER_PAWN)
+                else {
+                    continue;
+                };
+                if pawn_handle == 0 || pawn_handle == u32::MAX {
+                    continue;
+                }
+                let pawn_slot = (pawn_handle & 0x7FFF) as usize;
+                let Some(instance) = EntityList::slot(pawn_slot) else {
+                    continue;
+                };
+                entries.push((pawn_slot, instance));
+            }
+            PROF_ENTRIES.fetch_add(entries.len() as u64, Ordering::Relaxed);
+            PROF_ITER_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let t = std::time::Instant::now();
+            for (index, instance) in entries {
                 let Some(fields) = Pawn::new(instance).fields() else {
                     continue;
                 };
@@ -376,6 +426,12 @@ impl GameState {
                     continue;
                 }
                 snap.players.push(PlayerSnapshot {
+                    flags: fields.flags,
+                    collision_valid: fields.bounds_max.x > fields.bounds_min.x
+                        && fields.bounds_max.y > fields.bounds_min.y
+                        && fields.bounds_max.z > fields.bounds_min.z,
+                    simulation_tick: fields.simulation_tick,
+                    simulation_time: fields.simulation_time,
                     index,
                     address: instance,
                     health: fields.health,
@@ -449,6 +505,7 @@ impl GameState {
             PROF_PLAYERS.fetch_add(snap.players.len() as u64, Ordering::Relaxed);
         }
         snap.valid = snap.local_address != 0;
+        snap.observed_at = Some(Instant::now());
         *self.snapshot.write() = snap;
         PROF_CALLS.fetch_add(1, Ordering::Relaxed);
     }

@@ -5,7 +5,8 @@ pub mod utilities;
 
 // Backwards-compatible crate-root re-exports.
 pub use systems::{
-    bone, engine, entity, input, panorama, pawn, skin_status, state, tick, trace, usercmd, weapons,
+    bone, engine, entity, input, panorama, pawn, prediction, skin_status, state, tick, trace,
+    usercmd, weapons,
 };
 pub use utilities::{event_log, hooks, math, memory, modules, mutation, pattern, threading};
 

@@ -1,4 +1,5 @@
 // Config block: TICK_SLEEP_MS в ядре, MUTATIONS_ENABLED = false по умолчанию.
+mod command_gate;
 mod diag;
 
 use parking_lot::Mutex;
@@ -37,9 +38,9 @@ static CAPTURE_THREAD: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_COMMAND: AtomicUsize = AtomicUsize::new(0);
 static MOVE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static MOVE_CAPTURED: AtomicUsize = AtomicUsize::new(0);
+static MOVE_RING: AtomicUsize = AtomicUsize::new(0);
 static MOVE_CHANGED: AtomicUsize = AtomicUsize::new(0);
-static COMMAND_FEATURES_ENABLED: AtomicBool = AtomicBool::new(false);
-static COMMAND_CRC_FAULTED: AtomicBool = AtomicBool::new(false);
+static COMMAND_GATE: command_gate::CommandGate = command_gate::CommandGate::new();
 static CRC_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CRC_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AUTO_MAKE_USER_CMD: Mutex<Option<CallHook>> = Mutex::new(None);
@@ -50,6 +51,7 @@ static FRAMES: AtomicU32 = AtomicU32::new(0);
 static LUA_RENDER_PENDING: AtomicBool = AtomicBool::new(false);
 static LUA_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LUA_SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+static CLIENT_SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 type CreateMoveFn = unsafe extern "system" fn(*mut c_void, i32, bool);
 type FrameStageNotifyFn = unsafe extern "C" fn(usize, i32);
@@ -89,7 +91,7 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
         return;
     }
     let original: CreateMoveFn = std::mem::transmute(original);
-    if !COMMAND_FEATURES_ENABLED.load(Ordering::Relaxed) {
+    if !COMMAND_GATE.enabled() {
         let started = std::time::Instant::now();
         original(this, slot, active);
         let elapsed = started.elapsed().as_micros() as u64;
@@ -98,6 +100,15 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
         return;
     }
     CAPTURED_COMMAND.store(0, Ordering::Release);
+    if active && slot == 0 {
+        yandere_feature::movement::run_engine_prediction_before_create_move();
+    }
+    let movement_before = (active && slot == 0)
+        .then(yandere_feature::movement::capture_tick)
+        .flatten();
+    let ring_cursor = (active && slot == 0)
+        .then(UserCmd::local_ring_cursor)
+        .flatten();
     CAPTURE_THREAD.store(GetCurrentThreadId(), Ordering::Release);
     let original_started = std::time::Instant::now();
     original(this, slot, active);
@@ -105,21 +116,35 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
     CM_ORIGINAL_US.fetch_add(original_elapsed, Ordering::Relaxed);
     CM_ORIGINAL_MAX_US.fetch_max(original_elapsed, Ordering::Relaxed);
     CAPTURE_THREAD.store(0, Ordering::Release);
+    // Never retain a callback-owned command pointer across an early return.
+    let captured = CAPTURED_COMMAND.swap(0, Ordering::AcqRel);
     if yandere_render::menu::is_menu_open() || !yandere_feature::movement::game_has_input_focus() {
+        yandere_feature::movement::reset_bhop_cycle();
         yandere_core::state::set_movement_activity(false, false, false);
         return;
     }
     let t = std::time::Instant::now();
-    let captured = CAPTURED_COMMAND.swap(0, Ordering::AcqRel);
-    if active && slot == 0 && COMMAND_FEATURES_ENABLED.load(Ordering::Relaxed) {
-        if let Some(cmd) = UserCmd::from_raw(captured) {
+    if active && slot == 0 && COMMAND_GATE.enabled() {
+        if let Some(cmd) = UserCmd::from_raw(captured).or_else(|| {
+            let command = ring_cursor.and_then(|cursor| UserCmd::from_ring_cursor(cursor));
+            if command.is_some() {
+                MOVE_RING.fetch_add(1, Ordering::Relaxed);
+            }
+            command
+        }) {
             MOVE_CAPTURED.fetch_add(1, Ordering::Relaxed);
             let needs_command = yandere_core::state()
                 .try_settings()
                 .is_some_and(|settings| {
                     yandere_feature::combat::cmd::needs_command_data(
                         &settings,
-                        cmd.buttons() | cmd.base_buttons(),
+                        cmd.buttons()
+                            | cmd.base_buttons()
+                            | if yandere_feature::movement::jump_input_held(0) {
+                                yandere_core::usercmd::IN_JUMP
+                            } else {
+                                0
+                            },
                     )
                 });
             if !needs_command {
@@ -137,15 +162,19 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
                 return;
             }
             let before = (cmd.buttons(), cmd.side_move());
-            yandere_feature::combat::cmd::on_create_move(cmd, &yandere_core::state());
+            yandere_feature::combat::cmd::on_create_move_with_movement(
+                cmd,
+                &yandere_core::state(),
+                movement_before,
+            );
             let crc_started = std::time::Instant::now();
             let crc_ok =
                 (crc_before.is_some() && crc_before == cmd.crc_state()) || cmd.finalize_crc();
             CRC_TOTAL_US.fetch_add(crc_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             if !crc_ok {
                 yandere_core::state::set_combat_status("CRC finalization failed");
-                COMMAND_CRC_FAULTED.store(true, Ordering::Release);
-                COMMAND_FEATURES_ENABLED.store(false, Ordering::Release);
+                COMMAND_GATE.stop();
+                yandere_core::state::set_movement_activity(false, false, false);
                 diag::log("command CRC: finalization failed; command features stopped");
             }
             if before != (cmd.buttons(), cmd.side_move()) {
@@ -223,6 +252,14 @@ unsafe extern "C" fn hk_frame_stage_notify(this: usize, stage: i32) {
             let original: FrameStageNotifyFn = std::mem::transmute(original);
             original(this, stage);
         }
+        if stage == 6 && !CLIENT_SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+            yandere_feature::world::lightning::shutdown();
+            yandere_feature::weather3d::shutdown();
+            CLIENT_SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+            if let Some(hook) = FRAME_STAGE.lock().take() {
+                hook.restore();
+            }
+        }
         return;
     }
     let t0 = std::time::Instant::now();
@@ -240,6 +277,21 @@ unsafe extern "C" fn hk_frame_stage_notify(this: usize, stage: i32) {
     }
     let t1 = std::time::Instant::now();
     yandere_feature::skins::on_frame_stage(stage, &yandere_core::state());
+    if YANDERE_INIT_STATUS.load(Ordering::Acquire) == STATUS_STOPPING {
+        if stage == 6 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            yandere_feature::clantag::sync_name(&yandere_core::state(), now);
+        }
+        if stage == 6 && !CLIENT_SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+            yandere_feature::world::lightning::shutdown();
+            yandere_feature::weather3d::shutdown();
+            CLIENT_SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+        }
+        return;
+    }
     if stage == 6 {
         // Particle resource creation belongs to the client thread. Present holds
         // the renderer locks and must never wait for engine resource jobs.
@@ -464,6 +516,7 @@ pub extern "system" fn yd_entry(_base: *mut c_void) -> u32 {
     let mut last_skin_profile = std::time::Instant::now();
     let mut reported_stall = 0;
     loop {
+        yandere_feature::misc::scope::install();
         let heartbeat = RENDER_HEARTBEAT.load(Ordering::Acquire);
         let phase = NATIVE_PHASE.load(Ordering::Acquire);
         if heartbeat != 0
@@ -486,6 +539,37 @@ pub extern "system" fn yd_entry(_base: *mut c_void) -> u32 {
         if last_skin_profile.elapsed() >= SKIN_PROFILE_INTERVAL {
             diag::log(&yandere_feature::skins::take_profile());
             last_skin_profile = std::time::Instant::now();
+        }
+        use yandere_render::menu::{take_extension_action, ExtensionAction};
+        match take_extension_action() {
+            ExtensionAction::None => {}
+            ExtensionAction::Stop => {
+                if let Some(runtime) = LUA.lock().take() {
+                    let _ = runtime.shutdown();
+                }
+                yandere_render::menu::publish_extensions(yandere_render::menu::ExtensionStatus {
+                    directory: scripts_directory().display().to_string(),
+                    message: "Stopped; Reload starts a fresh runtime.".into(),
+                    ..Default::default()
+                });
+            }
+            ExtensionAction::Reload => {
+                if let Some(runtime) = LUA.lock().take() {
+                    let _ = runtime.shutdown();
+                }
+                match Runtime::new() {
+                    Ok(runtime) => {
+                        load_scripts(&runtime);
+                        *LUA.lock() = Some(runtime);
+                    }
+                    Err(error) => yandere_render::menu::publish_extensions(
+                        yandere_render::menu::ExtensionStatus {
+                            message: format!("Runtime failed: {error}"),
+                            ..Default::default()
+                        },
+                    ),
+                }
+            }
         }
         if let Some(runtime) = LUA.lock().as_ref() {
             let now = std::time::SystemTime::now()
@@ -565,7 +649,7 @@ pub fn initialize() -> Result<(), String> {
     }
     log_signatures();
     load_startup_profile();
-    diag::log("build marker: world-v17-skins-hud-refresh-budget");
+    diag::log("build marker: command-v21-subtick-24");
     yandere_core::state()
         .settings_mut()
         .misc
@@ -576,7 +660,9 @@ pub fn initialize() -> Result<(), String> {
         && yandere_config::offsets::is_resolved();
     yandere_core::state().settings_mut().misc.allow_writes = build_ok;
     yandere_core::mutation::set_allowed(build_ok);
+    diag::log("init stage: cvar::init");
     let cvar_count = yandere_feature::cvar::init();
+    diag::log("init stage: camera::init");
     let camera_hooks = yandere_feature::misc::camera::init();
     diag::log(&format!(
         "camera: {camera_hooks}/2 verified hooks installed; persistent and active-frame view isolation"
@@ -615,6 +701,11 @@ pub fn initialize() -> Result<(), String> {
         "shot trace: unavailable"
     });
     install_create_move();
+    diag::log(if yandere_core::prediction::install() {
+        "engine prediction: ready"
+    } else {
+        "engine prediction: unavailable"
+    });
     diag::log(if yandere_core::trace::initialize_world_trace() {
         "world trace: ready (prebound)"
     } else {
@@ -764,6 +855,14 @@ fn save_active_profile() {
 }
 
 fn on_frame() {
+    // Serialize the permission publication with shutdown. Once STOPPING wins,
+    // a Present callback cannot reopen the mutation gate or reinstall features.
+    let Some(_lifecycle) = INIT_LOCK.try_lock() else {
+        return;
+    };
+    if YANDERE_INIT_STATUS.load(Ordering::Acquire) != STATUS_READY {
+        return;
+    }
     RENDER_HEARTBEAT.store(unsafe { GetTickCount64() }, Ordering::Release);
     NATIVE_PHASE.store(7, Ordering::Release);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -791,9 +890,10 @@ fn on_frame() {
         let fsn_us = FSN_US.swap(0, Ordering::Relaxed);
         let fsn_max = FSN_MAX_US.swap(0, Ordering::Relaxed);
         diag::log(&format!(
-            "movement diag: calls={} captured={} changed={} allow_writes={} cm_total={}us cm_max={}us fsn_total={}us fsn_max={}us original_total={}us original_max={}us",
+            "movement diag: calls={} captured={} ring={} changed={} allow_writes={} cm_total={}us cm_max={}us fsn_total={}us fsn_max={}us original_total={}us original_max={}us",
             MOVE_CALLS.load(Ordering::Relaxed),
             MOVE_CAPTURED.load(Ordering::Relaxed),
+            MOVE_RING.load(Ordering::Relaxed),
             MOVE_CHANGED.load(Ordering::Relaxed),
             state.settings().misc.allow_writes,
             cm_us,
@@ -815,18 +915,19 @@ fn on_frame() {
             (snapshot.valid, snapshot.players.len())
         };
         diag::log(&format!(
-            "frame {frame}: menu_open={} valid={} players={} grade={} blur={} command_active={} | {} | {} | {} | {} | {}",
+            "frame {frame}: menu_open={} valid={} players={} grade={} blur={} command_active={} | {} | {} | {} | {} | {} | {}",
             yandere_render::is_menu_open(),
             snapshot_valid,
             snapshot_players,
             postprocess.enabled,
             postprocess.motion_blur,
-            COMMAND_FEATURES_ENABLED.load(Ordering::Relaxed),
+            COMMAND_GATE.enabled(),
             yandere_feature::world::diag_summary(),
             yandere_feature::world_material::diag_summary(),
             yandere_feature::esp::diag_summary(),
             yandere_feature::weather3d::diag_summary(),
             yandere_feature::world::lightning::diag_summary(),
+            yandere_feature::misc::scope::diagnostics(),
         ));
     }
     // His explicit policy: feature toggles authorize writes on a supported build.
@@ -838,12 +939,11 @@ fn on_frame() {
         let settings = state.settings();
         (
             settings.misc.allow_writes,
-            yandere_feature::combat::cmd::requires_command(&settings)
-                && !COMMAND_CRC_FAULTED.load(Ordering::Acquire),
+            yandere_feature::combat::cmd::requires_command(&settings),
         )
     };
-    COMMAND_FEATURES_ENABLED.store(command_features_enabled, Ordering::Relaxed);
-    if !command_features_enabled {
+    COMMAND_GATE.set_requested(command_features_enabled);
+    if !COMMAND_GATE.enabled() {
         yandere_core::state::set_movement_activity(false, false, false);
     }
     yandere_core::mutation::set_allowed(allowed);
@@ -876,26 +976,66 @@ fn on_frame() {
     LUA_RENDER_PENDING.store(true, Ordering::Release);
 }
 
-fn load_scripts(runtime: &Runtime) {
-    let dir = std::env::var_os("LOCALAPPDATA")
+fn scripts_directory() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(|p| {
             std::path::PathBuf::from(p)
                 .join("yandere")
                 .join("lua")
                 .join("scripts")
         })
-        .unwrap_or_else(|| std::path::PathBuf::from("yandere/lua/scripts"));
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        .unwrap_or_else(|| std::path::PathBuf::from("yandere/lua/scripts"))
+}
+
+fn load_scripts(runtime: &Runtime) {
+    const MAX_EXTENSIONS: usize = 128;
+    let dir = scripts_directory();
+    let mut status = yandere_render::menu::ExtensionStatus {
+        running: true,
+        directory: dir.display().to_string(),
+        ..Default::default()
     };
-    let mut scripts: Vec<_> = entries.filter_map(Result::ok).collect();
-    scripts.sort_by_key(|e| e.path());
-    for entry in scripts {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("lua") {
-            let _ = runtime.load_script(&path);
+    let entries = std::fs::create_dir_all(&dir).and_then(|_| std::fs::read_dir(&dir));
+    let mut scripts: Vec<_> = match entries {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("lua"))
+            .take(MAX_EXTENSIONS + 1)
+            .collect(),
+        Err(error) => {
+            status.message = format!("Script folder unavailable: {error}");
+            yandere_render::menu::publish_extensions(status);
+            return;
         }
+    };
+    scripts.sort_by_key(|e| e.path());
+    let limited = scripts.len() > MAX_EXTENSIONS;
+    let mut loaded = 0;
+    for entry in scripts.into_iter().take(MAX_EXTENSIONS) {
+        let path = entry.path();
+        let result = match runtime.load_script(&path) {
+            Ok(()) => {
+                loaded += 1;
+                "Loaded".to_owned()
+            }
+            Err(error) => {
+                diag::log(&format!("Lua {}: {error}", path.display()));
+                format!(
+                    "Error: {}",
+                    error.to_string().chars().take(240).collect::<String>()
+                )
+            }
+        };
+        status
+            .scripts
+            .push((entry.file_name().to_string_lossy().into_owned(), result));
     }
+    status.message = format!(
+        "{loaded}/{} loaded{}",
+        status.scripts.len(),
+        if limited { " (128 script limit)" } else { "" }
+    );
+    yandere_render::menu::publish_extensions(status);
 }
 
 #[no_mangle]
@@ -907,10 +1047,11 @@ pub extern "system" fn yd_shutdown() {
     ) {
         return;
     }
-    COMMAND_FEATURES_ENABLED.store(false, Ordering::Release);
+    COMMAND_GATE.stop();
     yandere_feature::movement::shutdown();
     yandere_core::mutation::set_allowed(false);
     yandere_core::state().settings_mut().misc.allow_writes = false;
+    yandere_feature::weather3d::request_shutdown();
     save_active_profile();
     yandere_feature::skins::request_shutdown();
     yandere_feature::clantag::request_shutdown();
@@ -935,8 +1076,21 @@ pub extern "system" fn yd_shutdown() {
     if !yandere_feature::clantag::restored() {
         diag::log("name prefix: restore timeout, no game-thread stage available");
     }
-    if let Some(hook) = FRAME_STAGE.lock().take() {
-        unsafe { hook.restore() };
+    for _ in 0..SKIN_SHUTDOWN_WAIT_MS {
+        if CLIENT_SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+            break;
+        }
+        unsafe {
+            Sleep(1);
+        }
+    }
+    if !CLIENT_SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+        diag::log("weather: client shutdown pending; no native particle calls on worker thread");
+    }
+    if CLIENT_SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+        if let Some(hook) = FRAME_STAGE.lock().take() {
+            unsafe { hook.restore() };
+        }
     }
     LUA_RENDER_PENDING.store(false, Ordering::Release);
     LUA_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
@@ -952,15 +1106,14 @@ pub extern "system" fn yd_shutdown() {
     if let Some(hook) = CREATE_MOVE.lock().take() {
         unsafe { hook.restore() };
     }
+    yandere_core::prediction::uninstall();
     if let Some(mut hook) = AUTO_MAKE_USER_CMD.lock().take() {
         unsafe { hook.remove() };
     }
     yandere_feature::misc::camera::shutdown();
     yandere_feature::cvar::shutdown();
-    yandere_feature::world::lightning::shutdown();
     yandere_feature::world::shutdown();
     yandere_feature::world_material::shutdown();
-    yandere_feature::weather3d::shutdown();
     yandere_feature::votes::shutdown();
     unsafe { yandere_render::shutdown() };
     YANDERE_INIT_STATUS.store(STATUS_STOPPED, Ordering::Release);

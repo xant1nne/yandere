@@ -139,6 +139,20 @@ pub struct AmbienceSettings {
     pub rain_lightning_interval: f32,
     #[serde(default = "default_lightning_duration")]
     pub rain_lightning_duration: f32,
+    #[serde(default = "default_lightning_width")]
+    pub rain_lightning_width: f32,
+    #[serde(default = "default_lightning_height")]
+    pub rain_lightning_height: f32,
+    #[serde(default = "default_lightning_distance")]
+    pub rain_lightning_distance: f32,
+    #[serde(default = "default_lightning_branches")]
+    pub rain_lightning_branches: i32,
+    #[serde(default = "default_lightning_volume")]
+    pub rain_lightning_volume: f32,
+    #[serde(default = "default_true")]
+    pub rain_lightning_flash: bool,
+    #[serde(default = "default_true")]
+    pub rain_lightning_sound: bool,
     pub ambient_particles: bool,
     /// 0 fireflies, 1 embers.
     pub particle_style: usize,
@@ -169,6 +183,24 @@ fn default_lightning_interval() -> f32 {
 }
 fn default_lightning_duration() -> f32 {
     0.3
+}
+fn default_lightning_width() -> f32 {
+    2.5
+}
+fn default_lightning_height() -> f32 {
+    1800.0
+}
+fn default_lightning_distance() -> f32 {
+    900.0
+}
+fn default_lightning_branches() -> i32 {
+    3
+}
+fn default_lightning_volume() -> f32 {
+    0.65
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AmbienceSettings {
@@ -206,6 +238,13 @@ impl Default for AmbienceSettings {
             rain_lightning_color: default_lightning_color(),
             rain_lightning_interval: default_lightning_interval(),
             rain_lightning_duration: default_lightning_duration(),
+            rain_lightning_width: default_lightning_width(),
+            rain_lightning_height: default_lightning_height(),
+            rain_lightning_distance: default_lightning_distance(),
+            rain_lightning_branches: default_lightning_branches(),
+            rain_lightning_volume: default_lightning_volume(),
+            rain_lightning_flash: true,
+            rain_lightning_sound: true,
             weather_wind: 0.3,
             ambient_particles: false,
             particle_style: 0,
@@ -245,6 +284,15 @@ pub struct ViewmodelSettings {
     /// Celerity `position_enabled`/`enabled`: viewmodel adjust master.
     pub adjust: bool,
     pub custom_scope: bool,
+    /// Hide native sniper mask. Custom scope also requests this removal.
+    pub remove_scope: bool,
+    /// Reduce or remove flashbang blind alpha (`m_flFlashMaxAlpha`).
+    pub remove_flash: bool,
+    pub flash_alpha: f32,
+    /// Remove visual weapon recoil / aim punch from the camera view.
+    pub no_visual_recoil: bool,
+    /// 0: gradient, 1: fixed one-pixel black full-screen lines.
+    pub custom_scope_mode: usize,
     pub custom_scope_gap: f32,
     pub custom_scope_length: f32,
     pub custom_scope_color: Rgba,
@@ -266,6 +314,11 @@ impl Default for ViewmodelSettings {
             aspect_value: 1.333,
             adjust: false,
             custom_scope: false,
+            remove_scope: false,
+            remove_flash: false,
+            flash_alpha: 0.0,
+            no_visual_recoil: false,
+            custom_scope_mode: 0,
             custom_scope_gap: 10.0,
             custom_scope_length: 160.0,
             custom_scope_color: [255, 190, 225, 220],
@@ -277,6 +330,10 @@ impl Default for ViewmodelSettings {
 #[serde(default)]
 pub struct TracerSettings {
     pub bullet_tracers: bool,
+    /// 0 = line, 1 = Yandere (menu accent with heart outlines).
+    pub tracer_style: usize,
+    pub tracer_width: f32,
+    pub tracer_lifetime: f32,
     pub tracer_color: Rgba,
     pub tracer_length: f32,
     pub hit_marker: bool,
@@ -289,6 +346,9 @@ impl Default for TracerSettings {
     fn default() -> Self {
         Self {
             bullet_tracers: false,
+            tracer_style: 0,
+            tracer_width: 1.5,
+            tracer_lifetime: 1.0,
             tracer_color: [164, 204, 232, 220],
             tracer_length: 24.0,
             hit_marker: false,
@@ -496,6 +556,14 @@ pub struct MovementSettings {
     pub last_input_priority: bool,
     pub fast_ladder: bool,
     pub super_toss: bool,
+    pub auto_peek: bool,
+    pub auto_peek_bind: MovementBind,
+    /// 0 = On Shot, 1 = Default.
+    pub auto_peek_mode: usize,
+    pub slow_walk: bool,
+    pub slow_walk_bind: MovementBind,
+    /// Analog movement scale during slow walk (0.10..=0.80).
+    pub slow_walk_speed: f32,
 }
 
 impl Default for MovementSettings {
@@ -521,6 +589,12 @@ impl Default for MovementSettings {
             last_input_priority: true,
             fast_ladder: false,
             super_toss: false,
+            auto_peek: false,
+            auto_peek_bind: MovementBind { key: 0, mode: 1 },
+            auto_peek_mode: 0,
+            slow_walk: false,
+            slow_walk_bind: MovementBind { key: 0x10, mode: 1 },
+            slow_walk_speed: 0.34,
         }
     }
 }
@@ -868,6 +942,7 @@ pub struct WeaponGroup {
     pub min_damage_override_value: i32,
     pub lethal_damage: bool,
     pub autostop: bool,
+    /// Air braking uses selected-target HC feedback, independent of jump phase.
     pub air_autostop: bool,
     pub extrapolation: bool,
     pub extrapolation_ticks: i32,
@@ -1586,6 +1661,21 @@ mod tests {
 #[cfg(test)]
 mod hide_onshot_profile_tests {
     use super::*;
+    #[test]
+    fn legacy_hud_indicators_are_ignored_and_new_tracer_fields_default_safely() {
+        let old: crate::ui_state::ExtendedUiState =
+            serde_json::from_str(r#"{"indicators_hud":true,"spotify_hud":true}"#).unwrap();
+        assert!(old.spotify_hud);
+        assert_eq!(old.spotify_pos, [0.5, 1.0]);
+        assert!(serde_json::to_value(old)
+            .unwrap()
+            .get("indicators_hud")
+            .is_none());
+        let tracers: TracerSettings = serde_json::from_str(r#"{"bullet_tracers":true}"#).unwrap();
+        assert!(tracers.bullet_tracers);
+        assert_eq!(tracers.tracer_style, 0);
+        assert_eq!(tracers.tracer_width, 1.5);
+    }
     #[test]
     fn hide_onshot_defaults_off_in_existing_profiles_and_round_trips() {
         let old: AntiAimSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();

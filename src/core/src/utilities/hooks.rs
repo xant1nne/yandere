@@ -3,6 +3,12 @@
 use crate::memory;
 use parking_lot::Mutex;
 static PATCH_LOCK: Mutex<()> = Mutex::new(());
+static PATCH_OS_STAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PATCH_OS_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn patch_failure(stage: u32, code: u32) {
+    PATCH_OS_STAGE.store(stage, std::sync::atomic::Ordering::Relaxed);
+    PATCH_OS_ERROR.store(code, std::sync::atomic::Ordering::Relaxed);
+}
 use std::ffi::c_void;
 
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -32,10 +38,14 @@ extern "system" {
     fn ResumeThread(thread: *mut c_void) -> u32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLastError() -> u32;
+    fn GetExitCodeThread(handle: *mut c_void, exit_code: *mut u32) -> i32;
 }
 
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-const THREAD_SUSPEND_RESUME: u32 = 0x0002 | 0x0008;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002 | 0x0008 | 0x0040;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const STILL_ACTIVE: u32 = 259;
+const PATCH_RETRIES: usize = 3;
 const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
 #[repr(C)]
@@ -62,6 +72,7 @@ impl ThreadSuspendGuard {
         let self_tid = GetCurrentThreadId();
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            patch_failure(1, GetLastError());
             return None;
         }
         let mut entry = ThreadEntry32 {
@@ -74,6 +85,7 @@ impl ThreadSuspendGuard {
             dw_flags: 0,
         };
         if Thread32First(snap, &mut entry) == 0 {
+            patch_failure(2, GetLastError());
             CloseHandle(snap);
             return None;
         }
@@ -82,6 +94,17 @@ impl ThreadSuspendGuard {
                 if entry.th32_owner_process_id == pid && entry.th32_thread_id != self_tid {
                     let h = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
                     if h.is_null() {
+                        patch_failure(3, GetLastError());
+                        // Threads can exit between the snapshot and OpenThread.
+                        // An exited thread cannot be executing the patch range.
+                        if GetLastError() == ERROR_INVALID_PARAMETER {
+                            if Thread32Next(snap, &mut entry) != 0 {
+                                continue;
+                            }
+                            if GetLastError() == 18 {
+                                break;
+                            }
+                        }
                         for handle in handles {
                             CloseHandle(handle);
                         }
@@ -92,6 +115,7 @@ impl ThreadSuspendGuard {
                 }
                 if Thread32Next(snap, &mut entry) == 0 {
                     if GetLastError() != 18 {
+                        patch_failure(4, GetLastError());
                         for handle in handles {
                             CloseHandle(handle);
                         }
@@ -108,6 +132,7 @@ impl ThreadSuspendGuard {
         let mut guard = Self { handles };
         for i in 0..guard.handles.len() {
             if SuspendThread(guard.handles[i]) == u32::MAX {
+                patch_failure(5, GetLastError());
                 for handle in guard.handles.drain(i..) {
                     CloseHandle(handle);
                 }
@@ -123,18 +148,26 @@ impl ThreadSuspendGuard {
             fn GetThreadContext(handle: *mut c_void, context: *mut CONTEXT) -> i32;
         }
         for &handle in &self.handles {
-            let mut context = CONTEXT {
+            #[repr(C, align(16))]
+            struct AlignedContext(CONTEXT);
+            let mut context = AlignedContext(CONTEXT {
                 ContextFlags: CONTEXT_CONTROL_AMD64,
                 ..Default::default()
-            };
-            if GetThreadContext(handle, &mut context) == 0 {
+            });
+            if GetThreadContext(handle, &mut context.0) == 0 {
+                patch_failure(6, GetLastError());
+                let mut code = STILL_ACTIVE;
+                if GetExitCodeThread(handle, &mut code) != 0 && code != STILL_ACTIVE {
+                    continue;
+                }
                 return false;
             }
-            let ip = context.Rip as usize;
+            let ip = context.0.Rip as usize;
             if targets
                 .iter()
                 .any(|&target| ip >= target && ip < target.saturating_add(len))
             {
+                patch_failure(7, 0);
                 return false;
             }
         }
@@ -165,6 +198,14 @@ pub enum HookError {
 
 impl std::fmt::Display for HookError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if *self == Self::ThreadsBusy {
+            return write!(
+                f,
+                "threads could not be safely stopped outside the patch (stage={} win32={})",
+                PATCH_OS_STAGE.load(std::sync::atomic::Ordering::Relaxed),
+                PATCH_OS_ERROR.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
         let text = match self {
             Self::NullAddress => "null address",
             Self::NotRelativeCall => "not a call rel32",
@@ -454,10 +495,12 @@ impl CallHook {
         }
         let mut failed = false;
         {
-            let threads = ThreadSuspendGuard::acquire().ok_or(HookError::ThreadsBusy)?;
-            if !threads.outside(targets, REL_CALL_LEN) {
-                return Err(HookError::ThreadsBusy);
-            }
+            let _threads = (0..PATCH_RETRIES)
+                .find_map(|_| {
+                    let threads = ThreadSuspendGuard::acquire()?;
+                    threads.outside(targets, REL_CALL_LEN).then_some(threads)
+                })
+                .ok_or(HookError::ThreadsBusy)?;
             for hook in &mut hooks {
                 let mut old_protect = 0;
                 if VirtualProtect(
@@ -611,7 +654,8 @@ mod tests {
                 std::ptr::copy_nonoverlapping([0xE8u8, 0, 0, 0, 0].as_ptr(), site as *mut u8, 5);
             }
             // Force a near stub; these bytes are inspected, never executed.
-            let mut hooks = CallHook::install_batch(&sites, usize::MAX - 4096).unwrap();
+            let mut hooks = CallHook::install_batch(&sites, usize::MAX - 4096)
+                .unwrap_or_else(|error| panic!("{error}"));
             let stub = hooks[0].shared_stub.as_ref().unwrap().0;
             assert!(hooks
                 .iter()

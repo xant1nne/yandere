@@ -8,7 +8,7 @@ pub mod movement;
 pub mod world;
 
 // Backwards-compatible re-exports for existing callers in `app` and `lua`.
-pub use changer::econ as skins;
+pub use changer::inventory as skins;
 pub use esp::draw_esp;
 pub use misc::{c3, clantag, cvar, event_feed, visuals, votes};
 pub use world::materials as world_material;

@@ -172,17 +172,17 @@ fn draw_targets(dl: &mut DrawList, state: &GameState, cfg: &EspPlayerSettings, t
 
 pub fn draw_esp(dl: &mut DrawList, state: &GameState) {
     let started = Instant::now();
+    crate::misc::bullet_tracers::draw(dl, state);
     crate::misc::surface_crosshair::draw(dl, state);
     crate::misc::surface_crosshair::draw_custom_scope(dl, state);
-    if !crate::weather3d::is_active() {
-        yandere_render::weather::draw(dl, state);
-    }
-    let esp = state.settings().esp.clone();
-    if esp.enabled {
-        draw_targets(dl, state, &esp.enemies, false);
-        draw_targets(dl, state, &esp.teammates, true);
+    if let Some(esp) = state.try_settings().map(|s| s.esp.clone()) {
+        if esp.enabled {
+            draw_targets(dl, state, &esp.enemies, false);
+            draw_targets(dl, state, &esp.teammates, true);
+        }
     }
     crate::movement::recorder::draw(dl, state);
+    crate::movement::autopeek::draw(dl, state);
     let world_started = Instant::now();
     super::item::draw_dropped_items(dl, state);
     crate::world::draw_world_overlay(dl, state);

@@ -8,7 +8,7 @@ const EDGE_SCAN_STEPS: usize = 8;
 const MAX_FORECAST_MS: u128 = 2;
 const FLOOR_NORMAL: f32 = 0.7;
 const SUPPORT_DEPTH: f32 = 3.0;
-pub const STRAFE_SUBSTEPS: usize = 8;
+pub const STRAFE_SUBSTEPS: usize = yandere_core::usercmd::MAX_MOVEMENT_TRAJECTORY_STEPS;
 pub fn strafe_trajectory(
     mut velocity: Vec3,
     desired: Vec3,
@@ -64,10 +64,20 @@ pub struct Physics {
     pub wish_cap: f32,
     pub max_speed: f32,
 }
+impl Default for Physics {
+    fn default() -> Self {
+        Self {
+            gravity: 800.0,
+            air_accelerate: 12.0,
+            wish_cap: 30.0,
+            max_speed: 250.0,
+        }
+    }
+}
 impl Physics {
     pub fn live() -> Option<Self> {
         let read = |name| {
-            crate::cvar::read_number(name)
+            crate::cvar::read_command_number(name)
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|v| v as f32)
         };
@@ -81,7 +91,7 @@ impl Physics {
 
     pub fn live_or_default() -> Self {
         let read = |name, fallback: f32| {
-            crate::cvar::read_number(name)
+            crate::cvar::read_command_number(name)
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|v| v as f32)
                 .unwrap_or(fallback)
@@ -144,53 +154,35 @@ pub fn strafe(velocity: Vec3, desired: Vec3, side: f32, physics: Physics) -> Vec
     }
 }
 
-/// Multiple rays approximate a standing/crouched swept hull. This is explicitly
-/// a geometric forecast; it cannot reproduce every Source 2 subtick collision.
-fn sweep(origin: Vec3, delta: Vec3, pawn: usize, duck: bool) -> (f32, Vec3) {
-    let mut fraction = 1.0;
-    let mut normal = Vec3::default();
-    let top = if duck { 36.0 } else { 72.0 };
-    for z in [1.0, top * 0.5, top] {
-        for (x, y) in [
-            (0.0, 0.0),
-            (-HULL_RADIUS, -HULL_RADIUS),
-            (-HULL_RADIUS, HULL_RADIUS),
-            (HULL_RADIUS, -HULL_RADIUS),
-            (HULL_RADIUS, HULL_RADIUS),
-        ] {
-            let hit = trace::trace(
-                origin.add(Vec3::new(x, y, z)),
-                delta,
-                pawn,
-                trace::MASK_SOLID,
-            );
-            if hit.fraction.is_finite() && hit.fraction < fraction {
-                fraction = hit.fraction.clamp(0.0, 1.0);
-                normal = hit.normal;
-            }
-        }
-    }
-    (fraction, normal)
+/// Sweep the live player hull. This is a geometric forecast, not engine rollback.
+fn sweep(origin: Vec3, delta: Vec3, pawn: usize, _duck: bool) -> Option<(f32, Vec3)> {
+    let (mins, maxs) = yandere_core::pawn::Pawn::new(pawn).collision_bounds()?;
+    let hit = trace::hull_trace_checked(origin, delta, mins, maxs, pawn, trace::MASK_SOLID)?;
+    (!hit.all_solid).then_some((hit.fraction, hit.normal))
 }
 
-fn support(origin: Vec3, pawn: usize) -> usize {
-    [
+fn support(origin: Vec3, pawn: usize) -> Option<usize> {
+    let mut count = 0;
+    for (x, y) in [
         (-HULL_RADIUS, -HULL_RADIUS),
         (-HULL_RADIUS, HULL_RADIUS),
         (HULL_RADIUS, -HULL_RADIUS),
         (HULL_RADIUS, HULL_RADIUS),
-    ]
-    .iter()
-    .filter(|&&(x, y)| {
-        let hit = trace::trace(
+    ] {
+        let hit = trace::trace_checked(
             origin.add(Vec3::new(x, y, 1.0)),
             Vec3::new(0.0, 0.0, -SUPPORT_DEPTH),
             pawn,
             trace::MASK_SOLID,
-        );
-        hit.fraction < 1.0 && hit.normal.z >= FLOOR_NORMAL
-    })
-    .count()
+        )?;
+        if hit.all_solid {
+            return None;
+        }
+        if hit.fraction < 1.0 && hit.normal.z >= FLOOR_NORMAL {
+            count += 1;
+        }
+    }
+    Some(count)
 }
 
 pub fn landing_fraction(
@@ -205,7 +197,7 @@ pub fn landing_fraction(
     let delta = velocity
         .scale(DT)
         .add(Vec3::new(0.0, 0.0, -0.5 * physics.gravity * DT * DT));
-    let (fraction, normal) = sweep(origin, delta, pawn, false);
+    let (fraction, normal) = sweep(origin, delta, pawn, false)?;
     (fraction < 1.0 && normal.z >= FLOOR_NORMAL).then_some(fraction)
 }
 
@@ -235,11 +227,11 @@ pub fn edge(origin: Vec3, velocity: Vec3, pawn: usize, physics: Physics) -> Opti
                     speed
                         .scale(DT)
                         .add(Vec3::new(0.0, 0.0, -0.5 * physics.gravity * DT * DT));
-                let (fraction, normal) = sweep(position, delta, pawn, duck);
+                let (fraction, normal) = sweep(position, delta, pawn, duck)?;
                 position = position.add(delta.scale(fraction));
                 if fraction < 1.0 {
                     if normal.z >= FLOOR_NORMAL {
-                        let count = support(position, pawn);
+                        let count = support(position, pawn)?;
                         if count > 0 && count < 4 {
                             let score =
                                 100.0 - step as f32 * 8.0 - origin.distance_to(position) * 0.05;

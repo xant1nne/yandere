@@ -31,6 +31,21 @@ const CVAR_TYPE: usize = 0x28;
 const CVAR_VALUES: usize = 0x58;
 const MAX_CVARS: usize = 32_767;
 const MAX_NAME: usize = 128;
+const COMMAND_CVARS: [&str; 11] = [
+    "sensitivity",
+    "m_yaw",
+    "m_pitch",
+    "sv_gravity",
+    "sv_airaccelerate",
+    "sv_accelerate",
+    "sv_friction",
+    "sv_air_max_wishspeed",
+    "sv_maxspeed",
+    "sv_quantize_movement_input",
+    "sv_subtick_movement_view_angles",
+];
+static COMMAND_ADDRESSES: Mutex<[Option<usize>; COMMAND_CVARS.len()]> =
+    Mutex::new([None; COMMAND_CVARS.len()]);
 
 const TYPE_BOOL: i16 = 0;
 const TYPE_I16: i16 = 1;
@@ -72,6 +87,7 @@ fn address_cache() -> &'static Mutex<HashMap<String, Option<usize>>> {
 /// Resolves ICvar and validates the cvar array. Returns the number of cvars
 /// exposed by the engine, or 0 when the layout does not match this build.
 pub fn init() -> usize {
+    *COMMAND_ADDRESSES.lock() = [None; COMMAND_CVARS.len()];
     let Some(icvar) = modules::create_interface("tier0.dll", "VEngineCvar007") else {
         return 0;
     };
@@ -105,6 +121,45 @@ pub fn init() -> usize {
     *backend = Some(Backend { array, count });
     drop(backend);
     address_cache().lock().clear();
+    // Single-pass scan for all 11 command cvars (instead of 11 full scans).
+    let mut addresses = [None; COMMAND_CVARS.len()];
+    let mut remaining = COMMAND_CVARS.len();
+    for index in 0..count {
+        if remaining == 0 {
+            break;
+        }
+        let Some(address) =
+            (unsafe { memory::read_unchecked::<usize>(array + index * ICVAR_STRIDE) })
+        else {
+            continue;
+        };
+        if !memory::is_plausible_ptr(address) {
+            continue;
+        }
+        let Some(name_ptr) = (unsafe { memory::read_unchecked::<usize>(address + CVAR_NAME) })
+        else {
+            continue;
+        };
+        if !memory::is_plausible_ptr(name_ptr) {
+            continue;
+        }
+        let Some(candidate) = (unsafe { memory::read_cstr_unchecked(name_ptr, MAX_NAME) }) else {
+            continue;
+        };
+        for (slot, wanted) in COMMAND_CVARS.iter().enumerate() {
+            if addresses[slot].is_none() && candidate.eq_ignore_ascii_case(wanted) {
+                if unsafe { memory::validate_range(address, CVAR_VALUES + 8) } {
+                    addresses[slot] = Some(address);
+                    address_cache()
+                        .lock()
+                        .insert((*wanted).to_ascii_lowercase(), Some(address));
+                    remaining -= 1;
+                }
+                break;
+            }
+        }
+    }
+    *COMMAND_ADDRESSES.lock() = addresses;
     count
 }
 
@@ -118,6 +173,7 @@ pub fn active_overrides() -> usize {
 }
 
 pub fn shutdown() {
+    *COMMAND_ADDRESSES.lock() = [None; COMMAND_CVARS.len()];
     restore_all();
     *BACKEND.lock() = None;
     address_cache().lock().clear();
@@ -170,6 +226,20 @@ pub fn find(name: &str) -> Option<usize> {
 /// Reads the current numeric value without writing anything.
 pub fn read_number(name: &str) -> Option<f64> {
     let address = find(name)?;
+    read_number_at(address)
+}
+
+/// Command-thread reader: bounded lookup, no waiting and no lazy engine scan.
+/// Only addresses are cached; numeric values remain live (including sensitivity).
+pub fn read_command_number(name: &str) -> Option<f64> {
+    let index = COMMAND_CVARS
+        .iter()
+        .position(|&candidate| candidate == name)?;
+    let address = COMMAND_ADDRESSES.try_lock()?[index]?;
+    read_number_at(address)
+}
+
+fn read_number_at(address: usize) -> Option<f64> {
     let type_id = unsafe { memory::read_unchecked::<i16>(address + CVAR_TYPE)? };
     let raw = unsafe { memory::read_unchecked::<u64>(address + CVAR_VALUES)? };
     decode(type_id, raw)
@@ -317,6 +387,28 @@ fn decode(type_id: i16, raw: u64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_reader_observes_changes_without_caching_values() {
+        let mut storage = [0u64; (CVAR_VALUES + 8) / 8];
+        let address = storage.as_mut_ptr() as usize;
+        unsafe {
+            assert!(memory::write(address + CVAR_TYPE, TYPE_F32));
+            assert!(memory::write(
+                address + CVAR_VALUES,
+                1.5f32.to_bits() as u64
+            ));
+            assert_eq!(read_number_at(address), Some(1.5));
+            assert!(memory::write(
+                address + CVAR_VALUES,
+                3.0f32.to_bits() as u64
+            ));
+            assert_eq!(read_number_at(address), Some(3.0));
+            assert!(memory::write(address + CVAR_TYPE, 9i16));
+            assert_eq!(read_number_at(address), None);
+        }
+        assert_eq!(read_number_at(1), None);
+    }
 
     #[test]
     fn encodes_bool_without_touching_upper_bits() {

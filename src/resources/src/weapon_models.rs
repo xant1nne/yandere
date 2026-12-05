@@ -4,14 +4,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 fn pack_path() -> Option<PathBuf> {
-    let candidates = [
-        std::env::temp_dir()
-            .join("yandere")
-            .join("assets")
-            .join("weapon_models.bin"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/weapon_models.bin"),
-        PathBuf::from(r"C:\yandere-rust\resources\assets\weapon_models.bin"),
-    ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let beside = dir.join("weapon_models.bin");
@@ -20,6 +12,23 @@ fn pack_path() -> Option<PathBuf> {
             }
         }
     }
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("yandere")
+                .join("assets")
+                .join("weapon_models.bin"),
+        );
+    }
+    candidates.push(
+        std::env::temp_dir()
+            .join("yandere")
+            .join("assets")
+            .join("weapon_models.bin"),
+    );
+    #[cfg(test)]
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/weapon_models.bin"));
     candidates.into_iter().find(|p| p.is_file())
 }
 pub const INDEX: &[(i16, bool, usize, usize)] = &[

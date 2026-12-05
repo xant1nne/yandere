@@ -13,6 +13,8 @@ const DEFAULT_COMMAND_DT: f32 = 1.0 / 64.0;
 const MAX_TRIGGER_DELAY_MS: i32 = 1000;
 const MAX_HUMANIZED_ACCEL: f32 = 0.5;
 const MAX_COMMAND_GAP: Duration = Duration::from_millis(100);
+const MOUSE_ACK_TIMEOUT: Duration = Duration::from_millis(32);
+const MOUSE_VIEW_EPSILON: f32 = 0.0001;
 
 #[derive(Default)]
 struct TriggerClock {
@@ -46,6 +48,19 @@ struct Runtime {
     last_time: Option<Instant>,
     last_step: [f32; 2],
     aim_target: usize,
+    mouse_view: Option<QAngle>,
+    mouse_sent: Option<Instant>,
+}
+impl Runtime {
+    fn awaiting_mouse(&self, view: QAngle, now: Instant) -> bool {
+        self.mouse_view
+            .zip(self.mouse_sent)
+            .is_some_and(|(previous, sent)| {
+                now.saturating_duration_since(sent) < MOUSE_ACK_TIMEOUT
+                    && angle_diff(view.pitch, previous.pitch).abs() < MOUSE_VIEW_EPSILON
+                    && angle_diff(view.yaw, previous.yaw).abs() < MOUSE_VIEW_EPSILON
+            })
+    }
 }
 static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
     trigger: TriggerClock {
@@ -65,6 +80,8 @@ static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
     last_time: None,
     last_step: [0.0; 2],
     aim_target: 0,
+    mouse_view: None,
+    mouse_sent: None,
 });
 pub fn reset() {
     *RUNTIME.lock() = Runtime::default();
@@ -114,28 +131,37 @@ fn aim_step(error: [f32; 2], smooth: i32, dt: f32) -> [f32; 2] {
     step.map(|e| e * scale)
 }
 
-pub fn run(cmd: UserCmd, state: &GameState) {
+pub fn run(cmd: UserCmd, state: &GameState, strafe: &mut crate::movement::QuantizedStrafe) {
     let (enabled, group, group_index) = {
         let Some(settings) = state.try_settings() else {
             reset();
             return;
         };
-        (
-            settings.combat.legit.enabled,
-            settings.combat.legit.group().clone(),
-            settings.combat.legit.weapons,
-        )
+        let Some(index) = super::rage::active_group_index() else {
+            reset();
+            return;
+        };
+        let Some(group) = settings.combat.legit.groups.get(index) else {
+            reset();
+            return;
+        };
+        (settings.combat.legit.enabled, group.clone(), index)
     };
     if !enabled || !active(&group) {
         reset();
         return;
     }
-    let Some(view) = super::local_view_angles() else {
+    // The command may be a replay of our AA pose. Visible aim uses the mouse view.
+    let Some(view) = super::local_view_angles().or_else(|| cmd.view_angles()) else {
+        super::report(super::Reason::ViewUnknown);
         reset();
         return;
     };
-    let snapshot = state.snapshot().clone();
-    if !snapshot.valid {
+    let Some(snapshot) = state.try_snapshot().map(|snapshot| snapshot.clone()) else {
+        reset();
+        return;
+    };
+    if !snapshot.valid || !snapshot.local_alive {
         reset();
         return;
     }
@@ -159,9 +185,7 @@ pub fn run(cmd: UserCmd, state: &GameState) {
     {
         *runtime = Runtime::default();
     }
-    if runtime.last_time.is_some() && runtime.last_command == command {
-        return;
-    }
+    let replay = command != 0 && runtime.last_time.is_some() && runtime.last_command == command;
     runtime.pawn = snapshot.local_address;
     runtime.weapon = weapon_id;
     runtime.group = group_index;
@@ -169,8 +193,12 @@ pub fn run(cmd: UserCmd, state: &GameState) {
     let dt = runtime.last_time.map_or(DEFAULT_COMMAND_DT, |t| {
         now.saturating_duration_since(t).as_secs_f32()
     });
-    runtime.last_time = Some(now);
-    let recoil = super::weapon::aim_punch();
+    if !replay {
+        runtime.last_time = Some(now);
+    }
+    let recoil = (group.rcs || group.standalone_rcs || group.triggerbot || group.give_me_your_seed)
+        .then(super::weapon::aim_punch)
+        .flatten();
     let (shots, punch) = recoil
         .map(|(_, shots, p)| (shots, p))
         .unwrap_or((0, QAngle::default()));
@@ -186,18 +214,42 @@ pub fn run(cmd: UserCmd, state: &GameState) {
     let decision = group
         .aimbot
         .then(|| super::run_legit(state, cmd.client_tick().max(0) as u32, runtime.aim_target));
-    if group.autostop
-        && decision.is_some_and(|d| {
-            d.target.is_some()
-                && matches!(
-                    d.reason,
-                    super::Reason::Ready | super::Reason::LowChance | super::Reason::WeaponNotReady
-                )
-        })
-    {
-        super::autostop::apply(cmd, true, false);
+    if let Some(d) = decision.filter(|d| group.autostop && d.fire && d.target.is_some()) {
+        // Keep the acquired point stable; measure accuracy for this target
+        // instead of changing acquisition to another hitbox with a higher HC.
+        if let (Some(target), Some(weapon)) = (
+            snapshot
+                .players
+                .iter()
+                .find(|p| d.target.is_some_and(|t| t.address == p.address)),
+            super::weapon::Weapon::read(cmd.client_tick()),
+        ) {
+            let chance = super::math::entity_hitchance(
+                d.angles,
+                |seed| weapon.offset(seed),
+                |direction| {
+                    Some(
+                        super::math::ray_box(
+                            eye,
+                            direction,
+                            weapon.ballistics.range,
+                            target.bounds_min,
+                            target.bounds_max,
+                        )
+                        .is_some(),
+                    )
+                },
+            );
+            if let Some(chance) = chance {
+                if super::autostop::apply(cmd, chance, group.trigger_hitchance as f32, true, true) {
+                    strafe.cancel();
+                }
+            }
+        }
     }
-    let aiming = decision.filter(|d| d.fire && d.target.is_some());
+    let aiming = decision.filter(|d| {
+        d.target.is_some() && matches!(d.reason, super::Reason::Ready | super::Reason::LowChance)
+    });
     let mut step = [0.0; 2];
     if let Some(decision) = aiming {
         let target = decision.target.unwrap().address;
@@ -236,21 +288,28 @@ pub fn run(cmd: UserCmd, state: &GameState) {
             step = recoil_step(runtime.punch, runtime.shots, punch, shots, strength);
         }
     }
-    runtime.punch = punch;
-    runtime.shots = shots;
+    if !replay {
+        runtime.punch = punch;
+        runtime.shots = shots;
+    }
     // Easing is for target acquisition. Standalone recoil uses the full delta
     // so its correction is not lost to a per-command acceleration clamp.
     if group.humanize && runtime.aim_target != 0 {
         step = eased_step(runtime.last_step, step, group.humanize_strength);
     }
-    runtime.last_step = step;
-    if step[0].abs() + step[1].abs() > 0.0001 {
-        if !super::silent::apply_angles(
-            QAngle::new(view.pitch + step[0], view.yaw + step[1], 0.0).normalized(),
-        ) {
+    if !replay {
+        runtime.last_step = step;
+    }
+    let awaiting_mouse = runtime.awaiting_mouse(view, now);
+    if !replay && !awaiting_mouse && step[0].abs() + step[1].abs() > 0.0001 {
+        let Some((dx, dy)) = super::silent::apply_delta(step[0], step[1]) else {
             runtime.trigger.ready(0, now, Duration::ZERO);
             super::report(super::Reason::WriteFailed);
             return;
+        };
+        if dx != 0 || dy != 0 {
+            runtime.mouse_view = Some(view);
+            runtime.mouse_sent = Some(now);
         }
         // Trigger below evaluates this command's existing view, before the
         // synthetic mouse correction arrives; it never fires at a future pose.
@@ -259,31 +318,45 @@ pub fn run(cmd: UserCmd, state: &GameState) {
         || recoil.is_none()
         || cmd.buttons() & IN_ATTACK != 0
     {
+        if (group.triggerbot || group.give_me_your_seed) && recoil.is_none() {
+            super::report(super::Reason::AccuracyUnknown);
+        }
         runtime.trigger.ready(0, now, Duration::ZERO);
         return;
     }
     let Some(weapon) = super::weapon::Weapon::read(cmd.client_tick()) else {
+        super::report(super::Reason::WeaponUnknown);
         runtime.trigger.ready(0, now, Duration::ZERO);
         return;
     };
     let ballistic_view = QAngle::new(view.pitch + punch.pitch, view.yaw + punch.yaw, 0.0);
-    let direction = Some(ballistic_view.forward());
-    let target = direction
-        .and_then(|d| {
-            yandere_core::trace::shot_trace_checked(
-                eye,
-                d.scale(weapon.ballistics.range),
-                snapshot.local_address,
-            )
-        })
+    let trace_target = |direction: yandere_core::math::Vec3| {
+        yandere_core::trace::shot_trace_checked(
+            eye,
+            direction.scale(weapon.ballistics.range),
+            snapshot.local_address,
+        )
         .filter(|hit| !hit.all_solid && hit.fraction < 1.0)
         .and_then(|hit| {
             snapshot
                 .players
                 .iter()
                 .find(|p| p.address == hit.hit_entity && p.enemy && p.alive)
-        });
-    let Some(target) = target else {
+        })
+    };
+    let center = trace_target(ballistic_view.forward());
+    let seeded = if group.give_me_your_seed {
+        let shot_tick = cmd.primary_shot_tick().unwrap_or(weapon.tick);
+        weapon
+            .seeded_direction_at(view, ballistic_view, shot_tick)
+            .and_then(trace_target)
+    } else {
+        None
+    };
+    // Keep acquisition delay running while the center stays on the same player;
+    // an unfavorable seed is a wait, not a lost/reacquired target.
+    let Some(target) = center.or(seeded) else {
+        super::report(super::Reason::NoTarget);
         runtime.trigger.ready(0, now, Duration::ZERO);
         return;
     };
@@ -293,54 +366,67 @@ pub fn run(cmd: UserCmd, state: &GameState) {
         Duration::from_millis(group.trigger_delay.clamp(0, MAX_TRIGGER_DELAY_MS) as u64),
     );
     if !ready || !weapon.ready {
+        if !weapon.ready {
+            super::report(super::Reason::WeaponNotReady);
+        }
         return;
     }
-    // Existing collision-bounds HC is an estimate, not selected-hitbox/server parity.
-    let chance = super::math::entity_hitchance(
-        ballistic_view,
-        |seed| weapon.offset(seed),
-        |d| {
-            Some(
-                super::math::ray_box(
-                    eye,
-                    d,
-                    weapon.ballistics.range,
-                    target.bounds_min,
-                    target.bounds_max,
-                )
-                .is_some(),
-            )
-        },
-    );
-    if !chance.is_some_and(|v| v >= group.trigger_hitchance.clamp(0, 100) as f32) {
-        return;
-    }
-    if ready && weapon.ready {
-        // Seed misses do not restart the acquisition delay. Recheck the same
-        // visible target with the actual seed only after the delay has elapsed.
-        if group.give_me_your_seed
-            && !weapon
-                .seeded_direction(view, ballistic_view)
-                .and_then(|d| {
-                    yandere_core::trace::shot_trace_checked(
-                        eye,
-                        d.scale(weapon.ballistics.range),
-                        snapshot.local_address,
-                    )
-                })
-                .is_some_and(|hit| {
-                    !hit.all_solid && hit.hit_entity == target.address && hit.fraction < 1.0
-                })
-        {
+    if group.give_me_your_seed {
+        if !seeded.is_some_and(|hit| hit.address == target.address) {
+            yandere_core::state::set_combat_status("Seed trigger: current seed misses target");
             return;
         }
-        if cmd.set_primary_shot(view) {
-            crate::event_feed::note_intent(target.address);
-        } else {
-            super::report(super::Reason::WriteFailed);
+    } else {
+        // Ordinary trigger keeps its configured probability threshold. A known
+        // seeded hit must not be rejected by an unrelated Monte Carlo estimate.
+        let chance = super::math::entity_hitchance(
+            ballistic_view,
+            |seed| weapon.offset(seed),
+            |direction| {
+                Some(
+                    super::math::ray_box(
+                        eye,
+                        direction,
+                        weapon.ballistics.range,
+                        target.bounds_min,
+                        target.bounds_max,
+                    )
+                    .is_some(),
+                )
+            },
+        );
+        if !chance.is_some_and(|value| value >= group.trigger_hitchance.clamp(0, 100) as f32) {
+            super::report(if chance.is_some() {
+                super::Reason::LowChance
+            } else {
+                super::Reason::AccuracyUnknown
+            });
+            if group.autostop {
+                if let Some(chance) = chance {
+                    if super::autostop::apply(
+                        cmd,
+                        chance,
+                        group.trigger_hitchance as f32,
+                        true,
+                        true,
+                    ) {
+                        strafe.cancel();
+                    }
+                }
+            }
+            return;
         }
     }
+    // Preserve the same mouse view in base and indexed shot data. Replays
+    // publish the attack again, but never enqueue the mouse correction again.
+    if cmd.set_primary_shot(view) {
+        crate::event_feed::note_intent(target.address);
+        super::report(super::Reason::Ready);
+    } else {
+        super::report(super::Reason::WriteFailed);
+    }
 }
+
 fn active_weapon() -> Option<usize> {
     use yandere_config::offsets::{PAWN_WEAPON_SERVICES, WEAPON_SERVICE_ACTIVE};
     unsafe {
@@ -356,6 +442,19 @@ fn active_weapon() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mouse_correction_waits_for_observation_without_freezing_input() {
+        let now = Instant::now();
+        let view = QAngle::new(1.0, 179.0, 0.0);
+        let state = Runtime {
+            mouse_view: Some(view),
+            mouse_sent: Some(now),
+            ..Runtime::default()
+        };
+        assert!(state.awaiting_mouse(view, now + Duration::from_millis(5)));
+        assert!(!state.awaiting_mouse(QAngle::new(1.0, 179.1, 0.0), now + Duration::from_millis(5)));
+        assert!(!state.awaiting_mouse(view, now + MOUSE_ACK_TIMEOUT));
+    }
     #[test]
     fn smooth_is_monotonic_bounded_and_independent_of_callback_rate() {
         for smooth in [0, 20, 50, 80, 100] {

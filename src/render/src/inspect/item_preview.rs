@@ -28,8 +28,8 @@ const SCRIPT: &str = r#"
             'pin-fov': 'vertical',
             map: 'ui/acknowledge_item',
             camera: 'cam_default',
-            mouse_rotate: 'false',
-            panzoom_enabled: 'false'
+            mouse_rotate: 'true',
+            panzoom_enabled: 'true'
         });
         panel.style.width = '100%';
         panel.style.height = '100%';
@@ -45,10 +45,12 @@ const SCRIPT: &str = r#"
         delete data[key];
         return;
     }
-    state.host.style.x = Math.round(a.x) + 'px';
-    state.host.style.y = Math.round(a.y) + 'px';
-    state.host.style.width = Math.round(a.w) + 'px';
-    state.host.style.height = Math.round(a.h) + 'px';
+    var sx = root.actualuiscale_x || 1.0;
+    var sy = root.actualuiscale_y || 1.0;
+    state.host.style.x = Math.round(a.x / sx) + 'px';
+    state.host.style.y = Math.round(a.y / sy) + 'px';
+    state.host.style.width = Math.round(a.w / sx) + 'px';
+    state.host.style.height = Math.round(a.h / sy) + 'px';
     var itemKey = a.def + ':' + a.paint + ':' + a.seed + ':' + a.wear.toFixed(4);
     if (state.lastKey !== itemKey) {
         state.lastKey = itemKey;

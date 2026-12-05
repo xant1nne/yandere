@@ -182,6 +182,37 @@ pub struct Ballistics {
     pub head_multiplier: f32,
 }
 impl Ballistics {
+    /// A native contact without a verified hitgroup cannot inherit the selected
+    /// bone's multiplier. Use the lowest possible damage for threshold decisions.
+    pub fn unknown_hit_damage(self, distance: f32, armor: f32, helmet: bool) -> Option<f32> {
+        [
+            HitGroup::Head,
+            HitGroup::Chest,
+            HitGroup::Stomach,
+            HitGroup::Arm,
+            HitGroup::Leg,
+        ]
+        .into_iter()
+        .try_fold(f32::INFINITY, |lowest, group| {
+            self.damage(distance, group, armor, helmet)
+                .map(|value| lowest.min(value))
+        })
+    }
+
+    pub fn scale_unknown_hit(self, raw: f32, armor: f32, helmet: bool) -> Option<f32> {
+        [
+            HitGroup::Head,
+            HitGroup::Chest,
+            HitGroup::Stomach,
+            HitGroup::Arm,
+            HitGroup::Leg,
+        ]
+        .into_iter()
+        .try_fold(f32::INFINITY, |lowest, group| {
+            self.scale_hit(raw, group, armor, helmet)
+                .map(|value| lowest.min(value))
+        })
+    }
     /// Direct hits only. Penetration requires measured surfaces and weapon parameters.
     pub fn damage(self, distance: f32, group: HitGroup, armor: f32, helmet: bool) -> Option<f32> {
         if ![
@@ -291,6 +322,20 @@ impl LagWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unknown_hitgroup_never_borrows_a_headshot_multiplier() {
+        let gun = Ballistics {
+            base_damage: 40.0,
+            range: 8000.0,
+            range_modifier: 1.0,
+            armor_ratio: 1.0,
+            head_multiplier: 4.0,
+        };
+        assert_eq!(gun.unknown_hit_damage(100.0, 0.0, false), Some(30.0));
+        assert_eq!(gun.unknown_hit_damage(100.0, 100.0, true), Some(20.0));
+        assert_eq!(gun.scale_unknown_hit(20.0, 0.0, false), Some(15.0));
+        assert!(gun.unknown_hit_damage(f32::NAN, 0.0, false).is_none());
+    }
     #[test]
     fn exactly_64_rays_and_integer_threshold() {
         let mut count = 0;

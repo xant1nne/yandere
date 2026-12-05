@@ -103,9 +103,34 @@ fn wide_string(value: &[u16]) -> String {
 }
 
 fn modules(pid: u32) -> Result<Vec<(String, PathBuf, usize, usize)>, String> {
+    const ERROR_BAD_LENGTH: u32 = 24;
+    const ERROR_PARTIAL_COPY: u32 = 299;
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
-            .map_err(|e| e.to_string())?;
+        let snapshot = {
+            let mut last_err = None;
+            let mut handle = None;
+            for _ in 0..50 {
+                match CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) {
+                    Ok(h) => {
+                        handle = Some(h);
+                        break;
+                    }
+                    Err(e) => {
+                        let code = (e.code().0 as u32) & 0xFFFF;
+                        if matches!(code, ERROR_BAD_LENGTH | ERROR_PARTIAL_COPY) {
+                            last_err = Some(e);
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            match handle {
+                Some(h) => h,
+                None => return Err(last_err.map(|e| e.to_string()).unwrap_or_default()),
+            }
+        };
         let _owned = OwnedHandle(snapshot.0 as usize);
         let mut entry = MODULEENTRY32W {
             dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,

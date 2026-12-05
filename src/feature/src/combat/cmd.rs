@@ -9,20 +9,44 @@ static PROFILE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static PROFILE_EVAL_US: AtomicU64 = AtomicU64::new(0);
 static PROFILE_EVAL_MAX: AtomicU64 = AtomicU64::new(0);
 static PROFILE_EVAL_CALLS: AtomicU64 = AtomicU64::new(0);
+static PROFILE_LEGIT_US: AtomicU64 = AtomicU64::new(0);
+static PROFILE_LEGIT_MAX: AtomicU64 = AtomicU64::new(0);
+static PROFILE_LEGIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static PROFILE_STRAFE_US: AtomicU64 = AtomicU64::new(0);
+static PROFILE_STRAFE_MAX: AtomicU64 = AtomicU64::new(0);
+static PROFILE_STRAFE_CALLS: AtomicU64 = AtomicU64::new(0);
 pub fn profile_summary() -> String {
     let commands = PROFILE_COMMANDS.swap(0, Ordering::Relaxed).max(1);
     let runs = PROFILE_EVAL_CALLS.swap(0, Ordering::Relaxed).max(1);
+    let legit_runs = PROFILE_LEGIT_CALLS.swap(0, Ordering::Relaxed).max(1);
+    let strafe_runs = PROFILE_STRAFE_CALLS.swap(0, Ordering::Relaxed).max(1);
     format!(
-        "cmd_stage move_avg={}us eval_avg={}us eval_max={}us runs={} status={} {} {} {}",
+        "cmd_stage move_avg={}us eval_avg={}us eval_max={}us runs={} legit_avg={}us legit_max={}us strafe_publish_avg={}us strafe_publish_max={}us status={} {} {} {} | {} | {}",
         PROFILE_MOVE_US.swap(0, Ordering::Relaxed) / commands,
         PROFILE_EVAL_US.swap(0, Ordering::Relaxed) / runs,
         PROFILE_EVAL_MAX.swap(0, Ordering::Relaxed),
         runs,
+        PROFILE_LEGIT_US.swap(0, Ordering::Relaxed) / legit_runs,
+        PROFILE_LEGIT_MAX.swap(0, Ordering::Relaxed),
+        PROFILE_STRAFE_US.swap(0, Ordering::Relaxed) / strafe_runs,
+        PROFILE_STRAFE_MAX.swap(0, Ordering::Relaxed),
         yandere_core::state::combat_status(),
         super::weapon::diagnostics(),
         super::trace_diagnostics(),
-        crate::movement::strafe_diagnostics()
+        crate::movement::strafe_diagnostics(),
+        super::lagcomp::diagnostics(),
+        super::antiaim::diagnostics()
     )
+}
+
+fn publish_strafe(strafe: crate::movement::QuantizedStrafe, cmd: UserCmd, state: &GameState) {
+    let started = std::time::Instant::now();
+    drop(strafe);
+    let elapsed = started.elapsed().as_micros() as u64;
+    PROFILE_STRAFE_US.fetch_add(elapsed, Ordering::Relaxed);
+    PROFILE_STRAFE_MAX.fetch_max(elapsed, Ordering::Relaxed);
+    PROFILE_STRAFE_CALLS.fetch_add(1, Ordering::Relaxed);
+    crate::movement::recorder::capture(cmd, state);
 }
 
 /// Published by the render callback so an idle CreateMove never reads command
@@ -49,10 +73,17 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
                 || misc.movement.edgebug
                 || misc.movement.pixel_surf
                 || misc.movement.edgestop
+                || misc.movement.auto_peek
+                || misc.movement.slow_walk
                 || settings.combat.ragebot.enabled
                 || settings.combat.antiaim.enabled
                 || (settings.combat.legit.enabled
-                    && super::legit::active(settings.combat.legit.group())))
+                    && settings
+                        .combat
+                        .legit
+                        .groups
+                        .iter()
+                        .any(super::legit::active)))
 }
 
 #[cfg(test)]
@@ -71,14 +102,15 @@ mod command_gate_tests {
         settings.misc.movement.jumpbug = false;
         settings.misc.allow_writes = true;
         assert!(!requires_command(&settings));
-        for index in 0..5 {
+        for index in 0..6 {
             let mut enabled = settings.clone();
             match index {
                 0 => enabled.misc.bhop = true,
                 1 => enabled.misc.autostrafe = true,
                 2 => enabled.misc.movement.mini_jump = true,
                 3 => enabled.misc.movement.edgejump = true,
-                _ => enabled.misc.movement.jumpbug = true,
+                4 => enabled.misc.movement.jumpbug = true,
+                _ => enabled.misc.movement.slow_walk = true,
             }
             assert!(requires_command(&enabled));
             enabled.misc.allow_writes = false;
@@ -129,6 +161,14 @@ mod command_gate_tests {
 
 /// Вызывается из detour'а CCSGOInput::CreateMove (игровой поток).
 pub fn on_create_move(cmd: UserCmd, state: &GameState) {
+    on_create_move_with_movement(cmd, state, None);
+}
+
+pub fn on_create_move_with_movement(
+    cmd: UserCmd,
+    state: &GameState,
+    before: Option<crate::movement::MovementTick>,
+) {
     PROFILE_COMMANDS.fetch_add(1, Ordering::Relaxed);
     let Some(settings) = state.try_settings() else {
         return;
@@ -141,10 +181,12 @@ pub fn on_create_move(cmd: UserCmd, state: &GameState) {
         return;
     }
     if crate::movement::recorder::playback(cmd, state) {
+        crate::movement::autopeek::reset();
         return;
     }
     if yandere_render::menu::is_menu_open() || !crate::movement::game_has_input_focus() {
         super::legit::reset();
+        crate::movement::autopeek::reset();
         // Let movement clear its toggle/detection state through its existing blocked-input path.
         super::report(super::Reason::InputBlocked);
         crate::movement::on_create_move(cmd, state);
@@ -153,37 +195,61 @@ pub fn on_create_move(cmd: UserCmd, state: &GameState) {
     }
     if !allowed || !mutation::is_allowed() {
         super::legit::reset();
+        crate::movement::autopeek::reset();
         crate::movement::recorder::capture(cmd, state);
-        return;
-    }
-    if rage_enabled && silent && !crate::misc::camera::silent_view_available() {
-        super::report(super::Reason::ViewUnknown);
         return;
     }
     let Some(_guard) = mutation::acquire() else {
         return;
     };
+    super::lagcomp::capture_self(cmd, state);
 
     let move_started = std::time::Instant::now();
-    let _quantized_strafe = crate::movement::QuantizedStrafe::begin(cmd, state);
-    crate::movement::on_create_move(cmd, state);
-    crate::movement::recorder::capture(cmd, state);
+    let mut quantized_strafe =
+        crate::movement::QuantizedStrafe::begin_with_tick(cmd, state, before);
+    let exclusive_movement = crate::movement::on_create_move_with_tick(cmd, state, before);
+    if exclusive_movement {
+        quantized_strafe.cancel();
+    }
     PROFILE_MOVE_US.fetch_add(move_started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
+    // Missing silent-camera support blocks Rage shots, not independent movement.
+    if rage_enabled && silent && !crate::misc::camera::silent_view_available() {
+        super::report(super::Reason::ViewUnknown);
+        publish_strafe(quantized_strafe, cmd, state);
+        return;
+    }
+
     if !rage_enabled {
-        super::legit::run(cmd, state);
-        super::antiaim::apply(cmd, state);
+        let started = std::time::Instant::now();
+        super::legit::run(cmd, state, &mut quantized_strafe);
+        let elapsed = started.elapsed().as_micros() as u64;
+        PROFILE_LEGIT_US.fetch_add(elapsed, Ordering::Relaxed);
+        PROFILE_LEGIT_MAX.fetch_max(elapsed, Ordering::Relaxed);
+        PROFILE_LEGIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        if crate::movement::autopeek::on_create_move(cmd, state, false) {
+            quantized_strafe.cancel();
+        }
+        if !exclusive_movement {
+            super::antiaim::apply_with_tick(cmd, state, before);
+        }
+        publish_strafe(quantized_strafe, cmd, state);
         return;
     }
     super::legit::reset();
 
     let eval_started = std::time::Instant::now();
-    let decision = super::rage::run(cmd, state);
+    let decision = super::rage::run(cmd, state, &mut quantized_strafe);
     let eval_us = eval_started.elapsed().as_micros() as u64;
     PROFILE_EVAL_US.fetch_add(eval_us, Ordering::Relaxed);
     PROFILE_EVAL_MAX.fetch_max(eval_us, Ordering::Relaxed);
     PROFILE_EVAL_CALLS.fetch_add(1, Ordering::Relaxed);
-    if !decision.is_some_and(|d| d.fire && d.target.is_some()) {
-        super::antiaim::apply(cmd, state);
+    let rage_fired = decision.is_some_and(|d| d.fire && d.target.is_some());
+    if crate::movement::autopeek::on_create_move(cmd, state, rage_fired) {
+        quantized_strafe.cancel();
     }
+    if !rage_fired && !exclusive_movement {
+        super::antiaim::apply_with_tick(cmd, state, before);
+    }
+    publish_strafe(quantized_strafe, cmd, state);
 }

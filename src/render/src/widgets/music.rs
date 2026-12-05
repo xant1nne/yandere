@@ -34,15 +34,17 @@ struct Worker {
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 static ART_RECT: Mutex<Option<(f32, f32, f32, f32)>> = Mutex::new(None);
 pub fn set_art_rect(rect: Option<(f32, f32, f32, f32)>) {
-    *ART_RECT.lock() = rect;
+    if let Some(mut target) = ART_RECT.try_lock() {
+        *target = rect;
+    }
 }
 pub fn art_request() -> Option<((f32, f32, f32, f32), Track)> {
-    let rect = (*ART_RECT.lock())?;
+    let rect = (*ART_RECT.try_lock()?)?;
     Some((rect, snapshot()?))
 }
 
 pub fn snapshot() -> Option<Track> {
-    let mut worker = WORKER.lock();
+    let mut worker = WORKER.try_lock()?;
     if worker.is_none() {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -53,12 +55,14 @@ pub fn snapshot() -> Option<Track> {
         let handle = yandere_core::threading::spawn(move || run(task));
         *worker = Some(Worker { shared, handle });
     }
-    let track = worker.as_ref()?.shared.track.lock().clone();
+    let track = worker.as_ref()?.shared.track.try_lock()?.clone();
     track
 }
 pub fn command(value: u8) {
-    if let Some(worker) = WORKER.lock().as_ref() {
-        worker.shared.command.store(value, Ordering::Release);
+    if let Some(guard) = WORKER.try_lock() {
+        if let Some(worker) = guard.as_ref() {
+            worker.shared.command.store(value, Ordering::Release);
+        }
     }
 }
 pub fn shutdown() {
@@ -169,6 +173,8 @@ fn run(shared: Arc<Shared>) {
                         art: art.clone(),
                         revision,
                     });
+                } else {
+                    *shared.track.lock() = None;
                 }
             } else {
                 shared.command.store(0, Ordering::Release);

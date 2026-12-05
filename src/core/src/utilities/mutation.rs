@@ -4,6 +4,11 @@ use yandere_config::constants::MUTATIONS_ENABLED;
 
 static RUNTIME_ALLOWED: AtomicBool = AtomicBool::new(false);
 
+// Unit fixtures share the process-wide mutation gate. Serialize those fixtures
+// so one test's teardown cannot revoke another test's command writes.
+#[cfg(test)]
+pub(crate) static TEST_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Держится только при явном разрешении Хозяина. Без него write<T> недоступен.
 pub struct MutationGuard {
     _private: (),
@@ -12,7 +17,8 @@ pub struct MutationGuard {
 impl MutationGuard {
     #[inline]
     pub unsafe fn write<T: Copy>(&self, address: usize, value: T) -> bool {
-        crate::memory::write(address, value)
+        // A guard retained by an in-flight callback is revoked by shutdown too.
+        is_allowed() && crate::memory::write(address, value)
     }
 }
 

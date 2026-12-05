@@ -248,6 +248,9 @@ mod tests {
     use super::*;
     #[test]
     fn missing_optional_messages_are_created_once_with_parent_arena_and_live_values() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut command = [0u64; 32];
         let mut base = [0u64; 32];
         let mut buttons = [0u64; 8];
@@ -320,6 +323,9 @@ mod tests {
     }
     #[test]
     fn crc_wire_payload_has_fixed64_buttons_and_float_angles() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let (bytes, length) = encode([1, 0, 4], [0.0, 90.0, -0.0]).unwrap();
         let mut expected = vec![0x1a, 18, 0x09];
         expected.extend_from_slice(&1u64.to_le_bytes());

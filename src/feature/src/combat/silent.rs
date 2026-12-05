@@ -39,9 +39,9 @@ pub fn apply_angles(target: QAngle) -> bool {
         return false;
     };
     let (Some(sensitivity), Some(yaw), Some(pitch)) = (
-        crate::cvar::read_number("sensitivity"),
-        crate::cvar::read_number("m_yaw"),
-        crate::cvar::read_number("m_pitch"),
+        crate::cvar::read_command_number("sensitivity"),
+        crate::cvar::read_command_number("m_yaw"),
+        crate::cvar::read_command_number("m_pitch"),
     ) else {
         return false;
     };
@@ -49,6 +49,31 @@ pub fn apply_angles(target: QAngle) -> bool {
         return false;
     };
     yandere_core::input::try_send_mouse_delta(dx, dy).is_some()
+}
+
+/// A relative correction already calculated in the physical mouse frame.
+/// Do not subtract a second independently sampled camera/AA angle here.
+pub fn apply_delta(pitch_delta: f32, yaw_delta: f32) -> Option<(i32, i32)> {
+    if !yandere_core::mutation::is_allowed()
+        || yandere_core::modules::build_supported() != Some(true)
+    {
+        return None;
+    }
+    let (Some(sensitivity), Some(yaw), Some(pitch)) = (
+        crate::cvar::read_command_number("sensitivity"),
+        crate::cvar::read_command_number("m_yaw"),
+        crate::cvar::read_command_number("m_pitch"),
+    ) else {
+        return None;
+    };
+    let (dx, dy) = pixels(
+        QAngle::default(),
+        QAngle::new(pitch_delta, yaw_delta, 0.0),
+        sensitivity,
+        yaw,
+        pitch,
+    )?;
+    yandere_core::input::try_send_mouse_delta(dx, dy)
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use yandere_config::offsets::{
 };
 use yandere_core::{entity::EntityList, math::QAngle, memory, modules, pawn::Pawn};
 const GET_SPREAD_RVA: usize = 0x80D1E0;
-pub fn penetration_parameters() -> Option<(f32, f32, f32, f32)> {
+pub fn penetration_parameters() -> Option<(u32, f32, f32, f32, f32)> {
     unsafe {
         let pawn = Pawn::local().filter(|p| p.alive())?;
         let services = memory::read_ptr(pawn.address + PAWN_WEAPON_SERVICES)?;
@@ -25,6 +25,7 @@ pub fn penetration_parameters() -> Option<(f32, f32, f32, f32)> {
         let data = memory::read_ptr(weapon + WEAPON_VDATA)?;
         let f = |name| memory::read::<f32>(data + field("CCSWeaponBaseVData", name)?);
         Some((
+            handle,
             memory::read::<i32>(data + field("CCSWeaponBaseVData", "m_nDamage")?)? as f32,
             f("m_flPenetration")?,
             f("m_flRangeModifier")?,
@@ -105,7 +106,11 @@ pub fn aim_punch() -> Option<(usize, i32, QAngle)> {
         let pawn = Pawn::local().filter(|p| p.alive())?;
         let shots = memory::read::<i32>(pawn.address + yandere_config::offsets::PAWN_SHOTS_FIRED)?;
         let services =
-            memory::read_ptr(pawn.address + field("C_CSPlayerPawn", "m_pAimPunchServices")?)?;
+            memory::read_ptr(pawn.address + field("C_CSPlayerPawn", "m_pAimPunchServices")?);
+        let Some(services) = services else {
+            // No shots and no service: a fresh spawn has no recoil to integrate.
+            return (shots == 0).then_some((pawn.address, shots, QAngle::default()));
+        };
         let at = modules::module_base("client.dll")? + GET_AIM_PUNCH_RVA;
         if memory::read::<[u8; 8]>(at)? != [0x48, 0x89, 0x5c, 0x24, 0x08, 0x55, 0x56, 0x57] {
             return None;
@@ -155,7 +160,7 @@ fn resolve_field(class: &'static str, name: &'static str) -> Option<usize> {
 }
 #[derive(Clone, Copy)]
 pub struct Weapon {
-    pub spread: Spread,
+    spread: Option<Spread>,
     pub ballistics: Ballistics,
     pub ready: bool,
     pub tick: i32,
@@ -167,6 +172,12 @@ pub struct Weapon {
 impl Weapon {
     /// Called on the command thread, after the engine has constructed its command.
     pub fn read(command_tick: i32) -> Option<Self> {
+        Self::read_for_scan(command_tick, true)
+    }
+
+    /// Visible aim with no HC/NoSpread needs ballistics, not native accuracy
+    /// evaluation and its backup/restore mutations on every command.
+    pub(crate) fn read_for_scan(command_tick: i32, needs_accuracy: bool) -> Option<Self> {
         READ_STAGE.store(1, Ordering::Relaxed);
         COMMAND_TICK.store(command_tick, Ordering::Relaxed);
         if modules::build_supported() != Some(true) {
@@ -205,36 +216,41 @@ impl Weapon {
                 head_multiplier: f("m_flHeadshotMultiplier")?,
             };
             READ_STAGE.store(3, Ordering::Relaxed);
-            let begin = field("C_CSWeaponBase", "m_flTurningInaccuracyDelta")?;
-            let end = field("C_CSWeaponBase", "m_flRecoilIndex")?;
-            let size = end.checked_sub(begin)?.checked_add(4)?;
-            if size > MAX_ACCURACY_STATE || size % 4 != 0 {
-                return None;
-            }
-            let backup = memory::read_bytes(weapon + begin, size)?;
-            let spread_fn: unsafe extern "system" fn(usize) -> f32 =
-                std::mem::transmute(client + GET_SPREAD_RVA);
-            let accuracy_fn: unsafe extern "system" fn(usize, *mut f32, *mut f32) -> f32 =
-                std::mem::transmute(client + GET_INACCURACY_RVA);
-            let mut acc_x = 0.0f32;
-            let mut acc_y = 0.0f32;
-            let spread = Spread {
-                spread: spread_fn(weapon),
-                inaccuracy: accuracy_fn(weapon, &mut acc_x, &mut acc_y),
+            let (spread, recoil) = if needs_accuracy {
+                let begin = field("C_CSWeaponBase", "m_flTurningInaccuracyDelta")?;
+                let end = field("C_CSWeaponBase", "m_flRecoilIndex")?;
+                let size = end.checked_sub(begin)?.checked_add(4)?;
+                if size > MAX_ACCURACY_STATE || size % 4 != 0 {
+                    return None;
+                }
+                let backup = memory::read_bytes(weapon + begin, size)?;
+                let spread_fn: unsafe extern "system" fn(usize) -> f32 =
+                    std::mem::transmute(client + GET_SPREAD_RVA);
+                let accuracy_fn: unsafe extern "system" fn(usize, *mut f32, *mut f32) -> f32 =
+                    std::mem::transmute(client + GET_INACCURACY_RVA);
+                let mut acc_x = 0.0f32;
+                let mut acc_y = 0.0f32;
+                let spread = Spread {
+                    spread: spread_fn(weapon),
+                    inaccuracy: accuracy_fn(weapon, &mut acc_x, &mut acc_y),
+                };
+                READ_STAGE.store(4, Ordering::Relaxed);
+                let mut restored = true;
+                for (index, chunk) in backup.chunks_exact(4).enumerate() {
+                    restored &=
+                        guard.write(weapon + begin + index * 4, <[u8; 4]>::try_from(chunk).ok()?);
+                }
+                if !restored || !spread.valid() {
+                    return None;
+                }
+                let recoil = memory::read::<f32>(weapon + end)?;
+                if !recoil.is_finite() {
+                    return None;
+                }
+                (Some(spread), recoil)
+            } else {
+                (None, 0.0)
             };
-            READ_STAGE.store(4, Ordering::Relaxed);
-            let mut restored = true;
-            for (index, chunk) in backup.chunks_exact(4).enumerate() {
-                restored &=
-                    guard.write(weapon + begin + index * 4, <[u8; 4]>::try_from(chunk).ok()?);
-            }
-            if !restored || !spread.valid() {
-                return None;
-            }
-            let recoil = memory::read::<f32>(weapon + end)?;
-            if !recoil.is_finite() {
-                return None;
-            }
             let controller = pawn.controller()?;
             let tick_base =
                 memory::read::<i32>(controller + field("CBasePlayerController", "m_nTickBase")?)?;
@@ -248,7 +264,11 @@ impl Weapon {
             AMMO.store(clip, Ordering::Relaxed);
             READ_STAGE.store(5, Ordering::Relaxed);
             // CS2 ComputeRandomSeed hashes m_nTickBase (not cmd.client_tick()).
-            let tick = if tick_base > 0 { tick_base } else { command_tick };
+            let tick = if tick_base > 0 {
+                tick_base
+            } else {
+                command_tick
+            };
             Some(Self {
                 spread,
                 ballistics,
@@ -262,6 +282,7 @@ impl Weapon {
         }
     }
     pub fn offset(self, seed: u32) -> Option<(f32, f32)> {
+        let spread = self.spread?;
         let mut x = 0.0;
         let mut y = 0.0;
         let call: unsafe extern "system" fn(i16, i32, i32, u32, f32, f32, f32, *mut f32, *mut f32) =
@@ -272,8 +293,8 @@ impl Weapon {
                 self.bullets,
                 0,
                 seed.wrapping_add(1),
-                self.spread.inaccuracy,
-                self.spread.spread,
+                spread.inaccuracy,
+                spread.spread,
                 self.recoil,
                 &mut x,
                 &mut y,
@@ -286,14 +307,28 @@ impl Weapon {
         seed_angles: QAngle,
         aim: QAngle,
     ) -> Option<yandere_core::math::Vec3> {
+        self.seeded_direction_at(seed_angles, aim, self.tick)
+    }
+
+    pub fn seeded_direction_at(
+        self,
+        seed_angles: QAngle,
+        aim: QAngle,
+        shot_tick: i32,
+    ) -> Option<yandere_core::math::Vec3> {
+        self.spread?;
+        if shot_tick <= 0 {
+            return None;
+        }
         let get: unsafe extern "system" fn(usize, *const QAngle, i32) -> u32 =
             unsafe { std::mem::transmute(self.client + GET_SEED_RVA) };
-        let seed = unsafe { get(0, &seed_angles, self.tick) };
+        let seed = unsafe { get(0, &seed_angles, shot_tick) };
         let (x, y) = self.offset(seed)?;
         super::math::spread_direction(aim, x, y)
     }
     /// Same angle/seed fixed-point search as His C++ source; failure never fires.
     pub fn correct_spread(self, aim: QAngle) -> Option<QAngle> {
+        self.spread?;
         let seed_fn: unsafe extern "system" fn(usize, *const QAngle, i32) -> u32 =
             unsafe { std::mem::transmute(self.client + GET_SEED_RVA) };
         let seed = |angle: &QAngle| unsafe { seed_fn(0, angle, self.tick) };
@@ -315,5 +350,36 @@ impl Weapon {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ballistic_only_weapon_cannot_call_native_spread_or_seed_functions() {
+        let weapon = Weapon {
+            spread: None,
+            ballistics: Ballistics {
+                base_damage: 30.0,
+                range: 1000.0,
+                range_modifier: 0.98,
+                armor_ratio: 1.0,
+                head_multiplier: 4.0,
+            },
+            ready: true,
+            tick: 1,
+            recoil: 0.0,
+            definition: 7,
+            bullets: 1,
+            // No native entry point is callable in this test.
+            client: 0,
+        };
+        assert!(weapon.offset(0).is_none());
+        assert!(weapon
+            .seeded_direction(QAngle::default(), QAngle::default())
+            .is_none());
+        assert!(weapon.correct_spread(QAngle::default()).is_none());
     }
 }

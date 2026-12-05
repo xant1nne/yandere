@@ -21,6 +21,19 @@ const MIN_HALF_SIZE: f32 = 1.0;
 const MAX_HALF_SIZE: f32 = 16.0;
 const DEFAULT_HALF_SIZE: f32 = 4.0;
 const OUTLINE_WIDTH: f32 = 1.0;
+const SCOPE_LINE_WIDTH: f32 = 1.0;
+
+pub fn shutdown_scope() {
+    super::scope::shutdown();
+}
+
+pub fn restore_scope() {
+    super::scope::shutdown();
+}
+
+fn update_scope_removal(state: &GameState) {
+    super::scope::on_frame(state);
+}
 
 const CAN_PEN_FILL: [u8; 4] = [46, 224, 112, 95];
 const CAN_PEN_OUTLINE: [u8; 4] = [46, 224, 112, 210];
@@ -31,6 +44,7 @@ const UNKNOWN_OUTLINE: [u8; 4] = [160, 160, 160, 180];
 
 #[derive(Clone, Copy)]
 struct Marker {
+    weapon: u32,
     damage: Option<f32>,
     center: Vec3,
     normal: Vec3,
@@ -92,6 +106,7 @@ fn project_quad(
 }
 
 pub fn on_client_frame(state: &GameState) {
+    update_scope_removal(state);
     let enabled = state
         .try_settings()
         .is_some_and(|s| s.combat.penetration_crosshair.enabled);
@@ -99,7 +114,7 @@ pub fn on_client_frame(state: &GameState) {
         let snapshot = state.snapshot();
         (snapshot.valid, snapshot.local_address)
     };
-    let local_pawn = if enabled && valid {
+    let local_pawn = if enabled && valid && yandere_core::engine::map_name().is_some() {
         unsafe { Pawn::local().filter(|p| p.address == pawn && p.alive()) }
     } else {
         None
@@ -126,8 +141,12 @@ pub fn on_client_frame(state: &GameState) {
         if !finite(center) {
             return None;
         }
+        let parameters = crate::combat::weapon::penetration_parameters();
+        let weapon = parameters.map(|p| p.0).unwrap_or(u32::MAX);
         let reuse_pen = prev.filter(|p| {
             p.pawn == pawn
+                && p.weapon == weapon
+                && p.damage.is_some()
                 && center.sub(p.center).length_sqr() <= PEN_MOVE_THRESHOLD_SQ
                 && hit.normal.dot(p.normal) >= PEN_NORMAL_DOT_THRESHOLD
                 && now.saturating_duration_since(p.pen_time) < PEN_RECHECK_INTERVAL
@@ -135,32 +154,35 @@ pub fn on_client_frame(state: &GameState) {
         let (damage, pen_time) = if let Some(cached) = reuse_pen {
             (cached.damage, cached.pen_time)
         } else {
-            let dmg = crate::combat::weapon::penetration_parameters().and_then(
-                |(damage, power, modifier, range)| {
-                    let team = local_pawn.team()?;
-                    trace::penetration_damage(
-                        eye,
-                        view.forward().scale(range),
-                        pawn,
-                        team as i32,
-                        damage,
-                        power,
-                        modifier,
-                    )
-                },
-            );
-            // Keep previous verdict on the same surface if a single tick returns None (e.g. lock contention).
-            let resolved = dmg.or_else(|| {
-                prev.filter(|p| {
-                    p.pawn == pawn
-                        && center.sub(p.center).length_sqr() <= 64.0
-                        && hit.normal.dot(p.normal) >= 0.98
-                })
-                .and_then(|p| p.damage)
+            let dmg = parameters.and_then(|(_, damage, power, modifier, range)| {
+                let team = local_pawn.team()?;
+                trace::penetration_damage(
+                    eye,
+                    view.forward().scale(range),
+                    pawn,
+                    team as i32,
+                    damage,
+                    power,
+                    modifier,
+                )
             });
-            (resolved, now)
+            // Keep previous verdict on the same surface if a single tick returns None (e.g. lock contention).
+            let fallback = prev.filter(|p| {
+                p.pawn == pawn
+                    && p.weapon == weapon
+                    && now.saturating_duration_since(p.pen_time) < MAX_SAMPLE_AGE
+                    && center.sub(p.center).length_sqr() <= 64.0
+                    && hit.normal.dot(p.normal) >= 0.98
+            });
+            match dmg {
+                Some(damage) => (Some(damage), now),
+                None => fallback
+                    .map(|p| (p.damage, p.pen_time))
+                    .unwrap_or((None, now)),
+            }
         };
         Some(Marker {
+            weapon,
             damage,
             center,
             normal: hit.normal,
@@ -230,6 +252,7 @@ pub fn draw_custom_scope(dl: &mut DrawList, state: &GameState) {
         160.0
     };
     let color = vm.custom_scope_color;
+    let mode = vm.custom_scope_mode;
     drop(settings);
 
     if yandere_render::menu::is_menu_open() || !state.snapshot().valid {
@@ -242,6 +265,10 @@ pub fn draw_custom_scope(dl: &mut DrawList, state: &GameState) {
     let (w, h) = dl.size();
     let cx = w * 0.5;
     let cy = h * 0.5;
+    if mode == 1 {
+        draw_scope_lines(dl, w, h);
+        return;
+    }
     let segments = 12usize;
     let step = len / segments as f32;
     for i in 0..segments {
@@ -259,6 +286,15 @@ pub fn draw_custom_scope(dl: &mut DrawList, state: &GameState) {
         dl.line(cx, cy - a, cx, cy - b, 1.0, c);
         dl.line(cx, cy + a, cx, cy + b, 1.0, c);
     }
+}
+
+fn draw_scope_lines(dl: &mut DrawList, w: f32, h: f32) {
+    if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
+        return;
+    }
+    // Integer pixel boundaries, no gradients/blur, no accuracy or velocity input.
+    dl.rect(0.0, (h * 0.5).floor(), w, SCOPE_LINE_WIDTH, [0, 0, 0, 255]);
+    dl.rect((w * 0.5).floor(), 0.0, SCOPE_LINE_WIDTH, h, [0, 0, 0, 255]);
 }
 
 #[cfg(test)]

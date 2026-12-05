@@ -509,7 +509,8 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                 menu.frame(list, &state, w, h);
                 MENU_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                let preview_rect = crate::native_preview::last_rect();
+                let preview_rect =
+                    crate::native_preview::last_rect().or_else(crate::item_preview::last_rect);
                 let inspect_req = crate::skin_inspect::request();
                 let model_request = crate::preview::model_request();
                 let settings = state.settings();

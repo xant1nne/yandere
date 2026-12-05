@@ -1,12 +1,9 @@
 // 1:1 port of the supplied C++ pixelsurf logic.
-// Native `trace_player_bbox` / `InitPlayerMovementTraceFilter` signatures are in
-// `yandere_config::signatures`, but their x64 ABI/layout is still unverified;
-// until verified, wall scans use `yandere_core::trace::trace_checked` + `all_solid`.
+// Native sweeps use the verified TraceShape Ray kind-2 box layout.
 use parking_lot::Mutex;
 use std::f32::consts::PI;
-use yandere_config::offsets::{CSGO_INPUT_VIEW_ANGLES, DW_CSGO_INPUT};
 use yandere_core::math::{QAngle, Vec3};
-use yandere_core::modules;
+
 use yandere_core::mutation::MutationGuard;
 use yandere_core::pawn::Pawn;
 use yandere_core::trace;
@@ -16,7 +13,7 @@ const RAD_TO_DEG: f32 = 180.0 / PI;
 const DEG_TO_RAD: f32 = PI / 180.0;
 const SCAN_STEP: f32 = 1.0;
 const MAX_SURFACE_NORMAL_Z: f32 = 0.7;
-const PLAYER_RADIUS: f32 = 24.0;
+
 const GROUND_TRACE_LENGTH: f32 = 2048.0;
 const GROUND_OFFSET: f32 = 8.0;
 const RETRY_OFFSET: f32 = 32.0;
@@ -137,11 +134,16 @@ fn scan_surfaces(
     ];
 
     let mut best = SurfaceCandidate::default();
+    let Some(raw_bounds) = Pawn::new(pawn_address).collision_bounds() else {
+        return best;
+    };
+    let (mins, maxs) = super::bhop::engine_hull_bounds(pawn_address, raw_bounds);
+    let mask = super::bhop::pawn_interact_mask(pawn_address);
     for direction in DIRECTIONS {
         let delta = Vec3::new(direction.x * SCAN_STEP, direction.y * SCAN_STEP, 0.0);
-        // TODO(ABI): replace with native `trace_player_bbox` + `InitPlayerMovementTraceFilter`
-        // once their x64 ABI and `start_solid` offset in `GameTrace` are verified.
-        let Some(hit) = trace::trace_checked(scan_origin, delta, pawn_address, TRACE_MASK) else {
+        let Some(hit) =
+            trace::player_bbox_trace_with_mask(scan_origin, delta, mins, maxs, pawn_address, mask)
+        else {
             continue;
         };
         if hit.fraction >= 1.0 || hit.all_solid || hit.normal.z.abs() >= MAX_SURFACE_NORMAL_Z {
@@ -161,7 +163,7 @@ fn scan_surfaces(
         let end_pos = scan_origin.add(delta.scale(hit.fraction));
         let dx = end_pos.x - scan_origin.x;
         let dy = end_pos.y - scan_origin.y;
-        let distance = (dx * dx + dy * dy).sqrt() - PLAYER_RADIUS;
+        let distance = (dx * dx + dy * dy).sqrt();
         if distance >= best.distance {
             continue;
         }
@@ -178,7 +180,7 @@ fn scan_surfaces(
 
 /// Runs the pixelsurf controller for one `CreateMove` tick.
 /// Returns `true` if pixelsurf took control of movement/angles this tick.
-pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, guard: &MutationGuard) -> bool {
+pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &MutationGuard) -> bool {
     {
         let mut state = STATE.lock();
         state.active_this_tick = false;
@@ -212,7 +214,10 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, guard: &Mutatio
     let Some(velocity) = pawn.abs_velocity() else {
         return false;
     };
-    let Some(angles) = cmd.view_angles() else {
+    let Some(angles) = crate::misc::camera::real_view()
+        .map(|(_, a)| a)
+        .or_else(|| cmd.view_angles())
+    else {
         return false;
     };
     if !trace::available() {
@@ -302,18 +307,13 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, guard: &Mutatio
     }
 
     let target_angles = QAngle::new(current_pitch, best.target_yaw, 0.0);
-    if !silent {
-        if let Some(client) = modules::module_base("client.dll") {
-            unsafe {
-                guard.write(
-                    client + DW_CSGO_INPUT + CSGO_INPUT_VIEW_ANGLES,
-                    [target_angles.pitch, target_angles.yaw, target_angles.roll],
-                );
-            }
-        }
+    // Keep pixelsurf strictly silent on the camera so the crosshair never jerks.
+    let _ = silent;
+    crate::misc::camera::request_silent_view();
+    if !cmd.write_base_view_angles_only(target_angles) {
+        return false;
     }
-
-    cmd.set_base_view_angles(target_angles);
+    cmd.clear_analog_movement_events();
     let move_right = best.surface_side ^ slipping;
     cmd.set_forward_move(0.0);
     cmd.set_side_move(if move_right { -1.0 } else { 1.0 });

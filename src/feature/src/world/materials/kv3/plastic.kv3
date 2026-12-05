@@ -1,0 +1,14 @@
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+// Config: opaque dielectric; texture resources and scalar roughness aligned with wallbang-main.
+{
+ shader = "csgo_complex.vfx"
+ F_METALNESS_TEXTURE = 0
+ g_flMetalness = 0.0
+ g_flRoughnessScaleFactor = 0.3
+ g_flModelTintAmount = 1.0
+ g_flOpacityScale = 1.0
+ g_vColorTint = [1.0, 1.0, 1.0]
+ g_tColor = resource:"materials/dev/primary_white_color_tga_21186c76.vtex"
+ g_tNormal = resource:"materials/default/default_normal_tga_7652cb.vtex"
+ g_tAmbientOcclusion = resource:"materials/default/default_mask_tga_fde710a5.vtex"
+}

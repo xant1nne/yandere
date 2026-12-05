@@ -6,8 +6,9 @@ and verify the requested behavior. Explicit user instructions take precedence.
 
 ## Current project constraints
 
-- Do not compile, build or run the game unless He explicitly requests it.
-  Formatting and read-only source checks are allowed.
+- Always copy each successful build to `%USERPROFILE%\OneDrive\Desktop\yandere.exe`, per His explicit request on 05.12.2026.
+- Compilation, builds and automated tests are authorized by His explicit request on 05.12.2026.
+- Do not launch CS2 or control its UI/input autonomously. He launches the game and performs gameplay tests Himself; tell Him when the build is ready and give concrete test steps. This supersedes the earlier general runtime authorization.
 - Current menu reference: `previews/yandere-minimal.html`, supplied by Him.
 - Keep existing game behavior unchanged during design-only tasks.
 - Per His explicit request on 02.12.2026, there is no global Allow game changes toggle.

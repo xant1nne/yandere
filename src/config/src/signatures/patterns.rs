@@ -115,6 +115,13 @@ pub const SIG_TRACE_GET_INFO: &str =
     "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 81 EC ? ? ? ? 48 8B E9 0F 29 74 24";
 /// client.dll, UNIQUE (cs2-sdk build 14201, `patterns/patterns.hpp`): TracePlayerBBox (RVA 0x8E0B20).
 pub const SIG_TRACE_PLAYER_BBOX: &str = "48 89 74 24 18 55 57 41 54 41 55 41 56 48 8D AC";
+/// `wallbang-main`: `00 00 41 B8 00 01 00 00 E8 ? ? ? ? 4C 39 7F 38` (rel32 call at +8).
+pub const SIG_TRACE_FILTER_SET_COLLISION: &str = "00 00 41 B8 00 01 00 00 E8 ? ? ? ? 4C 39 7F 38";
+/// client.dll, UNIQUE (verified offline 2026-12-05 on build 14201, site RVA 0x8C653E):
+/// `lea rcx, [rbx + 0x7B0]` (`CPlayer_MovementServices` trace context offset at +3).
+pub const SIG_TRACE_PLAYER_BBOX_CTX: &str =
+    "48 8D 8B ? ? ? ? 48 89 44 24 28 48 8D 45 80 F3 0F 11 44 24 68 F3 0F 58 05";
+pub const TRACE_PLAYER_BBOX_CTX_OFFSET: usize = 0x7B0;
 /// client.dll, UNIQUE (cs2-sdk build 14201, `patterns/patterns.hpp`): InitPlayerMovementTraceFilter (RVA 0x8BDAC0).
 pub const SIG_INIT_PLAYER_MOVEMENT_TRACE_FILTER: &str =
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 0F B6 41 39 33 FF C7 41 34";
@@ -184,8 +191,6 @@ pub const SIG_RENDER_SMOKE: &str = "5C 24 28 48 89 44 24 20 E8 ? ? ? ? 48 8B 5C 
 /// Additional validation в early-init, поэтому в хуки пока не входит.
 pub const SIG_PREPARE_SCENE_MATERIAL: &str =
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 59 20";
-/// Путь к IDA Pro Хозяина (для реверса недостающих сигнатур).
-pub const IDA_PRO_PATH: &str = r"C:\Users\dmitr\Downloads\AyuGram Desktop\IDA Pro\IDA Pro";
 
 /// Unique in local newclient/client.dll: callsite B58C79, allocator 4F8D00.
 pub const SIG_SUBTICK_ALLOC_SITE: &str =
@@ -205,6 +210,31 @@ pub const SIG_SET_MESH_GROUP: &str =
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8D 99 40 01 00 00";
 pub const SIG_UPDATE_SUBCLASS: &str = "4C 8B DC 53 48 81 EC ? ? ? ? 48 8B 41";
 pub const SIG_SET_BODY_GROUP_SITE: &str = "E8 ? ? ? ? EB 0C 48 8B CF";
+
+/// Build 14201 Inventory Changer patterns (verified from cs2-sdk `patterns/patterns.hpp`).
+pub const SIG_INV_MANAGER_GET: &str = "48 8D 05 ? ? ? ? C3 CC CC CC CC CC CC CC CC 0F B6 81 6B";
+pub const SIG_CREATE_BASE_TYPE_CACHE: &str = "40 57 48 83 EC 20 4C 8B 49 18 44 8B D2 4C 63 41";
+pub const SIG_CREATE_ECON_ITEM: &str = "48 83 EC 28 B9 48 00 00 00 E8 ? ? ? ? 48 85";
+pub const SIG_FIND_SO_CACHE: &str = "48 89 5C 24 08 57 48 83 EC 30 4C 8B 52 08 48 8B";
+pub const SIG_GET_CLIENT_SYSTEM: &str = "48 8D 05 ? ? ? ? C3 CC CC CC CC CC CC CC CC 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B FA 48 8B F1 45 84 C0";
+pub const SIG_GET_ECON_ITEM_SYSTEM: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 9F 0A B8";
+pub const SIG_GET_ITEM_SCHEMA: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 AF DD B8";
+pub const SIG_GET_ATTR_DEF_INTERFACE: &str = "85 D2 78 17 3B 91 50 01 00 00 7D 0F 48 8B 81 58";
+pub const SIG_SET_DYNAMIC_ATTR_VALUE: &str = "48 89 6C 24 20 57 41 56 41 57 48 81 EC A0 00 00 00 48 8B FA C7 44 24 20 00 00 00 00 4D 8B F8 4C 8D 0D ? ? ? ? 48 8B E9 ? ? ? ? 6D 21 01";
+pub const SIG_EQUIP_ITEM_IN_LOADOUT: &str = "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 70";
+pub const SIG_GET_ITEM_IN_LOADOUT: &str = "40 55 48 83 EC 30 49 63 E8 ? ? ? ? 87 94 01";
+/// Build 14201 (`patterns/patterns.hpp:126`): DrawScopeOverlay.
+pub const SIG_DRAW_SCOPE_OVERLAY: &str = "48 8B C4 53 57 48 83 EC 68 48 8B FA 44 0F 29 40";
+
+/// engine2.dll, build 14201, UNIQUE (verified offline 2026-12-05, count=1):
+/// Solas `NetworkGameClientWrapper` (RVA 0x62EE0, .rdata vtable slot RVA 0x5D09F8)
+/// and `ClientSidePrediction` (RVA 0x642A0).
+pub const SIG_NETWORK_GAME_CLIENT_WRAPPER: &str =
+    "40 53 48 83 EC ? 48 8B D9 48 8B 0D ? ? ? ? 48 8B 01 FF 50";
+pub const NETWORK_GAME_CLIENT_WRAPPER_RVA: usize = 0x62EE0;
+pub const NETWORK_GAME_CLIENT_WRAPPER_SLOT_RVA: usize = 0x5D09F8;
+pub const SIG_CLIENT_SIDE_PREDICTION: &str = "40 55 41 56 48 83 EC ? 80 B9";
+pub const CLIENT_SIDE_PREDICTION_RVA: usize = 0x642A0;
 
 #[inline]
 pub fn missing() -> &'static [&'static str] {

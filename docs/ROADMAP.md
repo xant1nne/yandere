@@ -1,107 +1,82 @@
 # yandere — актуальный роадмап
 
-Обновлено 03.12.2026. Единственный текущий роадмап; предыдущие этапы и результаты сохранены в [аудите](AUDIT.md).
+Обновлено 05.12.2026 (CS2 build `14201`). Только текущий этап и дальнейшие задачи.
+Статусы исходников, тестов и игры разделены. CS2 запускает и тестирует только He.
 
-Статусы разделены: наличие кода, успешный тест и подтверждение в игре — разные результаты. Текущие проверки четырёх пунктов: `target/completion-final-tests.log`; сборка: `target/completion-build.log`. Реализованы многоподшаговые movement-команды и native verdict surface marker. Устранение зависаний, корректность AA/Rage и поведение движения требуют проверки новой сборки в игре.
+## Текущий этап — перенос movement из Celerity
 
-## P0 — зависания и целостность команд
+- Источник: `C:\Users\dmitr\Downloads\AyuGram Desktop\celerity\src\features\movement\movement.cpp`.
+- **Bhop:** перенесён `c_bhop::run`: на земле команда не меняется; в воздухе IN_JUMP очищается в native/protobuf button words и subtick-событиях. Прежний landing forecast, launch-grace и защёлка прыжка удалены. Autostrafe не менялся.
+- **Jumpbug:** перенесён `c_jumpbug::run`: луч `velocity * 1/64 - (0,0,2)`, нормаль пола >= 0.7; duck при ожидаемом касании, jump на первом grounded-проходе после duck. Сохранены бинды и блокировка несовместимых move types; записи синхронизируются с protobuf backend.
+- **Pixelsurf:** во всём указанном дереве Celerity реализации не найдено. Текущий Pixelsurf сохранён; перенос ожидает путь к исходнику от Него.
+- Bhop и Jumpbug сами больше не включают принудительный BeforeCreateMove engine prediction; он сохранён для текущего Pixelsurf.
+- **Совместимость bhop/strafe:** после Его сообщения о подтормаживании стрейф переведён на текущий post-CreateMove snapshot (земля/скорость/impulses вместе), как bhop. Перед публикацией повторно проверяются живой pawn и отсутствие FL_ONGROUND; на земле воздушная траектория не записывается. Добавлен `ground_guards` в диагностику. Регрессионный тест покрывает переходы air→ground и ground→air; 113 feature tests passed. Устранение подтормаживания в игре пока не подтверждено.
+- **Проверки:** core 39 passed (проверка при переносе), feature 113 passed, 0 failed. Удалены тесты прежнего bhop-прогноза; добавлены проверки Celerity jumpbug ray/normal. Игровая приёмка портов ещё не выполнена.
+- Каждый успешный билд автоматически копируется в `%USERPROFILE%\OneDrive\Desktop\yandere.exe`.
+- Проверенные ранее исправления общего native trace ABI сохранены: `all_solid +0xBB`, начальный `fraction=1.0`, movement context сканируется динамически. Они больше не используются bhop.
 
-- [x] Private live-command reads избавлены от per-field ReadProcessMemory; from_raw сохраняет guarded entry read, general memory API не ослаблен. Fresh held+pressed bhop/jumpbug transition. Требуются новые runtime timings и проверка server acceptance.
+- **Текущий билд:** `dist/yandere.exe` и `OneDrive\Desktop\yandere.exe`, SHA256 `1A5618109F57407A63ECEC7109FDA8CCDC6CC944F6E3810B47678300EC511E1F`, 25682432 bytes; копии совпали.
 
-- [x] Live ESP/aim players=0: удалить ложную границу system+0x270, читать allocated chunks целиком; regression со слотами 535/543. Подтверждение новой сборки в игре остаётся отдельным шагом.
+## Приоритеты
 
-- [ ] Воспроизвести bhop freeze на последней сборке и сопоставить `original_total/original_max`, `cm_max`, CRC timings/skips и FPS. В последнем разобранном логе bhop не исполнялся из-за CRC preflight; источник 10+ секундной остановки ещё не установлен.
-- [x] Создавать отсутствующие optional buttons/view PB штатными проверенными arena factories; сохранять parent/header и учитывать создание в CRC fingerprint.
-- [x] Обходить command preparation при открытом меню, потере фокуса и bhop-only без jump input.
-- [ ] Подтвердить эти изменения в игре: покой, удержание прыжка, колесо, приземление, смена карты, death/respawn.
-- [ ] Проверить стабильность arena ownership, command/history lifetime, CRC finalization и отключение command features при ошибке.
+- [ ] Игровая приёмка Celerity Bhop и Jumpbug — по отдельности, затем вместе с autostrafe/AA.
+- [ ] Получить расположение исходника Pixelsurf и перенести его.
+- [ ] Проверить AntiAim/Camera/Aspect Ratio; текущий Pixelsurf требует отдельной приёмки.
+- [ ] Затем `RunCommandTrial` и Solas `risebug`, `head_surf`, `texturebug`.
 
-## P1 — AA, камера и Rage
+| Функция | Статус |
+| --- | --- |
+| Engine Prediction (`ClientSidePrediction`) | работает в игре (`pred=128/250..360`, билд `C7C81F05`) |
+| Bhop (Celerity) | Rust-порт готов; ввод на земле сохранён, IN_JUMP очищается в воздухе; требуется игровая проверка |
+| Autostrafe | работает (оставлен без изменений по запросу) |
+| Pixelsurf | прежняя реализация сохранена; в указанном Celerity исходник не найден, нужен путь от Него |
+| AntiAim + Camera isolation | разделение camera/model (Solas `camera_hold`) + `smooth_yaw` `35°/тик`; требуется игровая проверка |
+| Predictive autostop | in dev |
+| Airstop | on update |
+| Jumpbug (Celerity) | Rust-порт ray-прогноза на тик + 2 units и состояния ducked; требуется игровая проверка |
+| Edgebug | on rework |
+| Movement recorder | on rework |
+| Edgestop | on rework |
+| Solas modules (`risebug`, `head_surf`, `texturebug`) | в очереди после бхопа (`RunCommandTrial` + 3 модуля на Rust) |
+| Config system | on rework |
+| Aspect ratio | on test; настройки в `Visuals → Camera / viewmodel` |
+| Hit sound, effects, impacts | in dev |
+| Kill effects and sounds | in dev |
+| Bullet tracers | in dev |
+| Weather | in dev |
+| World material | in dev (`chams patched=0, preset_miss=442899` по логу) |
 
-- [x] Восстанавливать постоянный mouse view и активный input frame вокруг native view resynchronization. AA/Silent требуют установки обоих camera hooks.
-- [ ] Подтвердить отсутствие принудительного pitch вниз, рывков и блокировки мыши; проверить first/third person, смерть и spectator.
-- [x] Подключить direct closest-hit TraceShape по локальному build 14201 с проверенным ABI, endpoint, shot mask и skip entity.
-- [ ] Проверить по новому логу `trace_hit`, `trace_target`, fraction и реальное принятие выстрела сервером. Случай `target blocked` не считать устранённым по fake-ABI тесту.
-- [x] Подключить primary shot-history index, presence bit, held/changed/scroll attack и command-tick readiness; добавить weapon-stage/schema diagnostics.
-- [ ] Проверить cadence, reload, weapon switch и поддерживаемые классы оружия; исключённые классы не объявлять поддержанными.
-- [ ] Заменить collision-AABB HC на проверенную selected-hitbox модель; подтвердить spread/seed parity и damage/hitgroup.
-- [ ] Экспериментальный Hide on-shot проверить отдельно. Base/history angle separation не доказывает серверное сокрытие выстрела.
-- [ ] Autowall: получить проверенный native penetration/material path. Изолированный `autowall::damage` пока не вызывается runtime (D05).
+## Игровая приёмка текущего Celerity-порта
 
-## P1 — меню, клики и состояние
+- [ ] **Bhop (Celerity):** удерживать прыжок на ровной поверхности 10 секунд; проверить повторные прыжки, отпускание кнопки и скорость. Затем повторить с autostrafe/AA. Диагностика: `hop_mode=celerity`, `hop_ground_passes`, `hop_air_clears`. Landing prediction для bhop удалён.
+- [ ] **Pixelsurf:** получить исходник Celerity от Него, перенести и проверить удержание на поверхности без залезания на уступ и без дёрганья прицела.
+- [ ] **AntiAim + Камера + Aspect Ratio:** подтвердить разделение camera/model в 1-м и 3-м лице, отсутствие резких скачков yaw, movement correction и `Aspect ratio` (`1.00 .. 2.50`).
+- [ ] **Jumpbug:** отдельная игровая проверка текущей реализации.
+- [ ] **Нативный 3D-инспект CS2:** проверить `MapItemPreviewPanel` через `capture_preview` (все оружия, ножи, перчатки, скины, `mouse_rotate`, DPI).
+- [ ] **Auto Peek / Removals / Flash / HUD / Extensions:** игровая приёмка уже реализованных в исходниках фич.
 
-- [x] Объединить message/polling click в один press latch; сохранить raw-input fallback.
-- [x] Очищать stale popup owners при закрытии/смене страницы; согласовать видимую Bind-зону и её hitbox.
-- [x] Добавить клик/drag scrollbar и исключить wheel-scroll фона под popup.
-- [ ] Подтвердить отсутствие отката галочек, мёртвых зон и зависания UI в игре на разных DPI/разрешениях, после навигации и загрузки профиля.
-- [ ] Проверить каждый активный control по цепочке «изменение → сохранение → повторное открытие → runtime reader»; не смешивать это с legacy панелями.
-- [x] Вернуть Legit в обе навигации, убрать перенаправление на Players и ограничить панель реально читаемыми настройками. Добавлен regression test навигации/dispatch.
+## Автономность (single-file `.exe`) и Custom Models & Skins
 
-## P1 — movement и настоящий subtick
+- [ ] **Кросс-машинная приёмка `yandere.exe`:** чистый запуск на другом ПК без Rust/Visual Studio/SDK, локальных дампов и `.bin` (динамический Steam/VPK, `weapon_finishes` напрямую из VPK, нативный 3D-инспект, структура очищена от `beta/`).
+- [ ] **Custom Models & Skins (рантайм-сканирование без встроенных тяжёлых ассетов):**
+  - Папки игры: `csgo/yandere/models/agents/`, `csgo/yandere/models/weapons/`, `csgo/yandere/skins/` (пустые/отсутствующие = пустые списки без ошибок).
+  - Кастомные агенты и оружие (viewmodel/worldmodel) + кнопка **Refresh**.
+  - Кастомные скины (Workshop и сторонние) в Inventory Changer с парсингом материалов/текстур на лету.
 
-- [x] Согласовать положительный `leftmove`, float axes, button words и subtick correction.
-- [x] Ввести runtime counters `strafe_analog`, `yaw_frames`, `fallbacks`.
-- [ ] Подтвердить исполняемый путь стрейфа по runtime counters на новой сборке.
-- [x] Реализовать восемь шагов траектории: analog deltas при quantize 0, timed yaw-frame при quantize 1; публикация после AA, сохранение jump/action, пропуск shot commands. Повторная публикация заменяет старые movement/yaw events, не накапливает их; regression test обеих веток.
-- [x] Выполнять autostrafe до раннего выхода prediction-bhop; не заменять наземный jump прогнозом приземления.
-- [ ] Проверить реальные air-physics параметры и prediction/rollback. Геометрический forecast не считать engine prediction.
-- [ ] Проверить bhop, mini jump, edge jump, jumpbug, edge stop, pixelsurf отдельно и в сочетаниях.
-- [ ] Для pixelsurf закончить native player-bbox/hull ABI и start-solid semantics; shared trace/camera не менять вслепую.
+## Дальнейшие задачи
 
-## P2 — мёртвые пути и неподключённые возможности
+### Combat & Movement
+- [ ] **Predictive / Edge Quick Stop:** торможение под выстрел с учётом края, peek, braking distance и будущей точности; совместимость с bhop/strafe/AA/scope.
+- [ ] **Movement rework:** доработка jumpbug, edgebug, edgestop, pixelsurf (закончить native player-bbox/hull ABI и start-solid semantics), airstop.
+- [ ] **Backtrack / Selftrack / Extrapolation:** согласованные historical bones/poses и серверное принятие; полноценный native prediction/rollback и physics parity.
+- [ ] **Legit / Misc backend:** autostop, autoscope, quickpeek, duckpeek, fast-ladder, slow walk, auto revolver.
 
-Находки, доказательства и ограничения: [AUDIT.md, D01–D10](AUDIT.md).
+### Visuals, World & Chams
+- [ ] **World / Static Props / Dynamic Props / Chams (`src/feature/src/world/materials/`):** починить `chams patched=0 / preset_miss` по логу, проверить world/static/dynamic/players/viewmodel и отсутствие артефактов на skybox/glass/water.
+- [ ] **Weapons / Grenades / Bomb / Fire area:** dropped weapons, таймеры гранат, C4 (timer/site/defuse), grenade trajectory + prediction; игровая приёмка `C_Inferno` fire area.
+- [ ] **Particles & Effects:** bullet tracers (в т.ч. стиль Yandere), bullet impacts, кровь, декали, smoke (remove/transparency/color/radius), molotov/inferno, muzzle flash, explosion particles; погода/lightning.
+- [ ] **Local / Viewmodel / HUD:** viewmodel chams, no visual recoil, hitmarkers + damage numbers, kill effects/sounds, spectator list с аватарами, radar, thirdperson hull sweep.
 
-- [x] D01: удалить 9 корней legacy UI и 2 зависимых helper, осиротевшие константы/поля/импорты.
-- [x] D02–D03: вернуть доступный Legit UI и убрать из панели настройки без runtime reader; сохранить старые поля профилей.
-- [x] D03, Legit: подключены trigger с delay, отдельный seed-trigger, aim/standalone RCS и humanize; настройки доступны в активной панели. Игровая проверка остаётся открытой.
-- [ ] D03: autostop/autoscope/quickpeek/duckpeek/fast-ladder/slowwalk остаются отдельными незавершёнными backend.
-- [x] D04: удалить `local_effects` и export без потребителей; отдельный experimental Hide on-shot сохранён.
-- [x] D05–D07: удалить mindamage-дубль, изолировать старые autowall/HC/sample модели в `cfg(test)`; live damage/HC сохранены.
-- [x] D08: удалить неиспользуемые selectors/wrappers/extrapolate/interpolate, ограничить тестовые History helpers и LagWindow. Активная история/прогнозирование сохранены.
-- [x] D09: оставить в каталоге автоматических Lua-событий только `render`/`shutdown`; обновить API-документацию. Ручные custom events сохранены.
-- [x] D10: убрать blanket suppression с Menu, устаревшие комментарии и неиспользуемые FFI/вычисления.
-- [x] Сохранить активные `place_hud`/`draw_hud_widgets`.
-
-## P2 — сохранённые открытые направления
-
-- [x] Inspect: явный вход по weapon card без восстановления из профиля, увеличенный viewport и прокручиваемая лента compatible skins; восстановлены 329 native-UV textures с проверенным INDEX. Игровой визуальный тест и процедурное покрытие/wear/seed остаются отдельными задачами.
-
-- [x] Wallbang chams: 20 KV3 definitions, native GeneratePrimitives integration, primary/secondary/overlay, player/ragdoll/viewmodel presets и полный RGBA. Регрессионные тесты selection/appended ranges; игровой результат ещё не подтверждён.
-- [ ] Проверить material availability и видимость всех chams layers в игре; отдельно thirdperson attachments, preview alias и dropped-item presets отсутствующие в текущем host schema.
-
-- [ ] Локальный neverlose reference: movement-поиск обнаружил air_strafe/jump_bug только в config/menu; backend пока не найден. Chams reference — отдельный D3D renderer/mesh pipeline, перенос целиком ещё не выполнен. Наличие MaterialOverride в preview не доказывает live player chams.
-- [x] Дополнительный проход: mouse view читается до native camera construction; weather сбрасывает quaternion при выключении wind; jumpbug очищает jump events перед duck и stale duck/jump timeline при приземлении. 66 feature tests passed; отсутствие AA jitter и эффект в игре не подтверждены.
-
-- [ ] Погода/lightning/lighting: подтвердить resource lifecycle, реальные вызовы/tint, отключение и восстановление при disconnect/map change. Установка hook не доказывает видимый эффект.
-- [ ] Thirdperson: препятствия, radius/hull, scope, respawn и восстановление исходного состояния; текущий ray-based отступ не равен полноценному hull sweep.
-- [ ] ESP/chams/removals/dropped items: проверить текущий клиент и разные player classes.
-- [ ] Skin/inspect: проверить icons/device reset, finish, wear/seed/stickers, T/CT loadout и agents. В preview stickers явно не реализованы.
-- [ ] Models/assets: проверить полноту каталога и переносимость pack на другой компьютер; наличие EXE не означает embedded assets.
-- [ ] Recorder: tick gaps, map mismatch, pause/seek/step/scrub и сохранение маршрута; autosave не считать готовым по placeholder.
-- [ ] Profiles/HUD: миграции, атомарное сохранение, позиции на разных разрешениях и отсутствие stale mirror overwrite.
-- [ ] Loader/lifecycle: READY, unwind/TLS, cleanup, DX11 resize/fullscreen, повторная загрузка и восстановление всех scoped mutations.
-- [ ] При изменении игры повторять class-qualified offsets/signatures/ABI аудит; текущие константы привязаны к build 14201.
-
-## Проверки следующей реализации
-
-Для каждого исправления: воспроизводимый дефект → минимальная правка → подходящий regression test → сборка по разрешённому scope → отдельный runtime результат. Дедкод-аудит не закрывает P0/P1 и не обещает прирост FPS от удаления неисполняемого кода.
-
-## Surface crosshair — визуальный пример
-
-- [x] Read-only world-space quad по closest-hit trace и реальной нормали; fill/outline/size/glow, default off.
-- [x] Sampling в client stage, кэш и projection в Present; startup binding без signature scans на первом toggle.
-- [ ] Подтвердить положение и перспективу маркера в игре, в том числе на наклонных поверхностях.
-- [x] Подключить native material/weapon verdict: параметры текущего оружия, зелёный при выходе с damage > 0, красный при остановке, серый при неизвестном результате. Это первая поверхность, не Rage autowall до цели.
-- [ ] Подтвердить verdict на разных материалах/толщинах в игре. При native reallocation backend прекращает запросы; destructor ABI не выдуман.
-
-
-## Четыре пункта: текущая реализация
-
-- [x] Убрать lazy world-trace scans из игрового callback: binding на initialization worker.
-- [x] Убрать зависимость сохранения mouse view от try_settings в camera hook; atomic policy + запрос перед AA/Silent записью.
-- [ ] Подтвердить bhop freeze и AA/Rage новой игровой проверкой.
-- [x] Восемь timed movement шагов, ограничение числа событий, повторная публикация без накопления; тесты quantize 0/1. Горизонтальный air-accel forecast не является engine prediction/rollback.
-- [x] Native penetration wrapper подключён к surface marker; inline storage проверяется до/после вызова, неожиданный lifecycle даёт unknown и останавливает backend.
-- [ ] Игровая проверка всех четырёх пунктов пользователем; source/tests/build не закрывают этот пункт автоматически.
-
+### Misc & Automation
+- [ ] **Clantag** (static/animated/spam с восстановлением), **Vote Revealer**, **Chat Spammer** & **Kill Say**, **Auto Accept / Auto Disconnect / Auto Abandon**, **Hit Sound** (custom files, async load).
+- [ ] **Recorder / Config / Lifecycle:** доработка movement recorder (tick gaps, map mismatch, pause/seek/step/scrub, сохранение маршрута), миграции профилей, стабильность arena ownership и повторная загрузка без утечек.

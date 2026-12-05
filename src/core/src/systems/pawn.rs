@@ -2,14 +2,15 @@
 use crate::{entity::EntityList, math::Vec3, memory, modules, weapons};
 use std::sync::Arc;
 use yandere_config::offsets::{
-    COLLISION_MINS, CONTROLLER_MONEY_SERVICES, CONTROLLER_PLAYER_NAME,
-    DW_LOCAL_PLAYER_CONTROLLER, DW_LOCAL_PLAYER_PAWN, ITEM_SERVICES_DEFUSER, ITEM_SERVICES_HELMET,
-    MAX_OWNED_WEAPONS, MONEY_ACCOUNT, NET_VECTOR_DATA, NET_VECTOR_SIZE, PAWN_ABS_ORIGIN,
-    PAWN_ABS_VELOCITY, PAWN_ACTUAL_MOVE_TYPE, PAWN_ARMOR, PAWN_COLLISION, PAWN_CONTROLLER_HANDLE,
-    PAWN_FLAGS, PAWN_HEALTH, PAWN_ITEM_SERVICES, PAWN_LIFE_STATE, PAWN_SCENE_NODE, PAWN_SCOPED,
-    PAWN_SPOTTED, PAWN_TEAM, PAWN_VELOCITY, PAWN_VIEW_OFFSET, PAWN_WEAPON_SERVICES,
-    VDATA_MAX_CLIP1, VDATA_WEAPON_NAME, WEAPON_C4_DEF_INDEX, WEAPON_CLIP1, WEAPON_DEF_INDEX,
-    WEAPON_SERVICES_WEAPONS, WEAPON_SERVICE_ACTIVE, WEAPON_VDATA,
+    COLLISION_MINS, CONTROLLER_MONEY_SERVICES, CONTROLLER_PLAYER_NAME, DW_LOCAL_PLAYER_CONTROLLER,
+    DW_LOCAL_PLAYER_PAWN, ITEM_SERVICES_DEFUSER, ITEM_SERVICES_HELMET, MAX_OWNED_WEAPONS,
+    MONEY_ACCOUNT, NET_VECTOR_DATA, NET_VECTOR_SIZE, PAWN_ABS_ORIGIN, PAWN_ABS_VELOCITY,
+    PAWN_ACTUAL_MOVE_TYPE, PAWN_ARMOR, PAWN_COLLISION, PAWN_CONTROLLER_HANDLE, PAWN_FLAGS,
+    PAWN_HEALTH, PAWN_ITEM_SERVICES, PAWN_LIFE_STATE, PAWN_SCENE_NODE, PAWN_SCOPED,
+    PAWN_SIMULATION_TICK, PAWN_SIMULATION_TIME, PAWN_SPOTTED, PAWN_TEAM, PAWN_VELOCITY,
+    PAWN_VIEW_OFFSET, PAWN_WEAPON_SERVICES, VDATA_MAX_CLIP1, VDATA_WEAPON_NAME,
+    WEAPON_C4_DEF_INDEX, WEAPON_CLIP1, WEAPON_DEF_INDEX, WEAPON_SERVICES_WEAPONS,
+    WEAPON_SERVICE_ACTIVE, WEAPON_VDATA,
 };
 
 /// Font atlas is printable ASCII only, so player names are folded to that
@@ -27,10 +28,13 @@ pub struct Pawn {
 /// contiguous range once per pawn removes ~10 VirtualQuery syscalls per player.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PawnFields {
+    pub simulation_tick: i32,
+    pub simulation_time: f32,
     pub health: i32,
     pub armor: i32,
     pub team: i32,
     pub life_state: u8,
+    pub flags: u32,
     pub spotted: bool,
     pub scoped: bool,
     pub velocity: Vec3,
@@ -54,6 +58,17 @@ pub struct WeaponFields {
 }
 
 impl Pawn {
+    /// Local collision hull; follows crouch/model changes instead of guessed dimensions.
+    pub fn collision_bounds(self) -> Option<(Vec3, Vec3)> {
+        unsafe {
+            let collision = memory::read_ptr(self.address + PAWN_COLLISION)?;
+            let b = memory::read::<[f32; 6]>(collision + COLLISION_MINS)?;
+            if !b.iter().all(|v| v.is_finite()) || b[0] >= b[3] || b[1] >= b[4] || b[2] >= b[5] {
+                return None;
+            }
+            Some((Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])))
+        }
+    }
     #[inline]
     pub const fn new(address: usize) -> Self {
         Self { address }
@@ -99,9 +114,7 @@ impl Pawn {
         if !(2..=3).contains(&team) {
             return None;
         }
-        let node = usize::from_ne_bytes(
-            block[0..std::mem::size_of::<usize>()].try_into().ok()?,
-        );
+        let node = usize::from_ne_bytes(block[0..std::mem::size_of::<usize>()].try_into().ok()?);
         let origin = if node >= MIN_USER_ADDRESS {
             let v = memory::read_unchecked::<[f32; 3]>(node + PAWN_ABS_ORIGIN)?;
             Vec3::new(v[0], v[1], v[2])
@@ -138,26 +151,41 @@ impl Pawn {
         // Single batched read covering 0x1EC0..0x1F04 (spotted, scoped, armor).
         const TAIL_BASE: usize = PAWN_SPOTTED;
         const TAIL_SPAN: usize = (PAWN_ARMOR - TAIL_BASE) + 4;
-        let (spotted, scoped, armor) =
-            if let Some(tail) = memory::read_unchecked::<[u8; TAIL_SPAN]>(self.address + TAIL_BASE)
-            {
-                (
-                    tail[0] != 0,
-                    tail[PAWN_SCOPED - TAIL_BASE] != 0,
-                    i32::from_ne_bytes(
-                        tail[PAWN_ARMOR - TAIL_BASE..PAWN_ARMOR - TAIL_BASE + 4]
-                            .try_into()
-                            .unwrap_or([0; 4]),
-                    ),
-                )
-            } else {
-                (false, false, 0)
-            };
+        let (spotted, scoped, armor) = if let Some(tail) =
+            memory::read_unchecked::<[u8; TAIL_SPAN]>(self.address + TAIL_BASE)
+        {
+            (
+                tail[0] != 0,
+                tail[PAWN_SCOPED - TAIL_BASE] != 0,
+                i32::from_ne_bytes(
+                    tail[PAWN_ARMOR - TAIL_BASE..PAWN_ARMOR - TAIL_BASE + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ),
+            )
+        } else {
+            (false, false, 0)
+        };
         Some(PawnFields {
+            simulation_tick: i32::from_ne_bytes(
+                block[PAWN_SIMULATION_TICK - BASE..PAWN_SIMULATION_TICK - BASE + 4]
+                    .try_into()
+                    .ok()?,
+            ),
+            simulation_time: f32::from_ne_bytes(
+                block[PAWN_SIMULATION_TIME - BASE..PAWN_SIMULATION_TIME - BASE + 4]
+                    .try_into()
+                    .ok()?,
+            ),
             health,
             armor,
             team,
             life_state,
+            flags: u32::from_ne_bytes(
+                block[PAWN_FLAGS - BASE..PAWN_FLAGS - BASE + 4]
+                    .try_into()
+                    .ok()?,
+            ),
             spotted,
             scoped,
             velocity: Vec3::new(vel[0], vel[1], vel[2]),

@@ -1,4 +1,5 @@
-// Skin & econ changer module mirroring `yandere-main/src/core/features/changer/`.
+// Inventory changer (`CCSPlayerInventory` / `CEconItem`) replacing the legacy econ skinchanger.
 pub mod econ;
+pub mod inventory;
 
-pub use econ::*;
+pub use inventory::*;

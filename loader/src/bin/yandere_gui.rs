@@ -4,7 +4,6 @@
 // menu. LOAD uses manual map and waits for explicit initialization readiness.
 #![windows_subsystem = "windows"]
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -42,7 +41,55 @@ const WINDOW_W: i32 = 520;
 const WINDOW_H: i32 = 410;
 const TICK_SLEEP_MS: u64 = 4;
 const CLIENT_WAIT_MS: u32 = 120_000;
-const STEAM_PATH: &str = r"C:\Program Files (x86)\Steam\steam.exe";
+const STEAM_FALLBACK_PATHS: &[&str] = &[
+    r"C:\Program Files (x86)\Steam\steam.exe",
+    r"C:\Program Files\Steam\steam.exe",
+    r"D:\Steam\steam.exe",
+    r"E:\Steam\steam.exe",
+];
+
+fn discover_steam_exe() -> std::path::PathBuf {
+    if let Ok(env_path) = std::env::var("YANDERE_STEAM_PATH") {
+        let path = std::path::PathBuf::from(env_path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Some(path) = query_steam_exe_from_registry() {
+        return path;
+    }
+    for candidate in STEAM_FALLBACK_PATHS {
+        let path = std::path::PathBuf::from(candidate);
+        if path.is_file() {
+            return path;
+        }
+    }
+    std::path::PathBuf::from(STEAM_FALLBACK_PATHS[0])
+}
+
+fn query_steam_exe_from_registry() -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamExe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some(idx) = line.find("REG_SZ") {
+            let value = line[idx + "REG_SZ".len()..].trim().replace('/', "\\");
+            let path = std::path::PathBuf::from(value);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
 const LAUNCH_INSECURE: bool = false;
 const ERROR_LOG_NAME: &str = "yandere-loader.log";
 const VK_ESCAPE: usize = 0x1B;
@@ -300,7 +347,8 @@ fn run_injection() -> Result<(), String> {
         || {
             PROGRESS.store(10, Ordering::Relaxed);
             set_status("Launching CS2 through Steam...");
-            find_process::launch_cs2(Path::new(STEAM_PATH), LAUNCH_INSECURE)
+            let steam = discover_steam_exe();
+            find_process::launch_cs2(&steam, LAUNCH_INSECURE)
         },
         || find_process::wait_for_process("cs2.exe", CLIENT_WAIT_MS),
     )?;

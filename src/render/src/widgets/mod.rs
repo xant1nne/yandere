@@ -1,7 +1,8 @@
-// UI widgets & overlays (immediate UI, ESP draw, 2D weather fallback, Spotify widget).
+// UI widgets & overlays (immediate UI, ESP draw, Spotify widget).
 pub mod esp_draw;
+pub mod hud;
 pub mod music;
+pub mod tracers;
 pub mod ui;
-pub mod weather;
 
 pub mod control_icons;

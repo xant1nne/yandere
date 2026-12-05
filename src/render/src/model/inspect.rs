@@ -268,20 +268,22 @@ impl WeaponRenderer {
                 .and_then(|bytes| decode(&bytes))
                 .and_then(|mut data| {
                     if key.2 != 0 {
-                        let png = yandere_resources::weapon_finishes::texture(key.2)
-                            .ok_or("Finish texture unavailable")?;
-                        let image = yandere_resources::vtex::decode_image_limited(
-                            &png,
-                            2048,
-                            MAX_TEXTURE_BYTES as u64,
-                        )
-                        .ok_or("invalid or oversized finish texture")?;
-                        let (width, height) = image.dimensions();
+                        let (width, height, rgba) =
+                            yandere_resources::weapon_finishes::decode_rgba(key.2)
+                                .ok_or("Finish texture unavailable")?;
+                        if width == 0
+                            || height == 0
+                            || width > 2048
+                            || height > 2048
+                            || rgba.len() > MAX_TEXTURE_BYTES
+                        {
+                            return Err("invalid or oversized finish texture".to_owned());
+                        }
                         let texture = data.mesh.textures.len();
                         data.mesh.textures.push(TextureData {
                             width,
                             height,
-                            rgba: image.into_raw(),
+                            rgba,
                         });
                         for primitive in &mut data.mesh.primitives {
                             if primitive.paintable {
@@ -350,14 +352,14 @@ impl WeaponRenderer {
         self.clock = self.clock.wrapping_add(1);
         let legacy =
             yandere_config::skin_catalog::paint_kit(request.paint).is_some_and(|p| p.legacy_model);
-        let paint = request.paint;
-        if paint != 0
-            && (!yandere_config::skin_catalog::compatible(request.definition, paint)
-                || !yandere_resources::weapon_finishes::has_texture(paint))
+        let paint = if request.paint != 0
+            && yandere_config::skin_catalog::compatible(request.definition, request.paint)
+            && yandere_resources::weapon_finishes::has_texture(request.paint)
         {
-            crate::skin_inspect::report_error("Selected finish texture unavailable (missing asset pack or unsupported procedural finish)".into());
-            return None;
-        }
+            request.paint
+        } else {
+            0
+        };
         let key = (request.definition, legacy, paint);
         let ready = self.shared.queue.lock().ready.take();
         if let Some((k, result)) = ready.filter(|(k, _)| *k == key) {

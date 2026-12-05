@@ -636,7 +636,6 @@ dependencies = [
  "yandere_core",
  "yandere_render",
  "yandere_resources",
- "yandere_world_beta",
 ]
 
 [[package]]
@@ -682,15 +681,6 @@ dependencies = [
  "image",
  "serde_json",
  "yandere_config",
-]
-
-[[package]]
-name = "yandere_world_beta"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "yandere_config",
- "yandere_core",
 ]
 
 [[package]]

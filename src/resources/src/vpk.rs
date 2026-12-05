@@ -310,6 +310,47 @@ impl ItemsGameIndex {
         Some(Self { items, paint_kits })
     }
 
+    pub fn paint_kit_name(&self, paint: u32) -> Option<&str> {
+        self.paint_kits.get(&paint).map(String::as_str)
+    }
+
+    /// Resolves the primary finish `.vtex_c` path for a paint kit directly from
+    /// its compiled `.vmat_c` or `.vcompmat_c` in the live CS2 VPK archive.
+    pub fn resolve_finish_vtex_path(&self, archive: &VpkArchive, paint: u32) -> Option<String> {
+        let kit = self.paint_kits.get(&paint)?;
+        let vmat_path = format!("materials/models/weapons/customization/paints/vmats/{kit}.vmat_c");
+        if let Some(bytes) = archive.read(&vmat_path) {
+            if let Some(found) = extract_finish_vtex_from_resource(
+                &bytes,
+                b"materials/models/weapons/customization/paints/",
+            )
+            .into_iter()
+            .map(|p| format!("{p}_c"))
+            .find(|p| archive.contains(p))
+            {
+                return Some(found);
+            }
+        }
+        let vcomp_suffix = format!("/{kit}.vcompmat_c");
+        if let Some(vcomp_path) =
+            archive.find_first_with_prefix_and_suffix("weapons/paints/", &vcomp_suffix)
+        {
+            if let Some(bytes) = archive.read(&vcomp_path) {
+                let mut candidates =
+                    extract_finish_vtex_from_resource(&bytes, b"items/assets/paintkits/");
+                candidates.sort_by_key(|p| !p.contains("_color_"));
+                if let Some(found) = candidates
+                    .into_iter()
+                    .map(|p| format!("{p}_c"))
+                    .find(|p| archive.contains(p))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     pub fn icon_vpk_path(&self, definition: i16, paint: u32) -> Option<String> {
         let item = self.items.get(&definition)?;
         if paint == 0 {
@@ -351,6 +392,42 @@ impl ItemsGameIndex {
         }
         None
     }
+}
+
+fn extract_finish_vtex_from_resource(bytes: &[u8], prefix: &[u8]) -> Vec<String> {
+    const SUFFIX: &str = ".vtex";
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + prefix.len() < bytes.len() {
+        if &bytes[i..i + prefix.len()] == prefix {
+            let mut end = i + prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'/' | b'_' | b'-' | b'.'))
+            {
+                end += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[i..end]) {
+                let lower = s.to_ascii_lowercase();
+                if lower.ends_with(SUFFIX)
+                    && !lower.contains("/shared/")
+                    && !lower.contains("_normal_")
+                    && !lower.contains("_rough_")
+                    && !lower.contains("_metal_")
+                    && !lower.contains("_ambient_occlusion_")
+                    && !lower.contains("_ao_")
+                    && !lower.contains("_mask_")
+                    && !out.contains(&lower)
+                {
+                    out.push(lower);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub fn items_index() -> Option<&'static ItemsGameIndex> {

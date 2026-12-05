@@ -58,6 +58,9 @@ pub const INPUT_SET_RELATIVE_MOUSE_VFUNC: usize = 76;
 // C_BaseEntity: m_iHealth 0x34C, m_iTeamNum 0x3E7, m_pGameSceneNode 0x330, m_pCollision 0x340.
 pub const PAWN_HEALTH: usize = 0x34C;
 pub const PAWN_LIFE_STATE: usize = 0x354;
+/// C_BaseEntity schema, include/schemas/client_dll.hpp, build 14201 (03.12.2026).
+pub const PAWN_SIMULATION_TICK: usize = 0x390;
+pub const PAWN_SIMULATION_TIME: usize = 0x3B8;
 pub const PAWN_TEAM: usize = 0x3E7;
 pub const PAWN_FLAGS: usize = 0x3F4;
 pub const PAWN_VELOCITY: usize = 0x430;
@@ -153,6 +156,9 @@ pub const MODEL_STATE_BONE_ARRAY: usize = 0x80;
 // CCSPlayerController::m_sSanitizedPlayerName 0x878 (CUtlString: ptr, len).
 pub const CONTROLLER_PLAYER_NAME: usize = 0x878;
 pub const CONTROLLER_PING: usize = 0x838;
+// Build 14201 (`include/schemas/client_dll.hpp:6849-6850`): CCSPlayerController pawn handles.
+pub const CONTROLLER_PLAYER_PAWN: usize = 0x92C;
+pub const CONTROLLER_OBSERVER_PAWN: usize = 0x930;
 // C_BasePlayerPawn::m_hController (CHandle<CBasePlayerController>), cs2-dumper 2026-11-24.
 pub const PAWN_CONTROLLER_HANDLE: usize = 0x14BC;
 pub const ENGINE_BUILD_NUMBER: usize = 0x6B2D1C;

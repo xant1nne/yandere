@@ -15,7 +15,7 @@ use yandere_core::{
     state::GameState,
     usercmd::{UserCmd, IN_BACK, IN_DUCK, IN_FORWARD, IN_JUMP, IN_MOVELEFT, IN_MOVERIGHT},
 };
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_FRAMES: usize = 64 * 60 * 20;
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_START_ERROR: f32 = 16.0;
@@ -29,7 +29,8 @@ pub struct Frame {
     angles: [f32; 2],
     movement: [f32; 3],
     buttons: u64,
-    steps: Vec<(u64, f32, bool)>,
+    camera: [f32; 2],
+    events: Vec<yandere_core::usercmd::MovementEvent>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Route {
@@ -106,6 +107,7 @@ pub fn play() {
         r.cursor = 0;
     }
     r.last_command = -1;
+    r.last_tick = -1;
     set_mode(&mut r, Mode::ArmPlay, "Checking start position");
 }
 pub fn pause() {
@@ -169,6 +171,7 @@ pub fn save(name: &str) -> Result<(), String> {
     if route.frames.is_empty() {
         return Err("Nothing recorded".into());
     }
+    validate(&route)?;
     let path = path(name)?;
     std::fs::create_dir_all(path.parent().ok_or("missing directory")?)
         .map_err(|e| e.to_string())?;
@@ -242,13 +245,20 @@ fn validate(route: &Route) -> Result<(), String> {
                 .any(|v| !v.is_finite())
             || frame.movement.iter().any(|v| v.abs() > 1.0)
             || frame.buttons & !MOVEMENT_MASK != 0
-            || frame.steps.len() > 64
-            || frame.steps.iter().any(|&(button, when, _)| {
-                button == 0
-                    || button & !MOVEMENT_MASK != 0
-                    || !when.is_finite()
-                    || !(0.0..=1.0).contains(&when)
-            })
+            || frame.camera.iter().any(|v| !v.is_finite())
+            || frame.events.len() > 64
+            || frame
+                .events
+                .iter()
+                .any(|&(flags, button, _, when, f, side, yaw)| {
+                    flags & !0x5f != 0
+                        || button & !MOVEMENT_MASK != 0
+                        || ![when, f, side, yaw].iter().all(|v| v.is_finite())
+                        || !(0.0..1.0).contains(&when)
+                        || f.abs() > 2.0
+                        || side.abs() > 2.0
+                        || yaw.abs() > 180.0
+                })
         {
             return Err("Invalid movement frame".into());
         }
@@ -310,10 +320,17 @@ pub fn playback(cmd: UserCmd, state: &GameState) -> bool {
         }
         r.map_check = Instant::now();
     }
-    if cmd.command_number() == r.last_command {
-        return true;
+    let replay = cmd.command_number() == r.last_command;
+    if !replay && r.mode == Mode::Play && r.last_tick.checked_add(1) != Some(cmd.client_tick()) {
+        set_mode(&mut r, Mode::Paused, "Playback paused: tick discontinuity");
+        return false;
     }
-    let frame = r.route.frames[r.cursor].clone();
+    let frame = r.route.frames[if replay {
+        r.cursor.saturating_sub(1)
+    } else {
+        r.cursor
+    }]
+    .clone();
     let expected = Vec3::new(frame.position[0], frame.position[1], frame.position[2]);
     let tolerance = if r.mode == Mode::ArmPlay {
         MAX_START_ERROR
@@ -328,22 +345,21 @@ pub fn playback(cmd: UserCmd, state: &GameState) -> bool {
         );
         return false;
     }
-    let Some(current) = cmd.view_angles() else {
+    let Some(_current) = cmd.view_angles() else {
         set_mode(&mut r, Mode::Paused, "View angles unavailable");
         return false;
     };
-    let mut world = Vec3::new(0.0, 0.0, 0.0);
-    let (sin, cos) = frame.angles[1].to_radians().sin_cos();
-    world.x = cos * frame.movement[0] + sin * frame.movement[1];
-    world.y = sin * frame.movement[0] - cos * frame.movement[1];
-    let (forward, side) = super::forecast::movement_for_world(world, current.yaw);
-    let yaw_delta = angle_diff(frame.angles[1], current.yaw);
-    let pitch_delta = angle_diff(frame.angles[0], current.pitch);
-    if yaw_delta.abs() > 0.01 || pitch_delta.abs() > 0.01 {
+    let Some((_, camera)) = crate::misc::camera::real_view() else {
+        set_mode(&mut r, Mode::Paused, "Camera unavailable");
+        return false;
+    };
+    let yaw_delta = angle_diff(frame.camera[1], camera.yaw);
+    let pitch_delta = angle_diff(frame.camera[0], camera.pitch);
+    if !replay && (yaw_delta.abs() > 0.01 || pitch_delta.abs() > 0.01) {
         let parameters = (
-            crate::cvar::read_number("sensitivity"),
-            crate::cvar::read_number("m_yaw"),
-            crate::cvar::read_number("m_pitch"),
+            crate::cvar::read_command_number("sensitivity"),
+            crate::cvar::read_command_number("m_yaw"),
+            crate::cvar::read_command_number("m_pitch"),
         );
         let (Some(sensitivity), Some(yaw), Some(pitch)) = parameters else {
             set_mode(&mut r, Mode::Paused, "Mouse sensitivity cvars unavailable");
@@ -359,13 +375,23 @@ pub fn playback(cmd: UserCmd, state: &GameState) -> bool {
             set_mode(&mut r, Mode::Paused, "Invalid mouse sensitivity");
             return false;
         }
-        yandere_core::input::send_mouse_delta(
+        if yandere_core::input::try_send_mouse_delta(
             (-yaw_delta as f64 / (sensitivity * yaw)).clamp(-2048.0, 2048.0) as f32,
             (pitch_delta as f64 / (sensitivity * pitch)).clamp(-2048.0, 2048.0) as f32,
-        );
+        )
+        .is_none()
+        {
+            set_mode(&mut r, Mode::Paused, "Mouse input failed");
+            return false;
+        }
     }
-    let mut ok = cmd.set_forward_move(forward)
-        && cmd.set_side_move(side)
+    // Reproduce the recorded command frame exactly; visible camera follows mouse input.
+    let mut ok = cmd.set_base_view_angles(yandere_core::math::QAngle::new(
+        frame.angles[0],
+        frame.angles[1],
+        0.0,
+    )) && cmd.set_forward_move(frame.movement[0])
+        && cmd.set_side_move(frame.movement[1])
         && cmd.set_up_move(frame.movement[2]);
     for bit in [
         IN_JUMP,
@@ -378,14 +404,17 @@ pub fn playback(cmd: UserCmd, state: &GameState) -> bool {
         cmd.clear_button_events(bit);
         ok &= cmd.set_button(bit, frame.buttons & bit != 0);
     }
-    for (button, when, pressed) in frame.steps {
-        ok &= cmd.push_subtick_button(button, when, pressed);
-    }
+    ok &= cmd.replace_movement_events(&frame.events, MOVEMENT_MASK);
+    crate::misc::camera::request_silent_view();
     if !ok {
         set_mode(&mut r, Mode::Paused, "Command write failed");
         return true;
     }
+    if replay {
+        return true;
+    }
     r.last_command = cmd.command_number();
+    r.last_tick = cmd.client_tick();
     r.cursor += 1;
     if r.step_once {
         r.step_once = false;
@@ -445,13 +474,21 @@ pub fn capture(cmd: UserCmd, _state: &GameState) {
         }
         r.map_check = Instant::now();
     }
+    let Some(events) = cmd.movement_events(MOVEMENT_MASK) else {
+        set_mode(&mut r, Mode::Idle, "Movement timeline unavailable");
+        return;
+    };
+    let Some((_, camera)) = crate::misc::camera::real_view() else {
+        return;
+    };
     let frame = Frame {
         tick: cmd.client_tick(),
         position: [position.x, position.y, position.z],
         angles: [angles.pitch, angles.yaw],
         movement: [cmd.forward_move(), cmd.side_move(), cmd.up_move()],
         buttons: (cmd.buttons() | cmd.base_buttons()) & MOVEMENT_MASK,
-        steps: cmd.movement_steps(MOVEMENT_MASK),
+        camera: [camera.pitch, camera.yaw],
+        events,
     };
     if frame
         .position
@@ -514,7 +551,8 @@ mod tests {
             angles: [0.; 2],
             movement: [0.; 3],
             buttons: 1,
-            steps: vec![],
+            camera: [0.0; 2],
+            events: vec![],
         };
         let mut route = Route {
             version: FORMAT_VERSION,

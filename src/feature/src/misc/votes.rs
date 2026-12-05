@@ -11,6 +11,10 @@ const INT_SLOT: usize = 7;
 // Local PE event vtable RVA 0x1C31D50; slot 16 ABI verified by disassembly.
 const CONTROLLER_SLOT: usize = 16;
 const GET_CONTROLLER_RVA: usize = 0x9E78D0;
+// Local PE event vtable +0x48 -> sub_1809E6680 -> sub_1819BD360:
+// key is a 16-byte Token, float default in xmm2, float result in xmm0.
+const FLOAT_SLOT: usize = 9;
+const GET_FLOAT_RVA: usize = 0x9E6680;
 static HOOK: Mutex<Option<VTableHook>> = Mutex::new(None);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 #[repr(C)]
@@ -63,6 +67,7 @@ pub fn install() -> bool {
     ready
 }
 pub fn shutdown() {
+    super::bullet_tracers::clear();
     if let Some(hook) = HOOK.lock().take() {
         unsafe {
             hook.restore();
@@ -71,9 +76,9 @@ pub fn shutdown() {
 }
 unsafe extern "system" fn fire(manager: usize, event: usize) -> bool {
     let state = yandere_core::state();
-    let wanted = state
-        .try_settings()
-        .is_some_and(|s| s.misc.vote_revealer || s.misc.hit_log || s.misc.miss_log);
+    let wanted = state.try_settings().is_some_and(|s| {
+        s.misc.vote_revealer || s.misc.hit_log || s.misc.miss_log || s.visual.tracers.bullet_tracers
+    });
     if event != 0 && wanted {
         reveal(event);
     }
@@ -103,13 +108,16 @@ unsafe fn reveal(event: usize) {
     let get: unsafe extern "system" fn(usize, *const Token, i32) -> i32 =
         std::mem::transmute(base + GET_INT_RVA);
     let state = yandere_core::state();
-    let settings = state.settings();
+    let Some(settings) = state.try_settings() else {
+        return;
+    };
     let vote_on = settings.misc.vote_revealer;
     let hit_on = settings.misc.hit_log;
     let combat_logs = hit_on || settings.misc.miss_log;
+    let tracers_on = settings.visual.tracers.bullet_tracers;
     drop(settings);
     match name.as_str() {
-        "weapon_fire" | "player_hurt" if combat_logs => {
+        "weapon_fire" | "player_hurt" | "bullet_impact" if combat_logs || tracers_on => {
             if memory::read_ptr(table + CONTROLLER_SLOT * 8) != Some(base + GET_CONTROLLER_RVA) {
                 return;
             }
@@ -123,9 +131,38 @@ unsafe fn reveal(event: usize) {
             };
             if name == "weapon_fire" {
                 if controller(event, &token(b"userid\0")) == local_controller {
-                    super::event_feed::observe_fire(local_pawn.address);
+                    if combat_logs {
+                        super::event_feed::observe_fire(local_pawn.address);
+                    }
+                    if tracers_on {
+                        super::bullet_tracers::observe_fire(
+                            local_pawn.address,
+                            local_pawn.eye_position(),
+                        );
+                    }
                 }
-            } else if controller(event, &token(b"attacker\0")) == local_controller {
+            } else if name == "bullet_impact" && tracers_on {
+                if controller(event, &token(b"userid\0")) != local_controller
+                    || memory::read_ptr(table + FLOAT_SLOT * 8) != Some(base + GET_FLOAT_RVA)
+                {
+                    return;
+                }
+                let get_float: unsafe extern "system" fn(usize, *const Token, f32) -> f32 =
+                    std::mem::transmute(base + GET_FLOAT_RVA);
+                let point = yandere_core::math::Vec3::new(
+                    get_float(event, &token(b"x\0"), f32::NAN),
+                    get_float(event, &token(b"y\0"), f32::NAN),
+                    get_float(event, &token(b"z\0"), f32::NAN),
+                );
+                super::bullet_tracers::observe_impact(
+                    local_pawn.address,
+                    local_pawn.eye_position(),
+                    point,
+                );
+            } else if name == "player_hurt"
+                && combat_logs
+                && controller(event, &token(b"attacker\0")) == local_controller
+            {
                 let victim = controller(event, &token(b"userid\0"));
                 if victim == 0 || victim == local_controller {
                     return;

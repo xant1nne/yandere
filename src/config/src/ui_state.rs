@@ -765,10 +765,10 @@ pub struct ExtendedUiState {
     pub vm_adjust: bool,
     pub vm_xyzf: [f32; 4],
     pub hotkeys_hud: bool,
-    pub indicators_hud: bool,
     pub spotify_hud: bool,
+    pub spotify_pos: [f32; 2],
     pub edit_hud: bool,
-    /// Normalized HUD positions: [watermark, hotkeys, indicators, spectators].
+    /// Normalized HUD positions: [watermark, hotkeys, legacy reserved, spectators].
     /// Defaults match the C++ interface layout.
     pub hud_pos: [[f32; 2]; 4],
     pub xhair_ov: bool,
@@ -915,13 +915,13 @@ impl Default for ExtendedUiState {
             vm_xyzf: [0.0, 0.0, 0.0, 68.0],
             // HUD overlays stay off until the features are actually implemented.
             hotkeys_hud: false,
-            indicators_hud: false,
             spotify_hud: false,
+            spotify_pos: [0.5, 1.0],
             edit_hud: false,
             hud_pos: [
                 [1.0, 0.0],  // watermark: top right
                 [0.0, 0.45], // hotkeys: left middle
-                [0.5, 0.58], // indicators: center lower
+                [0.5, 0.58], // reserved legacy HUD slot
                 [1.0, 0.45], // spectators: right middle
             ],
             xhair_ov: false,

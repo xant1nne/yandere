@@ -2,7 +2,7 @@
 pub mod antiaim;
 pub mod autostop;
 pub mod cmd;
-pub mod hide_shots;
+mod extrapolation;
 pub mod hitbox;
 pub mod lagcomp;
 pub mod legit;
@@ -70,6 +70,7 @@ pub enum Reason {
     NoPoint,
     WeaponUnknown,
     WeaponNotReady,
+    ScopePending,
     TraceUnknown,
     Blocked,
     AccuracyUnknown,
@@ -77,6 +78,7 @@ pub enum Reason {
     LowDamage,
     NoSpreadUnknown,
     Budget,
+    BacktrackUnavailable,
     WriteFailed,
     Ready,
 }
@@ -92,6 +94,7 @@ impl Reason {
             Self::NoPoint => "hitbox unavailable",
             Self::WeaponUnknown => "unsupported weapon / accuracy unavailable",
             Self::WeaponNotReady => "weapon not ready",
+            Self::ScopePending => "scope pending",
             Self::TraceUnknown => "trace unavailable",
             Self::Blocked => "target blocked",
             Self::AccuracyUnknown => "accuracy unavailable",
@@ -99,6 +102,9 @@ impl Reason {
             Self::LowDamage => "damage below threshold",
             Self::NoSpreadUnknown => "nospread solution unavailable",
             Self::Budget => "evaluation budget reached",
+            Self::BacktrackUnavailable => {
+                "backtrack unavailable: historical pose / server rewind unverified"
+            }
             Self::WriteFailed => "command / mouse write failed",
             Self::Ready => "ready",
         }
@@ -120,14 +126,20 @@ pub fn run_legit(state: &GameState, tick: u32, preferred: usize) -> Decision {
     if !settings.combat.legit.enabled {
         return Decision::default();
     }
-    let legit = settings.combat.legit.group();
+    let Some(legit) = rage::active_group_index().and_then(|i| settings.combat.legit.groups.get(i))
+    else {
+        return Decision::default();
+    };
     if !legit.aimbot {
         return Decision::default();
     }
     let mut hitboxes = [false; 6];
     hitboxes[..5].copy_from_slice(&legit.hitboxes);
     let cfg = scan::ScanConfig {
+        shot_tick: None,
         max_fov: legit.fov,
+        // Acquisition follows the selected aim point, not a different point
+        // chosen for its HC. Trigger/stop evaluates accuracy independently.
         hitchance_target: 0,
         min_damage: if legit.autowall {
             legit.min_damage.clamp(1, 100)
@@ -136,6 +148,7 @@ pub fn run_legit(state: &GameState, tick: u32, preferred: usize) -> Decision {
         },
         lethal_damage: false,
         extrapolation_ticks: 0,
+        backtrack_ticks: 0,
         use_multipoints: false,
         point_scale: 0.0,
         dynamic_pointscale: false,

@@ -1,5 +1,5 @@
-// Config block: native 3D weather via CS2 CGameParticleManager + filesystem_stdio
-// service_read vtable hook (build 14201 verified signatures).
+// Config: native rain; embedded snow/stars and bounded lightning (build 14201).
+// Particle ABI uses signatures below; shader offsets are aliased in shader_calls.
 // Weather modes match settings.visual.ambience.weather: 0 snow, 1 rain, 2 stars.
 use parking_lot::Mutex;
 use std::ffi::c_char;
@@ -35,7 +35,11 @@ pub mod shader_hash {
 }
 
 const PATH_SNOW: &[u8] = b"particles/embedded/snow.vpcf\0";
+// Native rain has short textured trails, precipitation blockers and impact children.
 const PATH_RAIN: &[u8] = b"particles/embedded/rain.vpcf\0";
+const MAX_WEATHER_DENSITY: f32 = 10000.0;
+const MAX_WEATHER_SPEED: f32 = 4.0;
+static STOPPING: AtomicBool = AtomicBool::new(false);
 const PATH_STARS: &[u8] = b"particles/embedded/stars.vpcf\0";
 const PATH_TRACER: &[u8] = b"particles/embedded/tracer.vpcf\0";
 
@@ -135,13 +139,30 @@ static SHADER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHADER_WET_HITS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_3D: AtomicBool = AtomicBool::new(false);
 static RAIN_WETNESS: AtomicBool = AtomicBool::new(false);
+static WIND_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAIN_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static RAIN_DENSITY_BITS: AtomicU32 = AtomicU32::new(1.5f32.to_bits());
 static RAIN_TIME_BITS: AtomicU32 = AtomicU32::new(0);
+static WIND_STRENGTH_BITS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_EFFECT_ID: AtomicU32 = AtomicU32::new(INVALID_EFFECT);
 static STATE: OnceLock<Mutex<WeatherState>> = OnceLock::new();
 static CLOCK_START: OnceLock<Instant> = OnceLock::new();
 static LAST_INSTALL: Mutex<Option<Instant>> = Mutex::new(None);
+const MAX_SHADER_MAPS: usize = 256;
+const WEATHER_HASHES: [u32; 5] = [
+    shader_hash::RAIN_EXPOSURE_TO_SKY,
+    shader_hash::RAIN_WETNESS,
+    shader_hash::RAIN_TIMER,
+    shader_hash::WIND_DIRECTION,
+    shader_hash::WIND_STRENGTH_FREQ,
+];
+#[derive(Clone)]
+struct ShaderMap {
+    address: usize,
+    originals: [Option<[f32; 4]>; 5],
+}
+static SHADER_MAPS: Mutex<Vec<ShaderMap>> = Mutex::new(Vec::new());
+static SHADER_EPOCH: Mutex<(usize, Option<String>)> = Mutex::new((0, None));
 static EMBEDDED_READS: AtomicUsize = AtomicUsize::new(0);
 static DELIVERED_RESOURCES: AtomicU32 = AtomicU32::new(0);
 static SERVICE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -166,7 +187,7 @@ fn resolve_resource_system() -> Option<usize> {
 }
 
 pub fn install() {
-    if installed() {
+    if STOPPING.load(Ordering::Acquire) || installed() {
         return;
     }
     if yandere_core::modules::build_supported() != Some(true) {
@@ -274,17 +295,83 @@ unsafe extern "system" fn hk_set_shader_param(
         return 0;
     }
     let call: SetShaderParamFn = std::mem::transmute(original);
-    if let Some(replacement) = rain_wetness_shader_param(
-        hash,
-        f32::from_bits(RAIN_TIME_BITS.load(Ordering::Relaxed)),
-        f32::from_bits(RAIN_SPEED_BITS.load(Ordering::Relaxed)),
-    ) {
-        let mut local = ShaderVector(replacement);
-        SHADER_WET_HITS.fetch_add(1, Ordering::Relaxed);
-        return call(map, hash, &mut local.0);
+    let replacement = if STOPPING.load(Ordering::Acquire) {
+        None
+    } else {
+        rain_wetness_shader_param(
+            hash,
+            f32::from_bits(RAIN_TIME_BITS.load(Ordering::Relaxed)),
+            f32::from_bits(RAIN_SPEED_BITS.load(Ordering::Relaxed)),
+        )
+    };
+    if !value.is_null() && map != 0 {
+        if let Some(index) = WEATHER_HASHES.iter().position(|&h| h == hash) {
+            // Capture the caller's actual value, never invent dry-map defaults.
+            // Hold the lock through publication so shutdown cannot restore first
+            // and then be overwritten by a callback already in flight.
+            let mut maps = SHADER_MAPS.lock();
+            if replacement.is_some()
+                && !maps.iter().any(|m| m.address == map)
+                && maps.len() < MAX_SHADER_MAPS
+            {
+                maps.push(ShaderMap {
+                    address: map,
+                    originals: [None; 5],
+                });
+            }
+            if let Some(saved) = maps.iter_mut().find(|m| m.address == map) {
+                saved.originals[index] = Some(std::ptr::read_unaligned(value));
+            }
+            if !STOPPING.load(Ordering::Acquire) {
+                if let Some(replacement) = rain_wetness_shader_param(
+                    hash,
+                    f32::from_bits(RAIN_TIME_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(RAIN_SPEED_BITS.load(Ordering::Relaxed)),
+                ) {
+                    let mut local = ShaderVector(replacement);
+                    SHADER_WET_HITS.fetch_add(1, Ordering::Relaxed);
+                    return call(map, hash, &mut local.0);
+                }
+            }
+        }
     }
     call(map, hash, value)
 }
+
+fn restore_shader_state() {
+    let original = SHADER_ORIGINAL.load(Ordering::Acquire);
+    if original == 0 {
+        return;
+    }
+    let mut maps = SHADER_MAPS.lock();
+    let call: SetShaderParamFn = unsafe { std::mem::transmute(original) };
+    for map in maps.drain(..) {
+        if unsafe { memory::read::<[u8; 16]>(map.address) }.is_none() {
+            continue;
+        }
+        for (index, value) in map.originals.into_iter().enumerate() {
+            if let Some(value) = value {
+                let mut aligned = ShaderVector(value);
+                unsafe {
+                    call(map.address, WEATHER_HASHES[index], &mut aligned.0);
+                }
+            }
+        }
+    }
+}
+
+fn sync_shader_epoch() {
+    let manager = manager_token();
+    let map = yandere_core::engine::map_name();
+    let mut epoch = SHADER_EPOCH.lock();
+    if *epoch != (manager, map.clone()) {
+        // Old maps may already have been destroyed during a level transition.
+        // Discard their addresses; never call native setters against the old epoch.
+        SHADER_MAPS.lock().clear();
+        *epoch = (manager, map);
+    }
+}
+
 pub fn installed() -> bool {
     SERVICE_HOOK.lock().is_some() && API.get().is_some_and(Option::is_some)
 }
@@ -297,19 +384,30 @@ pub fn rain_wetness_active() -> bool {
     RAIN_WETNESS.load(Ordering::Relaxed)
 }
 
-/// Computes the Source 2 shader parameter `[f32; 4]` override for rain wetness.
+/// Computes the Source 2 shader parameter `[f32; 4]` override for rain wetness & wind.
 pub fn rain_wetness_shader_param(hash: u32, elapsed_secs: f32, speed: f32) -> Option<[f32; 4]> {
-    if !RAIN_WETNESS.load(Ordering::Relaxed) {
+    let wet = RAIN_WETNESS.load(Ordering::Relaxed);
+    let wind_on = WIND_ACTIVE.load(Ordering::Relaxed);
+    if !wet && !wind_on {
         return None;
     }
     match hash {
-        shader_hash::RAIN_EXPOSURE_TO_SKY => Some([1.0, 1.0, 1.0, 1.0]),
-        shader_hash::RAIN_WETNESS => {
+        shader_hash::RAIN_EXPOSURE_TO_SKY if wet => Some([1.0, 1.0, 1.0, 1.0]),
+        shader_hash::RAIN_WETNESS if wet => {
             Some([f32::from_bits(RAIN_DENSITY_BITS.load(Ordering::Relaxed)); 4])
         }
-        shader_hash::RAIN_TIMER => {
+        shader_hash::RAIN_TIMER if wet => {
             let v = elapsed_secs * speed.clamp(0.0, 4.0);
             Some([v, v, v, v])
+        }
+        shader_hash::WIND_DIRECTION if wind_on => {
+            let sign = f32::from_bits(WIND_STRENGTH_BITS.load(Ordering::Relaxed)).signum();
+            let angle = (elapsed_secs * 0.25).sin() * 0.5;
+            Some([sign * angle.cos(), sign * angle.sin(), 0.0, 0.0])
+        }
+        shader_hash::WIND_STRENGTH_FREQ if wind_on => {
+            let w = f32::from_bits(WIND_STRENGTH_BITS.load(Ordering::Relaxed)).abs();
+            Some([w, 1.0, 0.0, 0.0])
         }
         _ => None,
     }
@@ -330,7 +428,11 @@ pub fn diag_summary() -> String {
 }
 
 pub fn on_frame(state: &GameState) {
-    let (wanted, mode, color, wind, wet, density, speed) = {
+    if STOPPING.load(Ordering::Acquire) {
+        return;
+    }
+    sync_shader_epoch();
+    let (wanted, mode, color, wind, wet, density, speed, particle_density, particle_speed) = {
         let settings = state.settings();
         let amb = &settings.visual.ambience;
         (
@@ -341,10 +443,27 @@ pub fn on_frame(state: &GameState) {
             amb.wet_world,
             amb.wet_world_density,
             amb.wet_world_speed,
+            amb.weather_density,
+            amb.weather_speed,
         )
     };
+    let wanted = wanted && {
+        let snapshot = state.snapshot();
+        snapshot.valid && snapshot.local_address != 0
+    };
     let wet_wanted = wanted && mode == 1 && wet;
-    RAIN_WETNESS.store(wet_wanted, Ordering::Relaxed);
+    let wind_clamped = if wind.is_finite() {
+        wind.clamp(-2.0, 2.0)
+    } else {
+        0.0
+    };
+    let wind_wanted = wanted && wind_clamped.abs() > 0.01;
+    let was_wet = RAIN_WETNESS.swap(wet_wanted, Ordering::AcqRel);
+    let was_wind = WIND_ACTIVE.swap(wind_wanted, Ordering::AcqRel);
+    if (was_wet && !wet_wanted) || (was_wind && !wind_wanted) {
+        restore_shader_state();
+    }
+    WIND_STRENGTH_BITS.store(wind_clamped.to_bits(), Ordering::Relaxed);
     RAIN_DENSITY_BITS.store(
         if density.is_finite() {
             density.clamp(0.0, 4.0)
@@ -365,7 +484,8 @@ pub fn on_frame(state: &GameState) {
     );
     let clock = CLOCK_START.get_or_init(Instant::now);
     RAIN_TIME_BITS.store(clock.elapsed().as_secs_f32().to_bits(), Ordering::Relaxed);
-    if (wanted && !installed()) || (wet_wanted && SHADER_HOOKS.lock().is_empty()) {
+    let shader_wanted = wet_wanted || wind_wanted;
+    if (wanted && !installed()) || (shader_wanted && SHADER_HOOKS.lock().is_empty()) {
         let now = Instant::now();
         let mut last = LAST_INSTALL.lock();
         if last.is_none_or(|previous| now.duration_since(previous) >= INSTALL_RETRY) {
@@ -373,7 +493,7 @@ pub fn on_frame(state: &GameState) {
             if wanted && !installed() {
                 install();
             }
-            if wet_wanted {
+            if shader_wanted {
                 install_shader_hook();
             }
         }
@@ -399,6 +519,7 @@ pub fn on_frame(state: &GameState) {
     let mut guard = state_lock().lock();
 
     if manager != guard.last_manager {
+        SHADER_MAPS.lock().clear();
         guard.effect = INVALID_EFFECT;
         guard.active_mode = None;
         guard.last_manager = manager;
@@ -463,8 +584,8 @@ pub fn on_frame(state: &GameState) {
     let rgb = Vec3::new(color[0] as f32, color[1] as f32, color[2] as f32);
     unsafe {
         if let Some(tf) = api.transform {
-            let quat = if mode != 2 && wind.abs() > 0.01 {
-                wind_tilt_quaternion(wind, guard.started_at.elapsed().as_secs_f32())
+            let quat = if mode != 2 && wind_clamped.abs() > 0.01 {
+                wind_tilt_quaternion(wind_clamped, guard.started_at.elapsed().as_secs_f32())
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             };
@@ -477,6 +598,25 @@ pub fn on_frame(state: &GameState) {
             (api.control_point)(manager, guard.effect, 0, &origin, 0);
         }
         (api.control_point)(manager, guard.effect, 1, &rgb, 0);
+        let density = if particle_density.is_finite() {
+            particle_density.clamp(0.0, MAX_WEATHER_DENSITY)
+        } else {
+            1000.0
+        };
+        let speed = if particle_speed.is_finite() {
+            particle_speed.clamp(0.1, MAX_WEATHER_SPEED)
+        } else {
+            1.0
+        };
+        (api.control_point)(manager, guard.effect, 2, &Vec3::new(density, 0.0, 0.0), 0);
+        (api.control_point)(manager, guard.effect, 3, &Vec3::new(speed, speed, speed), 0);
+        (api.control_point)(
+            manager,
+            guard.effect,
+            4,
+            &Vec3::new(speed * speed, speed * speed, speed * speed),
+            0,
+        );
     }
     let resource_bit = match mode {
         1 => 2,
@@ -498,9 +638,18 @@ pub fn on_frame(state: &GameState) {
     }
 }
 
-pub fn shutdown() {
+pub fn request_shutdown() {
+    STOPPING.store(true, Ordering::Release);
     ACTIVE_3D.store(false, Ordering::SeqCst);
     RAIN_WETNESS.store(false, Ordering::SeqCst);
+    WIND_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// Client-thread only: destroy native effects and restore observed shader values.
+pub fn shutdown() {
+    request_shutdown();
+    sync_shader_epoch();
+    restore_shader_state();
     if let Some(api) = API.get().and_then(Option::as_ref) {
         let manager = unsafe { memory::read_ptr_unchecked(api.manager_global).unwrap_or(0) };
         let mut guard = state_lock().lock();
@@ -536,7 +685,7 @@ pub(crate) fn manager_token() -> usize {
         .unwrap_or(0)
 }
 
-pub(crate) fn lightning_beam(from: Vec3, to: Vec3, color: Vec3, life: f32) -> Option<u32> {
+pub(crate) fn lightning_beam(from: Vec3, to: Vec3, color: Vec3, width: f32) -> Option<u32> {
     let api = API.get().and_then(Option::as_ref)?;
     let manager = manager_token();
     if manager == 0 || !is_active() {
@@ -569,9 +718,17 @@ pub(crate) fn lightning_beam(from: Vec3, to: Vec3, color: Vec3, life: f32) -> Op
             return None;
         }
         (api.control_point)(manager, effect, 0, &from, 0);
+        if let Some(transform) = api.transform {
+            let packed = PackedTransform {
+                position: [from.x, from.y, from.z, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            };
+            transform(manager, effect, 0, &packed, 0);
+        }
         (api.control_point)(manager, effect, 1, &to, 0);
         (api.control_point)(manager, effect, 2, &color, 0);
-        (api.control_point)(manager, effect, 3, &Vec3::new(life, 0.0, 0.0), 0);
+        // The resource maps CP3.x to radius (field 1), not lifetime.
+        (api.control_point)(manager, effect, 3, &Vec3::new(width, 0.0, 0.0), 0);
         Some(effect)
     }
 }
@@ -590,12 +747,17 @@ pub(crate) fn destroy_lightning(effect: u32) {
 
 fn embedded_resource(name: &str) -> Option<(u32, &'static [u8])> {
     let (_, filename) = name.rsplit_once("particles/embedded/")?;
-    match filename.trim_end_matches('\0') {
-        "snow.vpcf" | "snow.vpcf_c" => Some((1, SNOW_VPCF)),
-        "rain.vpcf" | "rain.vpcf_c" => Some((2, RAIN_VPCF)),
-        "stars.vpcf" | "stars.vpcf_c" => Some((4, STARS_VPCF)),
-        "tracer.vpcf" | "tracer.vpcf_c" => Some((8, LIGHTNING_TRACER_VPCF)),
-        _ => None,
+    let filename = filename.trim_end_matches('\0');
+    if matches!(filename, "snow.vpcf" | "snow.vpcf_c") {
+        Some((1, SNOW_VPCF))
+    } else if matches!(filename, "rain.vpcf" | "rain.vpcf_c") {
+        Some((2, RAIN_VPCF))
+    } else if matches!(filename, "stars.vpcf" | "stars.vpcf_c") {
+        Some((4, STARS_VPCF))
+    } else if matches!(filename, "tracer.vpcf" | "tracer.vpcf_c") {
+        Some((8, LIGHTNING_TRACER_VPCF))
+    } else {
+        None
     }
 }
 #[cfg(test)]
@@ -608,7 +770,7 @@ fn wind_tilt_quaternion(wind: f32, t: f32) -> [f32; 4] {
     let tilt = (mag * 45.0).to_radians();
     let heading = (t * 0.25).sin() * 0.35;
     let half = tilt * 0.5;
-    let s = half.sin();
+    let s = half.sin() * wind.signum();
     [heading.sin() * s, -heading.cos() * s, 0.0, half.cos()]
 }
 
@@ -651,7 +813,11 @@ unsafe extern "system" fn hk_service_read(request: usize) -> usize {
             from.to_ascii_lowercase()
         };
     }
-    let Ok(name) = std::str::from_utf8(&name_buf[..length]) else {
+    let nul = name_buf[..length]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(length);
+    let Ok(name) = std::str::from_utf8(&name_buf[..nul]) else {
         return call(request);
     };
     let Some((resource_bit, blob)) = embedded_resource(name) else {
@@ -687,6 +853,7 @@ mod tests {
     use super::*;
     static WEATHER_TEST_LOCK: Mutex<()> = Mutex::new(());
     static OBSERVED_SHADER: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+    static OBSERVED_CALLS: Mutex<Vec<(u32, [f32; 4])>> = Mutex::new(Vec::new());
 
     unsafe extern "system" fn shader_original(
         map: usize,
@@ -694,31 +861,45 @@ mod tests {
         value: *mut [f32; 4],
     ) -> usize {
         *OBSERVED_SHADER.lock() = std::ptr::read_unaligned(value);
+        OBSERVED_CALLS
+            .lock()
+            .push((hash, std::ptr::read_unaligned(value)));
         map ^ hash as usize
     }
 
     #[test]
     fn wetness_callback_overrides_rain_and_forwards_unrelated_values() {
         let _serial = WEATHER_TEST_LOCK.lock();
+        OBSERVED_CALLS.lock().clear();
+        SHADER_MAPS.lock().clear();
         let original =
             SHADER_ORIGINAL.swap(shader_original as *const () as usize, Ordering::AcqRel);
         RAIN_DENSITY_BITS.store(2.5f32.to_bits(), Ordering::Relaxed);
         RAIN_SPEED_BITS.store(1.25f32.to_bits(), Ordering::Relaxed);
         RAIN_TIME_BITS.store(12.0f32.to_bits(), Ordering::Relaxed);
         RAIN_WETNESS.store(true, Ordering::Release);
+        let mut map_store = [0u8; 16];
+        let map = map_store.as_mut_ptr() as usize;
         let mut input = [9.0f32; 4];
         unsafe {
             assert_eq!(
-                hk_set_shader_param(123, shader_hash::RAIN_WETNESS, &mut input),
-                123 ^ shader_hash::RAIN_WETNESS as usize
+                hk_set_shader_param(map, shader_hash::RAIN_WETNESS, &mut input),
+                map ^ shader_hash::RAIN_WETNESS as usize
             );
             assert_eq!(*OBSERVED_SHADER.lock(), [2.5; 4]);
-            hk_set_shader_param(123, shader_hash::RAIN_TIMER, &mut input);
+            hk_set_shader_param(map, shader_hash::RAIN_TIMER, &mut input);
             assert_eq!(*OBSERVED_SHADER.lock(), [15.0; 4]);
-            hk_set_shader_param(123, 0x12345678, &mut input);
+            hk_set_shader_param(map, 0x12345678, &mut input);
+            assert!(OBSERVED_CALLS.lock().contains(&(0x12345678, input)));
+            assert_eq!(SHADER_MAPS.lock().len(), 1);
             assert_eq!(*OBSERVED_SHADER.lock(), input);
             RAIN_WETNESS.store(false, Ordering::Release);
-            hk_set_shader_param(123, shader_hash::RAIN_WETNESS, &mut input);
+            restore_shader_state();
+            hk_set_shader_param(map, shader_hash::RAIN_WETNESS, &mut input);
+            assert!(OBSERVED_CALLS
+                .lock()
+                .contains(&(shader_hash::RAIN_WETNESS, input)));
+            assert!(SHADER_MAPS.lock().is_empty());
             assert_eq!(*OBSERVED_SHADER.lock(), input);
         }
         SHADER_ORIGINAL.store(original, Ordering::Release);
@@ -776,6 +957,8 @@ mod tests {
     #[test]
     fn wind_tilt_quaternion_is_unit_length() {
         let q = wind_tilt_quaternion(1.0, 2.5);
+        let reverse = wind_tilt_quaternion(-1.0, 2.5);
+        assert_eq!(reverse, [-q[0], -q[1], 0.0, q[3]]);
         let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
         assert!((len_sq - 1.0).abs() < 1e-5, "non-unit quaternion: {len_sq}");
     }

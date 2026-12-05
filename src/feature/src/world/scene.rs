@@ -765,8 +765,8 @@ unsafe extern "system" fn hk_setup_fog(a1: usize, a2: usize) -> usize {
 struct FogVector([f32; 4]);
 
 const FIRE_DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-const FIRE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-const FIRE_DISCOVERY_BATCH: usize = 16;
+const FIRE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
+const FIRE_DISCOVERY_BATCH: usize = 24;
 const ENTITY_IDENTITY_OFFSET: usize = 0x10;
 #[derive(Default)]
 struct FireCache {
@@ -775,14 +775,50 @@ struct FireCache {
     candidates: Vec<usize>,
     cursor: usize,
     entities: Vec<(usize, usize)>,
-    points: Vec<Vec3>,
+    groups: Vec<Vec<Vec3>>,
 }
 static FIRE_CACHE: OnceLock<Mutex<FireCache>> = OnceLock::new();
+
+fn convex_hull_2d(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut pts = pts.to_vec();
+    if pts.len() < 3 {
+        return pts;
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    let mut lower = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
 /// Entity discovery is bounded per frame; drawing only projects cached points.
 pub fn draw_world_overlay(dl: &mut DrawList, state: &GameState) {
-    let (enabled, color) = {
-        let settings = state.settings();
-        (settings.visual.fire_area, settings.visual.fire_area_color)
+    let Some((enabled, color)) = state
+        .try_settings()
+        .map(|s| (s.visual.fire_area, s.visual.fire_area_color))
+    else {
+        return;
     };
     let snapshot = state.snapshot();
     if !enabled || !snapshot.valid {
@@ -811,15 +847,12 @@ pub fn draw_world_overlay(dl: &mut DrawList, state: &GameState) {
     for index in cache.cursor..end {
         let entity = cache.candidates[index];
         unsafe {
-            let Some(identity) = memory::read_ptr(entity + ENTITY_IDENTITY_OFFSET) else {
+            let Some(identity) = memory::read_ptr_unchecked(entity + ENTITY_IDENTITY_OFFSET) else {
                 continue;
             };
-            let Some(name) = memory::read_ptr(identity + ENTITY_DESIGNER_NAME) else {
+            let Some(name) = memory::read_ptr_unchecked(identity + ENTITY_DESIGNER_NAME) else {
                 continue;
             };
-            if !memory::validate_range(name, 32) {
-                continue;
-            }
             let name = memory::read_cstr_unchecked(name, 32).unwrap_or_default();
             if (name == "inferno" || name == "C_Inferno")
                 && !cache.entities.contains(&(entity, identity))
@@ -833,67 +866,88 @@ pub fn draw_world_overlay(dl: &mut DrawList, state: &GameState) {
         .refreshed_at
         .is_none_or(|last| now.duration_since(last) >= FIRE_REFRESH_INTERVAL)
     {
-        let mut points = Vec::new();
+        let pos_off =
+            crate::combat::weapon::field("C_Inferno", "m_firePositions").unwrap_or(INFERNO_FIRE_POSITIONS);
+        let burn_off = crate::combat::weapon::field("C_Inferno", "m_bFireIsBurning");
+        let count_off =
+            crate::combat::weapon::field("C_Inferno", "m_fireCount").unwrap_or(INFERNO_FIRE_COUNT);
+        let life_off =
+            crate::combat::weapon::field("C_Inferno", "m_nFireLifetime").unwrap_or(INFERNO_LIFETIME);
+        let max_off = pos_off
+            .max(count_off + 4)
+            .max(life_off + 4)
+            .max(burn_off.map_or(0, |o| o + INFERNO_MAX_FIRES));
+        let mut groups = Vec::new();
         cache.entities.retain(|&(entity, identity)| unsafe {
             if memory::read_ptr(entity + ENTITY_IDENTITY_OFFSET) != Some(identity)
-                || !memory::validate_range(entity, INFERNO_LIFETIME + 4)
+                || !memory::validate_range(entity, max_off)
             {
                 return false;
             }
-            let count = memory::read_unchecked::<i32>(entity + INFERNO_FIRE_COUNT).unwrap_or(0);
-            if count <= 0 || count as usize > INFERNO_MAX_FIRES {
+            let count = memory::read_unchecked::<i32>(entity + count_off).unwrap_or(-1);
+            if count < 0 || count as usize > INFERNO_MAX_FIRES {
                 return false;
             }
-            let start = entity + INFERNO_FIRE_POSITIONS;
+            if count == 0 {
+                return true;
+            }
+            let start = entity + pos_off;
             if !memory::validate_range(start, count as usize * std::mem::size_of::<Vec3>()) {
                 return false;
             }
+            let mut group = Vec::with_capacity(count as usize);
             for index in 0..count as usize {
+                if let Some(burn) = burn_off {
+                    if memory::read_unchecked::<u8>(entity + burn + index).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                }
                 if let Some(point) =
                     memory::read_unchecked::<Vec3>(start + index * std::mem::size_of::<Vec3>())
                 {
                     if point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
-                        points.push(point);
+                        group.push(point);
                     }
                 }
             }
+            if !group.is_empty() {
+                groups.push(group);
+            }
             true
         });
-        cache.points = points;
+        cache.groups = groups;
         cache.refreshed_at = Some(now);
     }
-    for &point in &cache.points {
-        let Some(screen) = w2s(
-            &snapshot.view_matrix,
-            point,
-            snapshot.screen_w,
-            snapshot.screen_h,
-        ) else {
-            continue;
-        };
-        if screen.x < 0.0
-            || screen.y < 0.0
-            || screen.x > snapshot.screen_w
-            || screen.y > snapshot.screen_h
-        {
-            continue;
+    let fill = [color[0], color[1], color[2], (color[3] / 3).max(24)];
+    for group in &cache.groups {
+        let mut projected = Vec::with_capacity(group.len());
+        for &point in group {
+            let Some(screen) = w2s(
+                &snapshot.view_matrix,
+                point,
+                snapshot.screen_w,
+                snapshot.screen_h,
+            ) else {
+                continue;
+            };
+            if screen.x.is_finite() && screen.y.is_finite() {
+                projected.push((screen.x, screen.y));
+            }
         }
-        dl.circle_filled(screen.x, screen.y, 5.0, color);
-        dl.line(
-            screen.x - 7.0,
-            screen.y,
-            screen.x + 7.0,
-            screen.y,
-            1.0,
-            color,
-        );
-        dl.line(
-            screen.x,
-            screen.y - 7.0,
-            screen.x,
-            screen.y + 7.0,
-            1.0,
-            color,
-        );
+        if projected.len() >= 3 {
+            let hull = convex_hull_2d(&projected);
+            if hull.len() >= 3 {
+                dl.convex_poly(&hull, fill);
+                let mut closed = hull;
+                closed.push(closed[0]);
+                dl.polyline(&closed, 1.5, color);
+                continue;
+            }
+        }
+        for &(x, y) in &projected {
+            if x >= 0.0 && y >= 0.0 && x <= snapshot.screen_w && y <= snapshot.screen_h {
+                dl.circle_filled(x, y, 4.0, color);
+            }
+        }
     }
 }

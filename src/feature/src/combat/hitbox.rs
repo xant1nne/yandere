@@ -1,14 +1,26 @@
 // Config block: индексы костей и hitbox-групп фиксируются в config::offsets после дампа.
-use yandere_core::{bone::BoneArray, math::Vec3};
+use yandere_core::{
+    bone::{ids, BoneArray},
+    math::Vec3,
+};
 
-pub const HEAD: usize = 6;
-pub const CHEST: usize = 4;
-pub const STOMACH: usize = 3;
-pub const ARMS: usize = 9;
-pub const LEGS: usize = 14;
-pub const FEET: usize = 16;
+pub const HEAD: usize = ids::HEAD;
+pub const CHEST: usize = ids::SPINE_2;
+pub const STOMACH: usize = ids::SPINE_1;
+pub const ARMS: usize = ids::LEFT_ELBOW;
+pub const LEGS: usize = ids::LEFT_KNEE;
+pub const FEET: usize = ids::LEFT_FOOT;
 
-pub const ALL: [usize; 6] = [HEAD, CHEST, STOMACH, ARMS, LEGS, FEET];
+const GROUP_BONES: [&[usize]; 6] = [
+    &[HEAD],
+    &[CHEST],
+    &[STOMACH],
+    &[ARMS, ids::RIGHT_ELBOW],
+    &[ids::LEFT_HIP, ids::RIGHT_HIP, LEGS, ids::RIGHT_KNEE],
+    &[FEET, ids::RIGHT_FOOT],
+];
+const MAX_HIT_POINTS: usize = 11;
+const REQUIRED_BONE_COUNT: usize = ids::RIGHT_FOOT + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HitPoint {
@@ -19,13 +31,14 @@ pub struct HitPoint {
 /// Keep hitgroup identity even when an earlier selected bone cannot be read.
 pub fn extract(pawn: usize, selected: &[bool; 6]) -> Vec<HitPoint> {
     let out = Vec::new();
-    if pawn == 0 {
+    if pawn == 0 || !selected.iter().any(|&enabled| enabled) {
         return out;
     }
     let Some(bones) = (unsafe { BoneArray::from_pawn(pawn) }) else {
         return out;
     };
-    selected_points(selected, |bone| unsafe { bones.position(bone) })
+    let positions = unsafe { bones.read_positions::<REQUIRED_BONE_COUNT>() };
+    selected_points(selected, |bone| positions.get(bone).copied().flatten())
 }
 
 fn selected_points(
@@ -41,16 +54,18 @@ fn selected_points(
         HitGroup::Leg,
         HitGroup::Leg,
     ];
-    let mut out = Vec::with_capacity(6);
-    for (index, bone) in ALL.iter().enumerate() {
+    let mut out = Vec::with_capacity(MAX_HIT_POINTS);
+    for (index, bones) in GROUP_BONES.iter().enumerate() {
         if !selected[index] {
             continue;
         }
-        if let Some(point) = read(*bone).filter(|p| super::math::finite(*p)) {
-            out.push(HitPoint {
-                position: point,
-                group: GROUPS[index],
-            });
+        for &bone in *bones {
+            if let Some(point) = read(bone).filter(|p| super::math::finite(*p)) {
+                out.push(HitPoint {
+                    position: point,
+                    group: GROUPS[index],
+                });
+            }
         }
     }
     out
@@ -59,6 +74,24 @@ fn selected_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn head_and_limb_groups_follow_the_shared_skeleton_and_include_both_sides() {
+        assert_eq!(HEAD, ids::HEAD);
+        assert_ne!(HEAD, ids::NECK);
+        let points = selected_points(&[false, false, false, true, true, true], |bone| {
+            Some(Vec3::new(bone as f32, 0.0, 0.0))
+        });
+        assert_eq!(points.len(), 8);
+        assert!(points
+            .iter()
+            .any(|p| p.position.x == ids::RIGHT_ELBOW as f32
+                && matches!(p.group, super::super::math::HitGroup::Arm)));
+        assert!(points.iter().any(|p| p.position.x == ids::RIGHT_KNEE as f32
+            && matches!(p.group, super::super::math::HitGroup::Leg)));
+        assert!(points
+            .iter()
+            .any(|p| p.position.x == ids::RIGHT_FOOT as f32));
+    }
     #[test]
     fn missing_head_does_not_turn_chest_damage_into_head_damage() {
         let selected = [true, true, false, false, false, false];
