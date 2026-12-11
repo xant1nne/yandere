@@ -1,0 +1,16 @@
+[package]
+name = "yandere_render"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+yandere_config = { workspace = true }
+yandere_core = { workspace = true }
+yandere_resources = { workspace = true }
+gltf = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+windows = { workspace = true }

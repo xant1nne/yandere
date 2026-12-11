@@ -1,0 +1,148 @@
+// Config: precipitation on the left, rain lighting/audio on the right.
+// No game offsets; controls map directly to AmbienceSettings.
+use crate::{
+    ui::{Style, Ui},
+    DrawList,
+};
+use yandere_config::settings::AmbienceSettings;
+const GAP: f32 = 12.0;
+const TYPES: [&str; 3] = ["Snow", "Rain", "Stars"];
+
+pub(super) fn draw(
+    ui: &mut Ui,
+    dl: &mut DrawList,
+    a: &mut AmbienceSettings,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: &Style,
+) {
+    let col = (w - GAP) * 0.5;
+    ui.child(dl, x, y, col, h, true, s, |ui, dl| {
+        ui.heading(dl, "Precipitation", s);
+        ui.checkbox(dl, "Enable weather", &mut a.weather_on, s);
+        ui.combo(dl, "Weather type", &mut a.weather, &TYPES, s);
+        ui.color_picker(dl, "Particle color", &mut a.weather_color, s);
+        ui.slider_f32(
+            dl,
+            "Density",
+            &mut a.weather_density,
+            0.0,
+            10000.0,
+            0,
+            " /s",
+            s,
+        );
+        ui.slider_f32(dl, "Fall speed", &mut a.weather_speed, 0.1, 4.0, 2, "x", s);
+        ui.slider_f32(
+            dl,
+            "Wind direction / strength",
+            &mut a.weather_wind,
+            -2.0,
+            2.0,
+            2,
+            "",
+            s,
+        );
+        if a.weather == 1 {
+            ui.separator(dl, s);
+            ui.heading(dl, "Wet surfaces", s);
+            ui.checkbox(dl, "Enable wet surfaces", &mut a.wet_world, s);
+            if a.wet_world {
+                ui.slider_f32(dl, "Wetness", &mut a.wet_world_density, 0.0, 4.0, 2, "", s);
+                ui.slider_f32(
+                    dl,
+                    "Ripple speed",
+                    &mut a.wet_world_speed,
+                    0.0,
+                    4.0,
+                    2,
+                    "",
+                    s,
+                );
+            }
+        }
+    });
+    ui.child(dl, x + col + GAP, y, col, h, true, s, |ui, dl| {
+        ui.heading(dl, "Thunderstorm", s);
+        if a.weather != 1 {
+            ui.text(
+                dl,
+                "Select Rain to configure thunderstorms.",
+                s.text_dim,
+                0.85,
+            );
+            return;
+        }
+        ui.checkbox(dl, "Enable lightning", &mut a.rain_lightning, s);
+        ui.color_picker(dl, "Bolt color", &mut a.rain_lightning_color, s);
+        ui.slider_f32(
+            dl,
+            "Interval",
+            &mut a.rain_lightning_interval,
+            1.0,
+            60.0,
+            1,
+            " s",
+            s,
+        );
+        ui.slider_f32(
+            dl,
+            "Duration",
+            &mut a.rain_lightning_duration,
+            0.15,
+            0.8,
+            2,
+            " s",
+            s,
+        );
+        ui.slider_f32(
+            dl,
+            "Width",
+            &mut a.rain_lightning_width,
+            0.25,
+            8.0,
+            2,
+            "",
+            s,
+        );
+        ui.slider_f32(
+            dl,
+            "Height",
+            &mut a.rain_lightning_height,
+            300.0,
+            4000.0,
+            0,
+            "",
+            s,
+        );
+        ui.slider_f32(
+            dl,
+            "Distance",
+            &mut a.rain_lightning_distance,
+            250.0,
+            3000.0,
+            0,
+            "",
+            s,
+        );
+        ui.slider_i32(dl, "Branches", &mut a.rain_lightning_branches, 0, 5, "", s);
+        ui.separator(dl, s);
+        ui.heading(dl, "Light & sound", s);
+        ui.checkbox(dl, "Sky flash", &mut a.rain_lightning_flash, s);
+        ui.checkbox(dl, "Thunder sound", &mut a.rain_lightning_sound, s);
+        if a.rain_lightning_sound {
+            ui.slider_f32(
+                dl,
+                "Thunder volume",
+                &mut a.rain_lightning_volume,
+                0.0,
+                1.0,
+                2,
+                "",
+                s,
+            );
+        }
+    });
+}

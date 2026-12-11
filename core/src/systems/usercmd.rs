@@ -1,0 +1,3461 @@
+// Config block: CMD_*/BASE_*/PB_*/HISTORY_* — из config::offsets (build 14201: include/engine/*.h).
+// Запись сюда делает только feature-слой и только под MutationGuard.
+use crate::math::{QAngle, Vec3};
+use crate::{memory, modules};
+#[path = "usercmd_crc.rs"]
+mod crc;
+#[path = "usercmd_directional.rs"]
+mod directional;
+pub use crc::initialize as initialize_crc;
+pub use directional::digital_movement_axes;
+use yandere_config::offsets::*;
+
+pub const IN_ATTACK: u64 = 1 << 0;
+// SDK engine/cusercmd.h and native 9447B0: 150 commands of 0x98 bytes.
+const GET_COMMAND_MANAGER_RVA: usize = 0x944840;
+const SIG_GET_CURRENT_COMMAND: &str = "40 53 48 83 EC 20 8B DA E8 ? ? ? ? 4C 8B C0";
+static CURRENT_COMMAND_GETTER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+const COMMAND_RING_COUNT: usize = 150;
+const COMMAND_RING_STRIDE: usize = 0x98;
+const COMMAND_RING_SEQUENCE: usize = COMMAND_RING_COUNT * COMMAND_RING_STRIDE;
+// SDK CCSGOInputHistoryEntryPB::player_tick_count (has-bit 0x800).
+const HISTORY_PLAYER_TICK_COUNT: usize = 0x68;
+const HISTORY_BITS_PLAYER_TICK: u32 = 0x800;
+// amphs utilities/proto/proto.hpp: raw message + impl(0x10) + shoot_position(0x30).
+const HISTORY_SHOOT_POSITION: usize = 0x40;
+const HISTORY_BITS_SHOOT_POSITION: u32 = 0x20;
+pub const IN_JUMP: u64 = 1 << 1;
+pub const IN_DUCK: u64 = 1 << 2;
+pub const IN_FORWARD: u64 = 1 << 3;
+pub const IN_BACK: u64 = 1 << 4;
+pub const IN_USE: u64 = 1 << 5;
+pub const IN_LEFT: u64 = 1 << 7;
+pub const IN_RIGHT: u64 = 1 << 8;
+pub const IN_MOVELEFT: u64 = 1 << 9;
+pub const IN_MOVERIGHT: u64 = 1 << 10;
+pub const IN_ATTACK2: u64 = 1 << 11;
+pub const IN_RELOAD: u64 = 1 << 13;
+
+pub const BASE_BITS_BUTTON_PB: u32 = 0x2;
+pub const BASE_BITS_VIEW_ANGLES: u32 = 0x4;
+pub const BASE_BITS_FORWARD_MOVE: u32 = 0x40;
+pub const BASE_BITS_SIDE_MOVE: u32 = 0x80;
+pub const BASE_BITS_UP_MOVE: u32 = 0x100;
+pub const BASE_BITS_MOUSE_DX: u32 = 0x1000;
+pub const BASE_BITS_MOUSE_DY: u32 = 0x2000;
+
+pub const HISTORY_BITS_VIEW_ANGLES: u32 = 0x1;
+
+pub const FL_ONGROUND: u32 = 1;
+
+const MAX_HISTORY_ENTRIES: i32 = 64;
+const MOVEMENT_DIRECTION_MASK: u64 = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
+const MOVEMENT_EPSILON: f32 = 0.0001;
+const SUBTICK_BUTTON_BITS: u32 = 0x7;
+const SUBTICK_ANALOG_BITS: u32 = 0x18;
+const LAST_SUBTICK_WHEN: f32 = f32::from_bits(1.0f32.to_bits() - 1);
+fn movement_buttons(original: u64, forward: f32, side: f32) -> u64 {
+    let mut buttons = original & !MOVEMENT_DIRECTION_MASK;
+    if forward > MOVEMENT_EPSILON {
+        buttons |= IN_FORWARD;
+    } else if forward < -MOVEMENT_EPSILON {
+        buttons |= IN_BACK;
+    }
+    if side > MOVEMENT_EPSILON {
+        buttons |= IN_MOVELEFT;
+    } else if side < -MOVEMENT_EPSILON {
+        buttons |= IN_MOVERIGHT;
+    }
+    buttons
+}
+const MAX_SUBTICK_STEPS: i32 = 32;
+// Engine validates <= 32 subtick moves per usercmd (ProcessUsercmds in client.dll);
+// exceeding 32 drops the entire list. 28 leaves headroom for bhop/jumpbug/trigger.
+pub const MAX_MOVEMENT_TRAJECTORY_STEPS: usize = 28;
+/// has-bits, button, pressed, time, analog forward/left deltas, movement yaw delta.
+pub type MovementEvent = (u32, u64, bool, f32, f32, f32, f32);
+static SUBTICK_FUNCTIONS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+type AllocateSubtickFn = unsafe extern "system" fn(usize) -> usize;
+type AppendSubtickFn = unsafe extern "system" fn(usize, usize) -> usize;
+
+unsafe fn allocate_subtick(
+    field: usize,
+    allocate: AllocateSubtickFn,
+    append: AppendSubtickFn,
+) -> Option<usize> {
+    // Arena == 0 is a valid, heap-owned protobuf repeated field.
+    let arena = read_command::<usize>(field)?;
+    let step = allocate(arena);
+    if step == 0 {
+        return None;
+    }
+    let result = append(field, step);
+    memory::is_plausible_ptr(result).then_some(result)
+}
+
+/// Resolve once during initialization, not on the first edge-jump tick.
+pub fn initialize_subtick() -> bool {
+    use yandere_config::signatures::{SIG_REPEATED_PUSH, SIG_SUBTICK_ALLOC_SITE};
+    if crate::modules::build_supported() != Some(true) {
+        return false;
+    }
+    SUBTICK_FUNCTIONS
+        .get_or_init(|| {
+            let site = crate::pattern::scan_module("client.dll", SIG_SUBTICK_ALLOC_SITE)?;
+            let rel = unsafe { memory::read::<i32>(site + 4)? };
+            let alloc = (site + 8).wrapping_add_signed(rel as isize);
+            Some((
+                alloc,
+                crate::pattern::scan_module("client.dll", SIG_REPEATED_PUSH)?,
+            ))
+        })
+        .is_some()
+}
+
+unsafe fn guarded_write<T: Copy>(address: usize, value: T) -> bool {
+    crate::mutation::acquire().is_some_and(|guard| guard.write(address, value))
+}
+
+/// Protobuf has-bits live at +0x10. +0x14 is a cached BYTE SIZE, not a bitmask.
+#[inline]
+fn set_bits(pb: usize, bits: u32) {
+    unsafe {
+        let has = read_command::<u32>(pb + PB_HAS_BITS).unwrap_or(0);
+        guarded_write(pb + PB_HAS_BITS, has | bits);
+    }
+}
+
+// Command pointers have been obtained from the live engine callback by from_raw.
+// Child protobuf objects/arrays are engine-owned for this command's lifetime;
+// querying the virtual-memory map for every field/subtick stalls the game thread.
+unsafe fn read_command<T: Copy>(address: usize) -> Option<T> {
+    let end = address.checked_add(std::mem::size_of::<T>())?;
+    if !memory::is_plausible_ptr(address) || !memory::is_plausible_ptr(end) {
+        return None;
+    }
+    // Only live engine-owned command messages enter this private helper.
+    // General entity/global reads keep the guarded OS-copy backend.
+    Some(std::ptr::read_unaligned(address as *const T))
+}
+
+unsafe fn read_command_ptr(address: usize) -> Option<usize> {
+    let pointer = read_command::<usize>(address)?;
+    memory::is_plausible_ptr(pointer).then_some(pointer)
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserCmd {
+    address: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct NativeMovement {
+    forward: f32,
+    side: f32,
+    analog_signature: u64,
+}
+
+#[cfg(test)]
+mod movement_record_tests {
+    use super::*;
+    #[test]
+    fn native_movement_and_action_edges_are_not_rewritten_by_pass_through() {
+        let mut command = [0u8; 0x98];
+        let mut base = [0u8; 0x100];
+        let mut step = [0u8; SUBTICK_MESSAGE_SIZE];
+        let rep = [1usize, step.as_ptr() as usize];
+        unsafe {
+            let address = command.as_mut_ptr() as usize;
+            let b = base.as_mut_ptr() as usize;
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_FORWARD_MOVE, 1.0f32);
+            memory::write(b + BASE_SIDE_MOVE, -0.5f32);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_REP, rep.as_ptr() as usize);
+            let event = step.as_mut_ptr() as usize;
+            memory::write(event + PB_HAS_BITS, 7u32);
+            memory::write(event + SUBTICK_BUTTON, IN_ATTACK);
+            memory::write(event + SUBTICK_PRESSED, true);
+            memory::write(event + SUBTICK_WHEN, 0.25f32);
+            let cmd = UserCmd::from_raw(address).unwrap();
+            let native = cmd.capture_native_movement().unwrap();
+            // A button producer changes the action, not the analog owner.
+            memory::write(event + SUBTICK_BUTTON, IN_JUMP);
+            let before_base = base;
+            let before_step = step;
+            assert!(cmd.publish_movement(native, None));
+            assert_eq!(base, before_base);
+            assert_eq!(step, before_step);
+            assert_eq!(cmd.forward_move(), 1.0);
+            assert_eq!(cmd.side_move(), -0.5);
+            assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.25, true)]);
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_COUNT,
+                MAX_SUBTICK_STEPS + 1,
+            );
+            assert!(cmd.capture_native_movement().is_none());
+        }
+    }
+    #[test]
+    fn recording_retains_analog_and_yaw_subticks_but_excludes_attack() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u8; 0x98];
+        let mut base = [0u8; 0x100];
+        let mut step = [0u8; SUBTICK_MESSAGE_SIZE];
+        let rep = [1usize, step.as_ptr() as usize];
+        unsafe {
+            let put = |at: *mut u8, offset: usize, bytes: &[u8]| {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(offset), bytes.len());
+            };
+            put(
+                command.as_mut_ptr(),
+                CMD_BASE_CMD,
+                &(base.as_ptr() as usize).to_ne_bytes(),
+            );
+            put(
+                base.as_mut_ptr(),
+                BASE_SUBTICK_FIELD + REPEATED_COUNT,
+                &1i32.to_ne_bytes(),
+            );
+            put(
+                base.as_mut_ptr(),
+                BASE_SUBTICK_FIELD + REPEATED_REP,
+                &(rep.as_ptr() as usize).to_ne_bytes(),
+            );
+            put(step.as_mut_ptr(), PB_HAS_BITS, &0x5fu32.to_ne_bytes());
+            put(
+                step.as_mut_ptr(),
+                SUBTICK_BUTTON,
+                &(IN_JUMP | IN_ATTACK).to_ne_bytes(),
+            );
+            put(step.as_mut_ptr(), SUBTICK_PRESSED, &[1]);
+            put(step.as_mut_ptr(), SUBTICK_WHEN, &0.25f32.to_ne_bytes());
+            put(
+                step.as_mut_ptr(),
+                SUBTICK_ANALOG_FORWARD,
+                &0.5f32.to_ne_bytes(),
+            );
+            put(
+                step.as_mut_ptr(),
+                SUBTICK_ANALOG_LEFT,
+                &(-0.25f32).to_ne_bytes(),
+            );
+            put(step.as_mut_ptr(), SUBTICK_YAW_DELTA, &45.0f32.to_ne_bytes());
+        }
+        let cmd = UserCmd {
+            address: command.as_ptr() as usize,
+        };
+        assert_eq!(
+            cmd.movement_events(IN_JUMP).unwrap(),
+            vec![(0x5f, IN_JUMP, true, 0.25, 0.5, -0.25, 45.0)]
+        );
+    }
+
+    #[test]
+    fn command_type_word_marks_a_subtick_overwrite() {
+        let mut command = [0u8; 0x98];
+        let cmd = UserCmd {
+            address: command.as_ptr() as usize,
+        };
+        assert!(!cmd.is_subtick_overwrite());
+        command[CMD_COMMAND_TYPE..CMD_COMMAND_TYPE + 4].copy_from_slice(&2i32.to_ne_bytes());
+        assert!(cmd.is_subtick_overwrite());
+        command[CMD_COMMAND_TYPE..CMD_COMMAND_TYPE + 4].copy_from_slice(&1i32.to_ne_bytes());
+        assert!(!cmd.is_subtick_overwrite());
+    }
+}
+
+impl UserCmd {
+    pub fn movement_events(self, mask: u64) -> Option<Vec<MovementEvent>> {
+        unsafe {
+            let field = self.base().checked_add(BASE_SUBTICK_FIELD)?;
+            let count = read_command::<i32>(field + REPEATED_COUNT)?;
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return None;
+            }
+            if count == 0 {
+                return Some(Vec::new());
+            }
+            let rep = read_command_ptr(field + REPEATED_REP)?;
+            let mut events = Vec::new();
+            for index in 0..count as usize {
+                let step = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8)?;
+                let flags = read_command::<u32>(step + PB_HAS_BITS)? & 0x5f;
+                let button = if flags & 1 != 0 {
+                    read_command::<u64>(step + SUBTICK_BUTTON)? & mask
+                } else {
+                    0
+                };
+                if button == 0 && flags & 0x58 == 0 {
+                    continue;
+                }
+                events.push((
+                    flags,
+                    button,
+                    flags & 2 != 0 && read_command::<u8>(step + SUBTICK_PRESSED)? != 0,
+                    read_command::<f32>(step + SUBTICK_WHEN)?,
+                    if flags & 8 != 0 {
+                        read_command::<f32>(step + SUBTICK_ANALOG_FORWARD)?
+                    } else {
+                        0.0
+                    },
+                    if flags & 16 != 0 {
+                        read_command::<f32>(step + SUBTICK_ANALOG_LEFT)?
+                    } else {
+                        0.0
+                    },
+                    if flags & 64 != 0 {
+                        read_command::<f32>(step + SUBTICK_YAW_DELTA)?
+                    } else {
+                        0.0
+                    },
+                ));
+            }
+            Some(events)
+        }
+    }
+
+    /// Replace movement-owned input; retain attack/use/reload and pitch events.
+    pub fn replace_movement_events(self, events: &[MovementEvent], mask: u64) -> bool {
+        if events.len() > MAX_SUBTICK_STEPS as usize
+            || events.iter().any(|e| {
+                e.0 & !0x5f != 0
+                    || e.1 & !mask != 0
+                    || ![e.3, e.4, e.5, e.6].iter().all(|v| v.is_finite())
+                    || !(0.0..1.0).contains(&e.3)
+                    || e.4.abs() > 2.0
+                    || e.5.abs() > 2.0
+                    || e.6.abs() > 180.0
+            })
+        {
+            return false;
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
+                return false;
+            };
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            let mut retained = Vec::new();
+            let mut discarded = Vec::new();
+            if count > 0 {
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                for index in 0..count as usize {
+                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                        return false;
+                    };
+                    let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                    let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0) & !mask;
+                    let keep = (flags & !0x58) & if button == 0 { !3 } else { u32::MAX };
+                    if keep & !4 != 0 {
+                        retained.push((step, keep, button));
+                    } else {
+                        discarded.push(step);
+                    }
+                }
+                if retained.len() + events.len() > MAX_SUBTICK_STEPS as usize {
+                    return false;
+                }
+                for (index, &(step, flags, button)) in retained.iter().enumerate() {
+                    if !guard.write(step + PB_HAS_BITS, flags)
+                        || !guard.write(step + PB_CACHED_BITS, 0u32)
+                        || !guard.write(step + SUBTICK_BUTTON, button)
+                        || !guard.write(rep + REPEATED_ELEMENTS + index * 8, step)
+                    {
+                        return false;
+                    }
+                }
+                for (index, &step) in discarded.iter().enumerate() {
+                    if !guard.write(rep + REPEATED_ELEMENTS + (retained.len() + index) * 8, step) {
+                        return false;
+                    }
+                }
+                if !guard.write(field + REPEATED_COUNT, retained.len() as i32) {
+                    return false;
+                }
+            }
+            for &(flags, button, pressed, when, f, s, yaw) in events {
+                let index =
+                    read_command::<i32>(field + REPEATED_COUNT).unwrap_or(MAX_SUBTICK_STEPS);
+                if !self.push_subtick_button(0, when, false) {
+                    return false;
+                }
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                else {
+                    return false;
+                };
+                if !guard.write(step + SUBTICK_BUTTON, button)
+                    || !guard.write(step + SUBTICK_PRESSED, pressed)
+                    || !guard.write(step + SUBTICK_ANALOG_FORWARD, [f, s])
+                    || !guard.write(step + SUBTICK_YAW_DELTA, yaw)
+                    || !guard.write(step + PB_HAS_BITS, flags | 4)
+                    || !guard.write(step + PB_CACHED_BITS, 0u32)
+                {
+                    return false;
+                }
+            }
+        }
+        self.sort_subtick_events(&guard)
+    }
+    /// Read the current manager/sequence. Compare snapshots before and after
+    /// CreateMove with from_new_ring_command; the pre-call slot is not new input.
+    pub fn local_ring_cursor() -> Option<(usize, i32)> {
+        if modules::build_supported() != Some(true) {
+            return None;
+        }
+        let controller = unsafe { crate::pawn::Pawn::local()?.controller()? };
+        let address = modules::module_base("client.dll")? + GET_COMMAND_MANAGER_RVA;
+        if unsafe { memory::read::<[u8; 8]>(address) }
+            != Some([0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x48])
+        {
+            return None;
+        }
+        let get: unsafe extern "system" fn(usize) -> usize =
+            unsafe { std::mem::transmute(address) };
+        let ring = unsafe { get(controller) };
+        let sequence = unsafe { memory::read::<i32>(ring.checked_add(COMMAND_RING_SEQUENCE)?) }?;
+        (sequence > 0).then_some((ring, sequence))
+    }
+
+    /// # Safety
+    /// The cursor must belong to the same live CreateMove callback.
+    pub unsafe fn from_ring_cursor((ring, sequence): (usize, i32)) -> Option<Self> {
+        if sequence <= 0 {
+            return None;
+        }
+        let address =
+            ring.checked_add((sequence as usize % COMMAND_RING_COUNT) * COMMAND_RING_STRIDE)?;
+        if memory::read::<i32>(address + CMD_COMMAND_NUMBER) != Some(sequence) {
+            return None;
+        }
+        Self::from_raw(address)
+    }
+
+    /// Resolve amphs' native controller/sequence accessor before installing hooks.
+    pub fn initialize_current_command() -> bool {
+        CURRENT_COMMAND_GETTER
+            .get_or_init(|| crate::pattern::scan_module("client.dll", SIG_GET_CURRENT_COMMAND))
+            .is_some()
+    }
+
+    /// # Safety
+    /// Call only in the live CreateMove callback for this local controller.
+    pub unsafe fn current_engine_command(sequence: i32) -> Option<Self> {
+        let address = CURRENT_COMMAND_GETTER.get().copied().flatten()?;
+        let controller = crate::pawn::Pawn::local()?.controller()?;
+        let get: unsafe extern "system" fn(usize, i32) -> usize = std::mem::transmute(address);
+        let command = get(controller, sequence);
+        if memory::read::<i32>(command.checked_add(CMD_COMMAND_NUMBER)?) != Some(sequence) {
+            return None;
+        }
+        Self::from_raw(command)
+    }
+
+    /// Resolve only the command constructed by this CreateMove invocation.
+    /// A still-readable preceding command is not an acceptable fallback.
+    pub unsafe fn from_new_ring_command(before: (usize, i32), after: (usize, i32)) -> Option<Self> {
+        if before.0 != after.0 || before.1.checked_add(1) != Some(after.1) {
+            return None;
+        }
+        Self::from_ring_cursor(after)
+    }
+
+    /// Publish bounded analog movement after AA has chosen the wire frame.
+    /// Existing pitch/yaw samples remain outside movement ownership.
+    /// Allocation is completed before existing events are changed; failure rolls back size.
+    pub fn movement_trajectory(self, moves: &[(f32, f32)], initial: (f32, f32)) -> bool {
+        let indexed_attack = unsafe {
+            let flags = read_command::<u32>(self.address + CMD_MESSAGE + PB_HAS_BITS).unwrap_or(0);
+            (flags & 0x20 != 0
+                && read_command::<i32>(self.address + CMD_ATTACK1_HISTORY).is_some_and(|i| i >= 0))
+                || (flags & 0x40 != 0
+                    && read_command::<i32>(self.address + CMD_ATTACK2_HISTORY)
+                        .is_some_and(|i| i >= 0))
+        };
+        if indexed_attack
+            || moves.is_empty()
+            || moves.len() > MAX_MOVEMENT_TRAJECTORY_STEPS
+            || self.buttons() & (IN_ATTACK | IN_ATTACK2) != 0
+            || ![initial.0, initial.1].iter().all(|v| v.is_finite())
+            || moves.iter().any(|(f, s)| {
+                !f.is_finite() || !s.is_finite() || f.abs() > 1.001 || s.abs() > 1.001
+            })
+        {
+            return false;
+        }
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            let extra = moves.len();
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            let old_entries = if count == 0 {
+                Vec::new()
+            } else {
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(entries) = (0..count as usize)
+                    .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + i * 8))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                entries
+            };
+            let mut output = Vec::with_capacity(extra);
+            for &step in &old_entries {
+                let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                    return false;
+                };
+                let Some(button) = read_command::<u64>(step + SUBTICK_BUTTON) else {
+                    return false;
+                };
+                if button & !MOVEMENT_DIRECTION_MASK == 0 && flags & !0x1f == 0 {
+                    output.push(step);
+                    if output.len() == extra {
+                        break;
+                    }
+                }
+            }
+            let needed = extra - output.len();
+            if count as usize + needed > MAX_SUBTICK_STEPS as usize {
+                return false;
+            }
+            for _ in 0..needed {
+                if !self.push_subtick_button(0, 0.0, false) {
+                    guarded_write(field + REPEATED_COUNT, count);
+                    return false;
+                }
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                guarded_write(field + REPEATED_COUNT, count);
+                return false;
+            };
+            let Some(allocated) = (0..needed)
+                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
+                .collect::<Option<Vec<_>>>()
+            else {
+                guarded_write(field + REPEATED_COUNT, count);
+                return false;
+            };
+            output.extend(allocated);
+            let mut entries = old_entries;
+            entries.extend(output);
+            let written =
+                self.write_movement_trajectory(rep, entries, count as usize, moves, initial);
+            if !written {
+                guarded_write(field + REPEATED_COUNT, count);
+            }
+            written
+        }
+    }
+
+    unsafe fn write_movement_trajectory(
+        self,
+        rep: usize,
+        mut entries: Vec<usize>,
+        count: usize,
+        moves: &[(f32, f32)],
+        initial: (f32, f32),
+    ) -> bool {
+        if entries.len() != count + moves.len()
+            || count > MAX_SUBTICK_STEPS as usize
+            || moves.is_empty()
+        {
+            return false;
+        }
+        // Replace movement-owned events on repeated prediction of the same command.
+        // Keep action buttons, pitch and unknown fields; retain unused arena objects
+        // after the active range so the native repeated-field allocator can reuse them.
+        let mut discarded = Vec::new();
+        let mut retained = Vec::new();
+        for &step in &entries[..count] {
+            let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+            if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x1f != 0 {
+                retained.push(step);
+            } else {
+                discarded.push(step);
+            }
+        }
+        if retained.len() + moves.len() > MAX_SUBTICK_STEPS as usize {
+            return false;
+        }
+        // Reused movement messages must not also survive after the active range:
+        // the native allocator could otherwise hand out a still-active message.
+        discarded.retain(|step| !entries[count..].contains(step));
+        for &step in &retained {
+            let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+            guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
+            guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+            guarded_write(step + PB_HAS_BITS, flags & !0x18);
+            guarded_write(step + PB_CACHED_BITS, 0u32);
+        }
+        let mut previous = initial;
+        for (i, &(f, s)) in moves.iter().enumerate() {
+            let step = entries[count as usize + i];
+            guarded_write(step + SUBTICK_BUTTON, 0u64);
+            guarded_write(step + SUBTICK_PRESSED, false);
+            guarded_write(step + SUBTICK_WHEN, i as f32 / moves.len() as f32);
+            guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+            guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32);
+            guarded_write(step + PB_CACHED_BITS, 0u32);
+            guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32);
+            guarded_write(
+                step + SUBTICK_ANALOG_FORWARD,
+                [f - previous.0, s - previous.1],
+            );
+            guarded_write(
+                step + PB_HAS_BITS,
+                SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+            );
+            previous = (f, s);
+        }
+        retained.extend_from_slice(&entries[count..]);
+        entries = retained;
+        let anchor = entries.remove(entries.len() - moves.len());
+        entries.insert(0, anchor);
+        entries.sort_by(|a, b| {
+            read_command::<f32>(*a + SUBTICK_WHEN)
+                .unwrap_or(0.0)
+                .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
+        });
+        let active_count = entries.len();
+        entries.extend(discarded);
+        for (i, step) in entries.into_iter().enumerate() {
+            guarded_write(rep + REPEATED_ELEMENTS + i * 8, step);
+        }
+        guarded_write(
+            self.base() + BASE_SUBTICK_FIELD + REPEATED_COUNT,
+            active_count as i32,
+        );
+        let terminal = *moves.last().unwrap();
+        self.set_forward_move(terminal.0)
+            && self.set_side_move(terminal.1)
+            && self.sync_movement_buttons()
+    }
+    /// Only these fields enter the native move-CRC payload.
+    pub fn crc_state(self) -> Option<([u64; 3], [u32; 3])> {
+        unsafe {
+            read_command_ptr(self.base() + BASE_BUTTON_STATE)?;
+            let buttons = read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)?;
+            let angles = read_command_ptr(self.base() + BASE_VIEW_ANGLES)?;
+            Some((buttons, read_command::<[u32; 3]>(angles + PB_ANGLE_VALUE)?))
+        }
+    }
+    /// # Safety
+    /// Address and its child protobuf objects must be live engine-owned command
+    /// data for this tick. Do not retain this value after the callback returns.
+    pub unsafe fn from_raw(address: usize) -> Option<Self> {
+        if address == 0 {
+            return None;
+        }
+        // Validate the entry pointer with an OS copy before using the scoped
+        // native command reader. Caller still guarantees callback lifetime.
+        let base = memory::read_ptr(address.checked_add(CMD_BASE_CMD)?)?;
+        if base == 0 {
+            return None;
+        }
+        Some(Self { address })
+    }
+
+    pub fn crc_ready(self) -> bool {
+        crc::ready(self)
+    }
+    pub fn finalize_crc(self) -> bool {
+        crc::finalize(self)
+    }
+
+    #[inline]
+    pub fn address(self) -> usize {
+        self.address
+    }
+
+    pub fn command_number(self) -> i64 {
+        unsafe { memory::read(self.address + CMD_COMMAND_NUMBER).unwrap_or(0) }
+    }
+
+    /// 1:1 with `amphs systems::input::is_subtick_overwrite`
+    /// (`cmd/core/systems/impl/input.cpp:347-350`): CS2 marks a prebuilt
+    /// "subtick overwrite" command by writing `2` to the command-type word at
+    /// `cmd+0x94` (`client.dll` CreateMove RVA 0xB606B1 does the same read).
+    /// Such a command must not be run through the build pipeline.
+    pub fn is_subtick_overwrite(self) -> bool {
+        unsafe { read_command::<i32>(self.address + CMD_COMMAND_TYPE) == Some(2) }
+    }
+
+    /// Live subtick-move count from the base message (`-1` when unreadable).
+    /// Diagnostic read-back only; mirrors `amphs` `subtick_moves_size()`.
+    pub fn subtick_count(self) -> i32 {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return -1;
+            }
+            read_command::<i32>(base + BASE_SUBTICK_FIELD + REPEATED_COUNT).unwrap_or(-1)
+        }
+    }
+
+    /// Raw `base.nHasBits` word (`0` when unreadable). Diagnostic read-back only.
+    pub fn base_has_bits(self) -> u32 {
+        unsafe { read_command::<u32>(self.base() + BASE_HAS_BITS).unwrap_or(0) }
+    }
+
+    /// Clear all three button copies and matching queued subtick events (Celerity bhop).
+    pub fn clear_button_events(self, bits: u64) {
+        let Some(guard) = crate::mutation::acquire() else {
+            return;
+        };
+        unsafe {
+            for i in 0..3 {
+                let address = self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8;
+                if let Some(value) = read_command::<u64>(address) {
+                    guard.write(address, value & !bits);
+                }
+            }
+            let base = self.base();
+            if base == 0 {
+                return;
+            }
+            if let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) {
+                for i in 0..3 {
+                    if let Some(value) = read_command::<u64>(pb + PB_BUTTON_VALUE + i * 8) {
+                        guard.write(pb + PB_BUTTON_VALUE + i * 8, value & !bits);
+                    }
+                }
+                set_bits(pb, 7);
+                set_bits(base, BASE_BITS_BUTTON_PB);
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(0);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return;
+            };
+            for i in 0..count as usize {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                    continue;
+                };
+                if let Some(button) = read_command::<u64>(step + SUBTICK_BUTTON) {
+                    if button & bits != 0 {
+                        let remaining = button & !bits;
+                        guard.write(step + SUBTICK_BUTTON, remaining);
+                        if remaining == 0 {
+                            guard.write(step + SUBTICK_PRESSED, false);
+                        }
+                        set_bits(step, 3);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Allocate via the engine's protobuf arena, never the Rust allocator.
+    /// Copies only movement-button subticks; no pointer or protobuf arena escapes.
+    pub fn movement_steps(self, mask: u64) -> Vec<(u64, f32, bool)> {
+        let mut steps = Vec::new();
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return steps;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return steps;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return steps;
+            };
+            for i in 0..count as usize {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                    continue;
+                };
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0) & mask;
+                let when = read_command::<f32>(step + SUBTICK_WHEN).unwrap_or(f32::NAN);
+                let pressed = read_command::<u8>(step + SUBTICK_PRESSED).unwrap_or(0) != 0;
+                if button != 0 && when.is_finite() && (0.0..=1.0).contains(&when) {
+                    steps.push((button, when, pressed));
+                }
+            }
+        }
+        steps
+    }
+
+    /// Reuse an identical button event, or its neutralized slot after a clear.
+    /// Movement trajectory allocation (button=0) must always append distinct steps.
+    fn reuse_button_subtick(
+        self,
+        button: u64,
+        when: f32,
+        pressed: bool,
+        guard: &crate::mutation::MutationGuard,
+    ) -> Option<bool> {
+        if button == 0 || !when.is_finite() {
+            return None;
+        }
+        let when = when.clamp(0.0, LAST_SUBTICK_WHEN);
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return None;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT)?;
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return None;
+            }
+            let rep = read_command_ptr(field + REPEATED_REP)?;
+            for index in 0..count as usize {
+                let step = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8)?;
+                let flags = read_command::<u32>(step + PB_HAS_BITS)?;
+                let old_button = read_command::<u64>(step + SUBTICK_BUTTON)?;
+                let reusable =
+                    old_button == button || (old_button == 0 && flags & !SUBTICK_BUTTON_BITS == 0);
+                if reusable && read_command::<f32>(step + SUBTICK_WHEN) == Some(when) {
+                    return Some(
+                        guard.write(step + SUBTICK_BUTTON, button)
+                            && guard.write(step + SUBTICK_PRESSED, pressed)
+                            && guard.write(step + PB_HAS_BITS, flags | SUBTICK_BUTTON_BITS)
+                            && guard.write(step + PB_CACHED_BITS, 0u32),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// Autostop owns analog movement for this command; retain jump/actions and
+    /// real mouse yaw/pitch while removing queued analog movement changes.
+    pub fn clear_analog_movement_events(self) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            if count == 0 {
+                return true;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            for index in 0..count as usize {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                    return false;
+                };
+                let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                    return false;
+                };
+                if flags & SUBTICK_ANALOG_BITS != 0
+                    && (!guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                        || !guard.write(step + PB_HAS_BITS, flags & !SUBTICK_ANALOG_BITS)
+                        || !guard.write(step + PB_CACHED_BITS, 0u32))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Reserve all native edges before replacing jump input. A grounded retry
+    /// releases at tick start and presses later in the same command.
+    pub fn write_jump(self, down: bool, changed: bool, when: f32) -> bool {
+        self.write_jump_cycle(down, changed, when, false)
+    }
+
+    /// Replace jump state independently for held button word and subtick edge.
+    /// Ground jump uses `(true, Some((true, 0.0)))`; air release uses `(false, Some((false, 0.0)))`;
+    /// CS2 `sv_legacy_jump 0` modern jump: clears `IN_JUMP` on `CInButtonState` and
+    /// appends a clean press+release subtick pair (`0.0` -> `0.999`) on the landing tick.
+    pub fn push_subtick_jump_pair(self) -> bool {
+        self.clear_button_events(IN_JUMP);
+        self.set_button(IN_JUMP, false);
+        let pressed = self.push_subtick_button(IN_JUMP, 0.0, true);
+        let released = self.push_subtick_button(IN_JUMP, 0.999, false);
+        pressed && released
+    }
+
+    /// air predicted landing uses `(false, Some((true, when)))` so an early prediction
+    /// never leaves `IN_JUMP` held across the tick boundary.
+    pub fn write_jump_subtick(self, held: bool, edge: Option<(bool, f32)>) -> bool {
+        if let Some((_, when)) = edge {
+            if !when.is_finite() || !(0.0..1.0).contains(&when) {
+                return false;
+            }
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let mut step = 0usize;
+            if let Some((_, when)) = edge {
+                let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
+                    return false;
+                };
+                if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                    return false;
+                }
+                if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                    for i in 0..count as usize {
+                        let Some(candidate) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8)
+                        else {
+                            return false;
+                        };
+                        if read_command::<u64>(candidate + SUBTICK_BUTTON) == Some(IN_JUMP)
+                            && read_command::<u32>(candidate + PB_HAS_BITS)
+                                .is_some_and(|v| v & !7 == 0)
+                        {
+                            step = candidate;
+                            break;
+                        }
+                    }
+                }
+                if step == 0 {
+                    let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
+                        return false;
+                    };
+                    if !self.push_subtick_button(0, when, false) {
+                        return false;
+                    }
+                    let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                        return false;
+                    };
+                    let Some(allocated) =
+                        read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                    else {
+                        return false;
+                    };
+                    step = allocated;
+                }
+            }
+            self.clear_button_events(IN_JUMP);
+            if !self.set_button(IN_JUMP, held) {
+                return false;
+            }
+            if let Some((pressed, when)) = edge {
+                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                for address in [
+                    self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
+                    pb + PB_BUTTON_VALUE + 8,
+                ] {
+                    let Some(value) = read_command::<u64>(address) else {
+                        return false;
+                    };
+                    if !guard.write(address, value | IN_JUMP) {
+                        return false;
+                    }
+                }
+                if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
+                    || !guard.write(step + SUBTICK_PRESSED, pressed)
+                    || !guard.write(step + SUBTICK_WHEN, when)
+                    || !guard.write(step + PB_HAS_BITS, 7u32)
+                    || !guard.write(step + PB_CACHED_BITS, 0u32)
+                    || !guard.write(base + PB_CACHED_BITS, 0u32)
+                {
+                    return false;
+                }
+            }
+        }
+        self.sort_subtick_events(&guard)
+    }
+
+    pub fn write_jump_cycle(self, down: bool, changed: bool, when: f32, repress: bool) -> bool {
+        if !when.is_finite()
+            || !(0.0..1.0).contains(&when)
+            || (repress && (!down || !changed || when <= 0.0))
+        {
+            return false;
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let needed = if changed { 1 + usize::from(repress) } else { 0 };
+            let mut steps = [0usize; 2];
+            let mut reserved = 0;
+            let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
+                return false;
+            };
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                for i in 0..count as usize {
+                    if reserved == needed {
+                        break;
+                    }
+                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                        return false;
+                    };
+                    if read_command::<u64>(step + SUBTICK_BUTTON) == Some(IN_JUMP)
+                        && read_command::<u32>(step + PB_HAS_BITS).is_some_and(|v| v & !7 == 0)
+                    {
+                        steps[reserved] = step;
+                        reserved += 1;
+                    }
+                }
+            }
+            while reserved < needed {
+                let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
+                    return false;
+                };
+                if !self.push_subtick_button(0, when, false) {
+                    return false;
+                }
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                else {
+                    return false;
+                };
+                steps[reserved] = step;
+                reserved += 1;
+            }
+            self.clear_button_events(IN_JUMP);
+            if !self.set_button(IN_JUMP, down) {
+                return false;
+            }
+            if changed {
+                let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                for address in [
+                    self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
+                    pb + PB_BUTTON_VALUE + 8,
+                ] {
+                    let Some(value) = read_command::<u64>(address) else {
+                        return false;
+                    };
+                    if !guard.write(address, value | IN_JUMP) {
+                        return false;
+                    }
+                }
+            }
+            for (i, &step) in steps[..needed].iter().enumerate() {
+                let release = repress && i == 0;
+                if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
+                    || !guard.write(step + SUBTICK_PRESSED, !release && down)
+                    || !guard.write(
+                        step + SUBTICK_WHEN,
+                        if release {
+                            (when - 1.0 / 64.0).max(0.0)
+                        } else {
+                            when
+                        },
+                    )
+                    || !guard.write(step + PB_HAS_BITS, 7u32)
+                    || !guard.write(step + PB_CACHED_BITS, 0u32)
+                {
+                    return false;
+                }
+            }
+        }
+        self.sort_subtick_events(&guard)
+    }
+
+    pub fn push_subtick_button(self, button: u64, when: f32, pressed: bool) -> bool {
+        self.push_subtick_button_inner(button, when, pressed, true)
+    }
+
+    /// Always appends a distinct subtick button step (like amphs `acquire_subtick_step`)
+    /// without overwriting an earlier step for the same button (needed for release+press pairs).
+    pub fn append_subtick_button(self, button: u64, when: f32, pressed: bool) -> bool {
+        self.push_subtick_button_inner(button, when, pressed, false)
+    }
+
+    fn push_subtick_button_inner(
+        self,
+        button: u64,
+        when: f32,
+        pressed: bool,
+        allow_reuse: bool,
+    ) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        if crate::modules::build_supported() != Some(true) || !when.is_finite() {
+            return false;
+        }
+        if allow_reuse {
+            if let Some(written) = self.reuse_button_subtick(button, when, pressed, &guard) {
+                return written && self.sort_subtick_events(&guard);
+            }
+        }
+        if !initialize_subtick() {
+            return false;
+        }
+        let Some((alloc, push)) = SUBTICK_FUNCTIONS.get().copied().flatten() else {
+            return false;
+        };
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            let rep = read_command_ptr(field + REPEATED_REP).unwrap_or(0);
+            let capacity = read_command::<i32>(rep).unwrap_or(0);
+            let reuse = rep != 0 && count < capacity;
+            let step = if reuse {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + count as usize * 8)
+                else {
+                    return false;
+                };
+                step
+            } else {
+                // Native 4F8D00 has an explicit null-arena allocation path.
+                let Some(step) =
+                    allocate_subtick(field, std::mem::transmute(alloc), std::mem::transmute(push))
+                else {
+                    return false;
+                };
+                step
+            };
+            // One guarded OS copy checks the whole live arena message. Avoid
+            // two VirtualQuery walks per reused step on every airborne command.
+            if memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step).is_none() {
+                return false;
+            }
+            if reuse && !guard.write(field + REPEATED_COUNT, count + 1) {
+                return false;
+            }
+            // Preserve the protobuf header/arena, clear the reused payload and flags.
+            guard.write(step + SUBTICK_BUTTON, [0u8; 32]);
+            guard.write(
+                step + PB_HAS_BITS,
+                SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+            );
+            guard.write(step + SUBTICK_BUTTON, button);
+            guard.write(step + SUBTICK_PRESSED, pressed);
+            if !guard.write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN)) {
+                return false;
+            }
+            // Trajectory allocation (button=0) relies on appended indices and
+            // sorts after filling all steps. Standalone actions sort here.
+            button == 0 || self.sort_subtick_events(&guard)
+        }
+    }
+
+    /// Clears engine-generated subtick moves (`m_current_size = 0`) before feature
+    /// producers run, 1:1 with `amphs/project/core/systems/impl/input.cpp:293-295`.
+    pub fn desubtick(self) {
+        let Some(guard) = crate::mutation::acquire() else {
+            return;
+        };
+        if crate::modules::build_supported() != Some(true) {
+            return;
+        }
+        unsafe {
+            let base = self.base();
+            if base != 0 {
+                let _ = guard.write(base + BASE_SUBTICK_FIELD + REPEATED_COUNT, 0i32);
+            }
+        }
+    }
+
+    /// Observe the native analog stream before producers modify this command.
+    pub fn capture_native_movement(self) -> Option<NativeMovement> {
+        Some(NativeMovement {
+            forward: self.forward_move(),
+            side: self.side_move(),
+            analog_signature: self.analog_signature()?,
+        })
+    }
+
+    fn analog_signature(self) -> Option<u64> {
+        unsafe {
+            let field = self.base().checked_add(BASE_SUBTICK_FIELD)?;
+            let count = read_command::<i32>(field + REPEATED_COUNT)?;
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return None;
+            }
+            let mut signature = 0u64;
+            if count == 0 {
+                return Some(signature);
+            }
+            let rep = read_command_ptr(field + REPEATED_REP)?;
+            for index in 0..count as usize {
+                let step = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8)?;
+                let bits = read_command::<u32>(step + PB_HAS_BITS)?;
+                if bits & SUBTICK_ANALOG_BITS == 0 {
+                    continue;
+                }
+                for word in [
+                    bits & SUBTICK_ANALOG_BITS,
+                    read_command::<u32>(step + SUBTICK_WHEN)?,
+                    read_command::<u32>(step + SUBTICK_ANALOG_FORWARD)?,
+                    read_command::<u32>(step + SUBTICK_ANALOG_LEFT)?,
+                ] {
+                    signature = signature
+                        .wrapping_mul(0x100000001b3)
+                        .wrapping_add(word as u64 + 1);
+                }
+            }
+            Some(signature)
+        }
+    }
+
+    /// Keep engine input intact unless a producer actually changes the analog
+    /// stream. A coarse axes edit becomes one owned trajectory; a detailed
+    /// producer trajectory keeps its timing. Button-only edits never zero WASD.
+    pub fn publish_movement(self, native: NativeMovement, initial: Option<(f32, f32)>) -> bool {
+        let axes = (self.forward_move(), self.side_move());
+        if ![axes.0, axes.1].iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let Some(signature) = self.analog_signature() else {
+            return false;
+        };
+        if signature != native.analog_signature {
+            return true;
+        }
+        if axes.0.to_bits() == native.forward.to_bits() && axes.1.to_bits() == native.side.to_bits()
+        {
+            return true;
+        }
+        let Some(initial) = initial else {
+            self.set_forward_move(native.forward);
+            self.set_side_move(native.side);
+            self.sync_movement_buttons();
+            return false;
+        };
+        self.movement_trajectory(&[axes], initial)
+    }
+
+    /// Finalizes subtick movement 1:1 with `amphs/cheat.cpp:1487-1541`:
+    /// - If `subtick_moves_size > 0` and no analog step exists yet, emits a `when=0`
+    ///   analog sync step against `initial` impulses so WASD isn't lost.
+    /// - Sorts all subtick steps by `when`.
+    /// - Zeroes `base.forwardmove` and `base.leftmove` whenever `subtick_moves_size > 0`.
+    pub fn finalize_amphs_subtick(self, initial: Option<(f32, f32)>) {
+        let Some(guard) = crate::mutation::acquire() else {
+            return;
+        };
+        if crate::modules::build_supported() != Some(true) {
+            return;
+        }
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(0);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return;
+            }
+            let mut has_analog = false;
+            if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                for i in 0..count as usize {
+                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                        continue;
+                    };
+                    let bits = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                    // amphs detects analog deltas on every event, including
+                    // events that also carry a button transition.
+                    if bits & SUBTICK_ANALOG_BITS != 0 {
+                        let af = read_command::<f32>(step + SUBTICK_ANALOG_FORWARD).unwrap_or(0.0);
+                        let al = read_command::<f32>(step + SUBTICK_ANALOG_LEFT).unwrap_or(0.0);
+                        if af.abs() > 0.0001 || al.abs() > 0.0001 {
+                            has_analog = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Only a chain that actually carries the analog axes may claim the
+            // base forward/left move. A button-only subtick (bhop jump) with no
+            // analog step must leave held WASD untouched, otherwise the player
+            // loses movement on every hop. amphs gets the chain from its
+            // always-on airstrafe producer; this port can run without one.
+            let mut analog_carried = has_analog;
+            // amphs cheat.cpp:1462 wraps the whole sync block in
+            // `subtick_moves_size() > 0`; a command with no subticks keeps its
+            // base axes untouched (no phantom step, no zeroing).
+            if count > 0 && !has_analog && count < 32 {
+                let (seed_fw, seed_lt) = initial.unwrap_or((0.0, 0.0));
+                let delta_fw = self.forward_move() - seed_fw;
+                let delta_lt = self.side_move() - seed_lt;
+                // cheat.cpp:1493: only emit the `when=0` analog sync step when the
+                // base axes actually moved off the seed.
+                if delta_fw.is_finite()
+                    && delta_lt.is_finite()
+                    && (delta_fw.abs() > 0.001 || delta_lt.abs() > 0.001)
+                {
+                    let prev_count = count;
+                    if self.append_subtick_button(0, 0.0, false) {
+                        analog_carried = true;
+                        if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                            if let Some(step) =
+                                read_command_ptr(rep + REPEATED_ELEMENTS + prev_count as usize * 8)
+                            {
+                                guard.write(step + SUBTICK_ANALOG_FORWARD, [delta_fw, delta_lt]);
+                                guard.write(
+                                    step + PB_HAS_BITS,
+                                    SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = self.sort_subtick_events(&guard);
+            // amphs cheat.cpp:1537-1541 zeroes the base axes so the engine
+            // consumes the subtick chain instead of applying base forward/left on
+            // top of it. Gate it on the analog chain actually carrying the axes.
+            if analog_carried {
+                let _ = self.set_forward_move(0.0);
+                let _ = self.set_side_move(0.0);
+            }
+        }
+    }
+
+    fn sort_subtick_events(self, guard: &crate::mutation::MutationGuard) -> bool {
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            if count < 2 {
+                return true;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            let mut entries = [(0usize, 0.0f32); MAX_SUBTICK_STEPS as usize];
+            for (i, out) in entries[..count as usize].iter_mut().enumerate() {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                    return false;
+                };
+                let Some(when) = read_command::<f32>(step + SUBTICK_WHEN)
+                    .filter(|when| when.is_finite() && (0.0..1.0).contains(when))
+                else {
+                    return false;
+                };
+                *out = (step, when);
+            }
+            entries[..count as usize].sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (i, &(step, _)) in entries[..count as usize].iter().enumerate() {
+                if !guard.write(rep + REPEATED_ELEMENTS + i * 8, step) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn base(self) -> usize {
+        unsafe { read_command_ptr(self.address + CMD_BASE_CMD).unwrap_or(0) }
+    }
+
+    #[inline]
+    pub fn view_angles(self) -> Option<QAngle> {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return None;
+            }
+            let angles = read_command_ptr(base + BASE_VIEW_ANGLES)?;
+            let raw = read_command::<[f32; 3]>(angles + PB_ANGLE_VALUE)?;
+            Some(QAngle::new(raw[0], raw[1], raw[2]))
+        }
+    }
+
+    /// Пишет углы в base->pViewAngles и во все input-history записи (subtick).
+    /// Движение корректируется на дельту yaw, иначе forward/side «уводят» игрока.
+    pub fn set_view_angles(self, angles: QAngle) -> bool {
+        self.write_view_angles(angles, true)
+    }
+
+    /// Ordinary AA owns every existing view sample in a non-shooting command.
+    /// The real camera is preserved separately by the camera/input hooks.
+    /// Never replace indexed shot angles with a non-shooting pose.
+    pub fn set_antiaim_angles(self, angles: QAngle) -> bool {
+        unsafe {
+            let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
+                return false;
+            };
+            if !(0..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return false;
+            }
+            let flags = read_command::<u32>(self.address + CMD_MESSAGE + PB_HAS_BITS).unwrap_or(0);
+            for (bit, offset) in [(0x20, CMD_ATTACK1_HISTORY), (0x40, CMD_ATTACK2_HISTORY)] {
+                if flags & bit != 0
+                    && read_command::<i32>(self.address + offset).is_none_or(|index| index >= 0)
+                {
+                    return false;
+                }
+            }
+            if count > 0 {
+                let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                    return false;
+                };
+                for index in 0..count as usize {
+                    let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                        return false;
+                    };
+                    if read_command::<u32>(entry + PB_HAS_BITS)
+                        .is_none_or(|bits| bits & HISTORY_BITS_VIEW_ANGLES != 0)
+                        && read_command_ptr(entry + HISTORY_VIEW_ANGLES).is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.write_view_angles(angles, true)
+    }
+
+    /// Read-only final input-history sample for command lifecycle diagnostics.
+    pub fn last_history_view(self) -> Option<QAngle> {
+        unsafe {
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT)?;
+            if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return None;
+            }
+            let rep = read_command_ptr(self.address + CMD_HISTORY_REP)?;
+            let entry = read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize - 1) * 8)?;
+            if read_command::<u32>(entry + PB_HAS_BITS)? & HISTORY_BITS_VIEW_ANGLES == 0 {
+                return None;
+            }
+            let pb = read_command_ptr(entry + HISTORY_VIEW_ANGLES)?;
+            let value = read_command::<[f32; 3]>(pb + PB_ANGLE_VALUE)?;
+            Some(QAngle::new(value[0], value[1], value[2]))
+        }
+    }
+
+    /// Select an existing primary-shot sample and publish a press in all button words.
+    pub fn set_primary_shot(self, angles: QAngle) -> bool {
+        if ![angles.pitch, angles.yaw, angles.roll]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        unsafe {
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
+            if count == 0 {
+                // Fresh commands can have no indexed sample. Publish the same
+                // base aim plus an actual attack edge, not an invalid history index.
+                return self.set_base_view_angles(angles)
+                    && self.press_button(IN_ATTACK)
+                    && self.push_subtick_button(IN_ATTACK, 0.0, true);
+            }
+            if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return false;
+            }
+            let current = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY).unwrap_or(-1);
+            let index = if current >= 0 && current < count {
+                current
+            } else {
+                count - 1
+            };
+            let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                return false;
+            };
+            let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8) else {
+                return false;
+            };
+            if read_command_ptr(entry + HISTORY_VIEW_ANGLES).is_none() {
+                return false;
+            }
+            let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                return false;
+            };
+            if !guarded_write(self.address + CMD_ATTACK1_HISTORY, index) {
+                return false;
+            }
+            if !self.set_shot_view_angles(angles) {
+                guarded_write(self.address + CMD_ATTACK1_HISTORY, current);
+                return false;
+            }
+            let Some(mut buttons) =
+                read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)
+            else {
+                return false;
+            };
+            for value in &mut buttons {
+                *value |= IN_ATTACK;
+            }
+            if !guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
+                || !guarded_write(pb + PB_BUTTON_VALUE, buttons)
+            {
+                return false;
+            }
+            set_bits(self.address + CMD_MESSAGE, 0x20);
+            set_bits(pb, 7);
+            set_bits(self.base(), BASE_BITS_BUTTON_PB);
+            true
+        }
+    }
+
+    /// amphs legit.cpp: update available history angles, select the last sample,
+    /// and publish held+changed. Scroll and base angles remain native.
+    pub fn set_trigger_shot(self, angles: QAngle) -> bool {
+        if ![angles.pitch, angles.yaw]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return false;
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
+                return false;
+            };
+            if !(0..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return false;
+            }
+            let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                return false;
+            };
+            let Some(mut buttons) =
+                read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)
+            else {
+                return false;
+            };
+            let mut entries = [(0usize, 0usize); MAX_HISTORY_ENTRIES as usize];
+            if count > 0 {
+                let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                    return false;
+                };
+                for (index, pointers) in entries[..count as usize].iter_mut().enumerate() {
+                    if let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) {
+                        if let Some(angles) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) {
+                            *pointers = (entry, angles);
+                        }
+                    }
+                }
+                for &(entry, message) in &entries[..count as usize] {
+                    if entry == 0 {
+                        continue;
+                    }
+                    if !guard.write(message + PB_ANGLE_VALUE, [angles.pitch, angles.yaw]) {
+                        return false;
+                    }
+                    set_bits(message, 3);
+                    set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
+                }
+                if !guard.write(self.address + CMD_ATTACK1_HISTORY, count - 1) {
+                    return false;
+                }
+                set_bits(self.address + CMD_MESSAGE, 0x20);
+            }
+            buttons[0] |= IN_ATTACK;
+            buttons[1] |= IN_ATTACK;
+            if !guard.write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
+                || !guard.write(pb + PB_BUTTON_VALUE, buttons)
+            {
+                return false;
+            }
+            set_bits(pb, 7);
+            set_bits(self.base(), BASE_BITS_BUTTON_PB);
+            true
+        }
+    }
+
+    /// Read the exact last history sample set_trigger_shot will publish.
+    pub fn trigger_shot_sample(self) -> Option<(Option<i32>, Option<Vec3>)> {
+        unsafe {
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT)?;
+            if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return None;
+            }
+            let rep = read_command_ptr(self.address + CMD_HISTORY_REP)?;
+            let entry = read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize - 1) * 8)?;
+            let bits = read_command::<u32>(entry + PB_HAS_BITS)?;
+            let tick = (bits & HISTORY_BITS_PLAYER_TICK != 0)
+                .then(|| read_command::<i32>(entry + HISTORY_PLAYER_TICK_COUNT))
+                .flatten()
+                .filter(|tick| *tick > 0);
+            let position = (bits & HISTORY_BITS_SHOOT_POSITION != 0)
+                .then(|| {
+                    let message = read_command_ptr(entry + HISTORY_SHOOT_POSITION)?;
+                    let point = read_command::<Vec3>(message + PB_ANGLE_VALUE)?;
+                    [point.x, point.y, point.z]
+                        .iter()
+                        .all(|value| value.is_finite())
+                        .then_some(point)
+                })
+                .flatten();
+            Some((tick, position))
+        }
+    }
+
+    /// Tick of the exact indexed sample set_primary_shot will use, if present.
+    /// Read-only; no guessed +/- tickbase adjustment for seed matching.
+    pub fn primary_shot_tick(self) -> Option<i32> {
+        unsafe {
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT)?;
+            if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return None;
+            }
+            let current = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY).unwrap_or(-1);
+            let index = if current >= 0 && current < count {
+                current
+            } else {
+                count - 1
+            };
+            let rep = read_command_ptr(self.address + CMD_HISTORY_REP)?;
+            let entry = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)?;
+            let bits = read_command::<u32>(entry + PB_HAS_BITS)?;
+            if bits & HISTORY_BITS_PLAYER_TICK == 0 {
+                return None;
+            }
+            read_command::<i32>(entry + HISTORY_PLAYER_TICK_COUNT).filter(|&tick| tick > 0)
+        }
+    }
+
+    /// Native eye recorded in the same history entry selected for the shot.
+    pub fn primary_shot_position(self) -> Option<Vec3> {
+        unsafe {
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT)?;
+            if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
+                return None;
+            }
+            let current = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY).unwrap_or(-1);
+            let index = if (0..count).contains(&current) {
+                current
+            } else {
+                count - 1
+            };
+            let rep = read_command_ptr(self.address + CMD_HISTORY_REP)?;
+            let entry = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)?;
+            if read_command::<u32>(entry + PB_HAS_BITS)? & HISTORY_BITS_SHOOT_POSITION == 0 {
+                return None;
+            }
+            let position = read_command_ptr(entry + HISTORY_SHOOT_POSITION)?;
+            let point = read_command::<Vec3>(position + PB_ANGLE_VALUE)?;
+            [point.x, point.y, point.z]
+                .iter()
+                .all(|v| v.is_finite())
+                .then_some(point)
+        }
+    }
+
+    /// Changes only the indexed primary-shot sample; unrelated subtick input is preserved.
+    pub fn set_shot_view_angles(self, angles: QAngle) -> bool {
+        unsafe {
+            let Some(index) = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY) else {
+                return false;
+            };
+            let history_angles = if index == -1 {
+                None
+            } else {
+                let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
+                if index < 0 || index >= count || count > MAX_HISTORY_ENTRIES {
+                    return false;
+                }
+                let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                    return false;
+                };
+                let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                else {
+                    return false;
+                };
+                let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) else {
+                    return false;
+                };
+                Some((entry, pb))
+            };
+            if !self.set_base_view_angles(angles) {
+                return false;
+            }
+            if let Some((entry, pb)) = history_angles {
+                if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]) {
+                    return false;
+                }
+                set_bits(pb, 7);
+                set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
+            }
+            true
+        }
+    }
+
+    /// Leaves an existing indexed shot unchanged while selecting a different base pose.
+    /// This is command angle separation, not proof of server-side concealment.
+    pub fn set_onshot_base_angles(self, shot: QAngle, pose: QAngle) -> bool {
+        unsafe {
+            if self.buttons() & IN_ATTACK == 0 {
+                return false;
+            }
+            let Some(index) = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY) else {
+                return false;
+            };
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
+            if index < 0 || index >= count || count > MAX_HISTORY_ENTRIES {
+                return false;
+            }
+            let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                return false;
+            };
+            let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8) else {
+                return false;
+            };
+            let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) else {
+                return false;
+            };
+            let Some(value) = read_command::<[f32; 3]>(pb + PB_ANGLE_VALUE) else {
+                return false;
+            };
+            if value != [shot.pitch, shot.yaw, shot.roll] {
+                return false;
+            }
+            let entry_bits = read_command::<u32>(entry + PB_HAS_BITS).unwrap_or(0);
+            if entry_bits & HISTORY_BITS_VIEW_ANGLES == 0 {
+                return false;
+            }
+            self.set_base_view_angles(pose)
+        }
+    }
+
+    /// Base-only angle separation, including the experimental on-shot pose.
+    pub fn set_base_view_angles(self, angles: QAngle) -> bool {
+        self.write_view_angles(angles, false)
+    }
+
+    /// Writes `base->viewangles` directly without rotating `subtick_moves` or
+    /// mutating movement axes (used by wallbang-style AntiAim movement correction).
+    pub fn write_base_view_angles_only(self, angles: QAngle) -> bool {
+        if ![angles.pitch, angles.yaw, angles.roll]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let Some(pb) = read_command_ptr(base + BASE_VIEW_ANGLES) else {
+                return false;
+            };
+            set_bits(pb, 7);
+            if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]) {
+                return false;
+            }
+            set_bits(base, BASE_BITS_VIEW_ANGLES);
+            true
+        }
+    }
+
+    fn write_view_angles(self, angles: QAngle, history: bool) -> bool {
+        if ![angles.pitch, angles.yaw, angles.roll]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let old = self.view_angles();
+            if old.is_none() {
+                return false;
+            }
+            let mut ok = false;
+            if let Some(pb) = read_command_ptr(base + BASE_VIEW_ANGLES) {
+                set_bits(pb, 7);
+                ok |= guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]);
+            }
+            if !ok {
+                return false;
+            }
+            set_bits(base, BASE_BITS_VIEW_ANGLES);
+
+            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
+            if history && count > 0 {
+                if let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) {
+                    for index in 0..count.min(MAX_HISTORY_ENTRIES) {
+                        let Some(entry) = read_command_ptr(rep + 8 + index as usize * 8) else {
+                            continue;
+                        };
+                        if let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) {
+                            set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
+                            set_bits(pb, 7);
+                            ok &= guarded_write(
+                                pb + PB_ANGLE_VALUE,
+                                [angles.pitch, angles.yaw, angles.roll],
+                            );
+                        }
+                    }
+                }
+            }
+
+            if ok {
+                if let Some(old) = old {
+                    if let Some((forward, side)) = crate::math::correct_movement(
+                        self.forward_move(),
+                        self.side_move(),
+                        old.yaw,
+                        angles.yaw,
+                    ) {
+                        ok &= self.set_forward_move(forward);
+                        ok &= self.set_side_move(side);
+                        ok &= self.rotate_movement_events(old.yaw, angles.yaw);
+                        ok &= self.sync_movement_buttons();
+                    }
+                }
+            }
+            ok
+        }
+    }
+
+    /// AA changes the held directional word only; retain physical subtick edges.
+    pub fn sync_movement_held_buttons(self) -> bool {
+        unsafe {
+            let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                return false;
+            };
+            let forward = self.forward_move();
+            let side = self.side_move();
+            if !forward.is_finite() || !side.is_finite() {
+                return false;
+            }
+            let value = movement_buttons(self.buttons(), forward, side);
+            let ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value)
+                && guarded_write(pb + PB_BUTTON_VALUE, value);
+            if ok {
+                set_bits(pb, 1);
+                set_bits(self.base(), BASE_BITS_BUTTON_PB);
+            }
+            ok
+        }
+    }
+
+    pub fn sync_movement_buttons(self) -> bool {
+        unsafe {
+            let base = self.base();
+            let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                return false;
+            };
+            let forward = self.forward_move();
+            let side = self.side_move();
+            if !forward.is_finite() || !side.is_finite() {
+                return false;
+            }
+            let address = self.address + CMD_BUTTONS + CMD_BUTTON_VALUE;
+            let Some(mut values) = read_command::<[u64; 3]>(address) else {
+                return false;
+            };
+            let corrected = movement_buttons(values[0], forward, side);
+            values[1] |= values[0] ^ corrected;
+            values[0] = corrected;
+            if !guarded_write(address, values) || !guarded_write(pb + PB_BUTTON_VALUE, values) {
+                return false;
+            }
+            set_bits(pb, 7);
+            set_bits(base, BASE_BITS_BUTTON_PB);
+            true
+        }
+    }
+
+    /// Put a digital forward wish into an independent subtick movement frame.
+    /// Attack commands retain their shot/yaw timeline and use the caller's fallback.
+    pub fn quantized_strafe_frame(self) -> bool {
+        const MAX_STEPS: i32 = 32;
+        const LAST_WHEN: f32 = f32::from_bits(1.0f32.to_bits() - 1);
+        let forward = self.forward_move();
+        let side = self.side_move();
+        if !forward.is_finite()
+            || !side.is_finite()
+            || forward.hypot(side) < MOVEMENT_EPSILON
+            || self.buttons() & (IN_ATTACK | IN_ATTACK2) != 0
+        {
+            return false;
+        }
+        let yaw = side.atan2(forward).to_degrees();
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..=MAX_STEPS - 2).contains(&count) {
+                return false;
+            }
+            // Allocate both messages before touching the trajectory. Allocation failure
+            // leaves only harmless button=0 entries in the arena-owned repeated field.
+            if !self.push_subtick_button(0, 0.0, false)
+                || !self.push_subtick_button(0, LAST_WHEN, false)
+            {
+                return false;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            let Some(entries) = (0..count + 2)
+                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + i as usize * 8))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            self.write_quantized_frame(rep, entries, yaw)
+        }
+    }
+
+    unsafe fn write_quantized_frame(self, rep: usize, mut entries: Vec<usize>, yaw: f32) -> bool {
+        const LAST_WHEN: f32 = f32::from_bits(1.0f32.to_bits() - 1);
+        if entries.len() < 2 || entries.len() > 32 || !yaw.is_finite() {
+            return false;
+        }
+        let count = entries.len() - 2;
+        let anchor = entries[count as usize];
+        let restore = entries[count as usize + 1];
+        for &step in &entries[..count as usize] {
+            let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                return false;
+            };
+            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+            if flags & 1 != 0 && button & MOVEMENT_DIRECTION_MASK != 0 {
+                guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
+            }
+            if flags & 0x18 != 0 {
+                guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+                guarded_write(step + PB_HAS_BITS, flags & !0x18);
+            }
+            guarded_write(step + PB_CACHED_BITS, 0u32);
+        }
+        for (step, delta) in [(anchor, yaw), (restore, 0.0)] {
+            if !guarded_write(step + SUBTICK_YAW_DELTA, delta)
+                || !guarded_write(step + PB_HAS_BITS, 0x44u32)
+            {
+                return false;
+            }
+            guarded_write(step + PB_CACHED_BITS, 0u32);
+        }
+        entries.remove(count as usize);
+        entries.insert(0, anchor);
+        // Stable ordering keeps existing equal-time button events in their order.
+        entries.sort_by(|a, b| {
+            let time = |step: usize| {
+                read_command::<f32>(step + SUBTICK_WHEN)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, LAST_WHEN)
+            };
+            time(*a).total_cmp(&time(*b))
+        });
+        for (i, step) in entries.into_iter().enumerate() {
+            if !guarded_write(rep + REPEATED_ELEMENTS + i * 8, step) {
+                return false;
+            }
+        }
+        self.set_forward_move(1.0) && self.set_side_move(0.0) && self.sync_movement_buttons()
+    }
+
+    fn rotate_movement_events(self, old_yaw: f32, new_yaw: f32) -> bool {
+        if crate::math::angle_diff(new_yaw, old_yaw).abs() < MOVEMENT_EPSILON {
+            return true;
+        }
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            if count == 0 {
+                return true;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            for index in 0..count as usize {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                    return false;
+                };
+                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                let buttons = if flags & 1 != 0 {
+                    read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0)
+                } else {
+                    0
+                };
+                let directions = buttons & MOVEMENT_DIRECTION_MASK;
+                if flags & 0x18 != 0 || directions != 0 {
+                    let mut f = if flags & 8 != 0 {
+                        read_command::<f32>(step + SUBTICK_ANALOG_FORWARD).unwrap_or(f32::NAN)
+                    } else {
+                        0.0
+                    };
+                    let mut s = if flags & 16 != 0 {
+                        read_command::<f32>(step + SUBTICK_ANALOG_LEFT).unwrap_or(f32::NAN)
+                    } else {
+                        0.0
+                    };
+                    if directions != 0 {
+                        // Dump 0x1a34c0 converts directional press/release into
+                        // signed axis deltas before rebuilding the timeline.
+                        // A rotated key edge is not a compound button mask:
+                        // oblique AA angles need fractional analog components.
+                        let sign = if read_command::<bool>(step + SUBTICK_PRESSED).unwrap_or(false)
+                        {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        f = sign
+                            * ((directions & IN_FORWARD != 0) as i32
+                                - (directions & IN_BACK != 0) as i32)
+                                as f32;
+                        s = sign
+                            * ((directions & IN_MOVELEFT != 0) as i32
+                                - (directions & IN_MOVERIGHT != 0) as i32)
+                                as f32;
+                    }
+                    let Some((f, s)) = crate::math::correct_movement(f, s, old_yaw, new_yaw) else {
+                        return false;
+                    };
+                    if !guarded_write(step + SUBTICK_ANALOG_FORWARD, [f, s]) {
+                        return false;
+                    }
+                    set_bits(step, 0x18);
+                    if directions != 0 {
+                        let retained = buttons & !MOVEMENT_DIRECTION_MASK;
+                        if !guarded_write(step + SUBTICK_BUTTON, retained) {
+                            return false;
+                        }
+                        if retained == 0 && !guarded_write(step + PB_HAS_BITS, (flags | 0x18) & !3)
+                        {
+                            return false;
+                        }
+                    }
+                    guarded_write(step + PB_CACHED_BITS, 0u32);
+                }
+            }
+            true
+        }
+    }
+
+    #[inline]
+    pub fn buttons(self) -> u64 {
+        unsafe { read_command::<u64>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE).unwrap_or(0) }
+    }
+
+    /// Синхронизирует CUserCmd::nButtons и protobuf CInButtonStatePB.
+    pub fn set_buttons(self, value: u64) -> bool {
+        unsafe {
+            let old = self.buttons();
+            let changed = old ^ value;
+            let mut ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value);
+            ok |= guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8, changed);
+            let base = self.base();
+            if base != 0 {
+                if let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) {
+                    set_bits(pb, 0x1);
+                    ok |= guarded_write(pb + PB_BUTTON_VALUE, value);
+                    guarded_write(pb + PB_BUTTON_VALUE + 8, changed);
+                }
+                set_bits(base, BASE_BITS_BUTTON_PB);
+            }
+            ok
+        }
+    }
+
+    #[inline]
+    pub fn add_buttons(self, bits: u64) -> bool {
+        self.set_button(bits, true)
+    }
+    /// Publish held + pressed transition, not a held-only synthetic button.
+    pub fn press_button(self, bits: u64) -> bool {
+        if !self.set_button(bits, true) {
+            return false;
+        }
+        unsafe {
+            let base = self.base();
+            let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                return false;
+            };
+            for address in [
+                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                let Some(changed) = read_command::<u64>(address + 8) else {
+                    return false;
+                };
+                if !guarded_write(address + 8, changed | bits) {
+                    return false;
+                }
+            }
+            set_bits(pb, 7);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn remove_buttons(self, bits: u64) -> bool {
+        self.set_button(bits, false)
+    }
+
+    /// Reads the protobuf `CInButtonStatePB::nValue` copy of the same buttons.
+    #[inline]
+    pub fn base_buttons(self) -> u64 {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return 0;
+            }
+            let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                return 0;
+            };
+            read_command::<u64>(pb + PB_BUTTON_VALUE).unwrap_or(0)
+        }
+    }
+
+    /// Sets both `m_nValue` (held) and `m_nValueChanged` (press edge) on both
+    /// `CUserCmd::m_ButtonState` and `CBaseUserCmdPB::buttons_pb`.
+    pub fn press_button_edge(self, bit: u64) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let mut ok = true;
+            let base = self.base();
+            let pb = if base != 0 {
+                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+            } else {
+                0
+            };
+            for address in [
+                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                if address == PB_BUTTON_VALUE {
+                    continue;
+                }
+                for index in 0..3 {
+                    let old = read_command::<u64>(address + index * 8).unwrap_or(0);
+                    let value = if index == 0 || index == 1 {
+                        old | bit
+                    } else {
+                        old & !bit
+                    };
+                    ok &= guard.write(address + index * 8, value);
+                }
+            }
+            if pb != 0 {
+                set_bits(pb, 7);
+                if base != 0 {
+                    set_bits(base, BASE_BITS_BUTTON_PB);
+                }
+            }
+            ok
+        }
+    }
+
+    /// Celerity IN_BUTTON_DOWN / IN_BUTTON_UP: clear transition words even if
+    /// the primary word already matches, and synchronize the protobuf copy.
+    pub fn set_button(self, bit: u64, down: bool) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let mut ok = true;
+            let base = self.base();
+            let pb = if base != 0 {
+                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+            } else {
+                0
+            };
+            for address in [
+                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                if address == PB_BUTTON_VALUE {
+                    continue;
+                }
+                for index in 0..3 {
+                    let old = read_command::<u64>(address + index * 8).unwrap_or(0);
+                    let value = if index == 0 && down {
+                        old | bit
+                    } else {
+                        old & !bit
+                    };
+                    ok &= guard.write(address + index * 8, value);
+                }
+            }
+            if pb != 0 {
+                set_bits(pb, 7);
+                if base != 0 {
+                    set_bits(base, BASE_BITS_BUTTON_PB);
+                }
+            }
+            ok
+        }
+    }
+
+    #[inline]
+    pub fn forward_move(self) -> f32 {
+        unsafe { read_command::<f32>(self.base() + BASE_FORWARD_MOVE).unwrap_or(0.0) }
+    }
+
+    pub fn set_forward_move(self, value: f32) -> bool {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            set_bits(base, BASE_BITS_FORWARD_MOVE);
+            guarded_write(base + BASE_FORWARD_MOVE, value)
+        }
+    }
+
+    #[inline]
+    pub fn side_move(self) -> f32 {
+        unsafe { read_command::<f32>(self.base() + BASE_SIDE_MOVE).unwrap_or(0.0) }
+    }
+
+    pub fn set_side_move(self, value: f32) -> bool {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            set_bits(base, BASE_BITS_SIDE_MOVE);
+            guarded_write(base + BASE_SIDE_MOVE, value)
+        }
+    }
+
+    #[inline]
+    pub fn up_move(self) -> f32 {
+        unsafe { read_command::<f32>(self.base() + BASE_UP_MOVE).unwrap_or(0.0) }
+    }
+
+    pub fn set_up_move(self, value: f32) -> bool {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            set_bits(base, BASE_BITS_UP_MOVE);
+            guarded_write(base + BASE_UP_MOVE, value)
+        }
+    }
+
+    #[inline]
+    pub fn mouse_dx(self) -> i32 {
+        unsafe { memory::read_i32(self.base() + BASE_MOUSE_DX).unwrap_or(0) }
+    }
+
+    #[inline]
+    pub fn mouse_dy(self) -> i32 {
+        unsafe { memory::read_i32(self.base() + BASE_MOUSE_DY).unwrap_or(0) }
+    }
+
+    pub fn set_mouse_delta(self, dx: i32, dy: i32) -> bool {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            set_bits(base, BASE_BITS_MOUSE_DX | BASE_BITS_MOUSE_DY);
+            guarded_write(base + BASE_MOUSE_DX, dx) & guarded_write(base + BASE_MOUSE_DY, dy)
+        }
+    }
+
+    #[inline]
+    pub fn client_tick(self) -> i32 {
+        unsafe { memory::read_i32(self.base() + BASE_CLIENT_TICK).unwrap_or(0) }
+    }
+
+    pub fn set_client_tick(self, tick: i32) -> bool {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            set_bits(base, 0x20);
+            guarded_write(base + BASE_CLIENT_TICK, tick)
+        }
+    }
+
+    /// Флаги локального пехотинца (m_fFlags).
+    pub fn local_flags() -> u32 {
+        unsafe {
+            crate::pawn::Pawn::local()
+                .and_then(|pawn| read_command::<u32>(pawn.address + PAWN_FLAGS))
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn local_velocity() -> Vec3 {
+        unsafe {
+            crate::pawn::Pawn::local()
+                .and_then(|pawn| read_command::<[f32; 3]>(pawn.address + PAWN_VELOCITY))
+                .map(|v| Vec3::new(v[0], v[1], v[2]))
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn local_eye_position() -> Option<Vec3> {
+        let pawn = unsafe { crate::pawn::Pawn::local() }?;
+        pawn.eye_position()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static TEST_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TEST_ARENA: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    unsafe extern "system" fn allocate_test_step(arena: usize) -> usize {
+        TEST_ARENA.store(arena, std::sync::atomic::Ordering::Relaxed);
+        TEST_STEP.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    unsafe extern "system" fn append_test_step(field: usize, step: usize) -> usize {
+        memory::write(field + REPEATED_COUNT, 1i32);
+        step
+    }
+    #[test]
+    fn heap_owned_subtick_calls_native_allocator_with_null_arena() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut field = [0usize; 4];
+        let mut step = [0u64; 8];
+        let address = step.as_mut_ptr() as usize;
+        TEST_STEP.store(address, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            assert_eq!(
+                allocate_subtick(
+                    field.as_mut_ptr() as usize,
+                    allocate_test_step,
+                    append_test_step
+                ),
+                Some(address)
+            );
+            assert_eq!(TEST_ARENA.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(
+                memory::read::<i32>(field.as_ptr() as usize + REPEATED_COUNT),
+                Some(1)
+            );
+        }
+    }
+    #[test]
+    fn ring_cursor_wraps_and_rejects_stale_or_unbuilt_commands() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut ring = vec![0u64; (COMMAND_RING_SEQUENCE + 16) / 8];
+        let mut base = [0u64; 32];
+        let address = ring.as_mut_ptr() as usize;
+        let sequence = 151;
+        let command = address + COMMAND_RING_STRIDE;
+        unsafe {
+            memory::write(command + CMD_COMMAND_NUMBER, sequence as i64);
+            memory::write(command + CMD_BASE_CMD, base.as_mut_ptr() as usize);
+            assert_eq!(
+                UserCmd::from_ring_cursor((address, sequence))
+                    .unwrap()
+                    .address(),
+                command
+            );
+            assert!(UserCmd::from_ring_cursor((address, 1)).is_none());
+            assert!(UserCmd::from_ring_cursor((address, 0)).is_none());
+            memory::write(command + CMD_BASE_CMD, 0usize);
+            assert!(UserCmd::from_ring_cursor((address, sequence)).is_none());
+        }
+    }
+    #[test]
+    fn create_move_advance_selects_new_command_not_readable_previous_command() {
+        let mut ring = vec![0u64; (COMMAND_RING_SEQUENCE + 16) / 8];
+        let mut previous_base = [0u64; 32];
+        let mut current_base = [0u64; 32];
+        let ring_ptr = ring.as_mut_ptr() as usize;
+        let previous = ring_ptr;
+        let current = ring_ptr + COMMAND_RING_STRIDE;
+        unsafe {
+            memory::write(previous + CMD_COMMAND_NUMBER, 150i64);
+            memory::write(previous + CMD_BASE_CMD, previous_base.as_mut_ptr() as usize);
+            memory::write(current + CMD_COMMAND_NUMBER, 151i64);
+            memory::write(current + CMD_BASE_CMD, current_base.as_mut_ptr() as usize);
+            assert!(UserCmd::from_raw(previous).is_some());
+            assert_eq!(
+                UserCmd::from_new_ring_command((ring_ptr, 150), (ring_ptr, 151))
+                    .unwrap()
+                    .address(),
+                current
+            );
+            assert!(UserCmd::from_new_ring_command((ring_ptr, 150), (ring_ptr, 150)).is_none());
+            assert!(UserCmd::from_new_ring_command((ring_ptr, 151), (ring_ptr, 150)).is_none());
+            assert!(UserCmd::from_new_ring_command((ring_ptr, 150), (ring_ptr, 152)).is_none());
+            assert!(UserCmd::from_new_ring_command((ring_ptr + 8, 150), (ring_ptr, 151)).is_none());
+            memory::write(current + CMD_COMMAND_NUMBER, 1i64);
+            assert!(UserCmd::from_new_ring_command((ring_ptr, 150), (ring_ptr, 151)).is_none());
+        }
+    }
+    #[test]
+    fn jump_replay_reuses_edge_and_aa_preserves_transitions_and_events() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 16];
+        let mut step = [0u64; 8];
+        let mut rep = [1u64, step.as_mut_ptr() as u64];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        let pb = buttons.as_mut_ptr() as usize;
+        let event = step.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_BUTTON_STATE, pb);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            memory::write(event + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(event + PB_HAS_BITS, 7u32);
+            memory::write(event + SUBTICK_WHEN, 0.0f32);
+            for word in [
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                memory::write(word, IN_ATTACK | IN_FORWARD);
+                memory::write(word + 8, IN_FORWARD);
+                memory::write(word + 16, IN_USE);
+            }
+            crate::mutation::set_allowed(true);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(address).unwrap();
+            for _ in 0..3 {
+                assert!(cmd.write_jump(true, true, 0.4));
+                assert_eq!(
+                    memory::read::<i32>(b + BASE_SUBTICK_FIELD + REPEATED_COUNT),
+                    Some(1)
+                );
+                assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.4, true)]);
+            }
+            assert!(cmd.set_forward_move(-1.0));
+            assert!(cmd.sync_movement_held_buttons());
+            assert!(cmd.buttons() & IN_BACK != 0 && cmd.buttons() & IN_ATTACK != 0);
+            assert_eq!(
+                memory::read::<u64>(address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8),
+                Some(IN_FORWARD | IN_JUMP)
+            );
+            assert_eq!(
+                memory::read::<u64>(address + CMD_BUTTONS + CMD_BUTTON_VALUE + 16),
+                Some(IN_USE)
+            );
+            assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.4, true)]);
+            assert!(cmd.write_jump(false, true, 0.0));
+            assert_eq!(cmd.buttons() & IN_JUMP, 0);
+            assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.0, false)]);
+            let mut retry_step = [0u64; 8];
+            let retry_address = retry_step.as_mut_ptr() as usize;
+            let mut retry_rep = [2u64, event as u64, retry_address as u64];
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                retry_rep.as_mut_ptr() as usize,
+            );
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 2i32);
+            memory::write(retry_address + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(retry_address + PB_HAS_BITS, 7u32);
+            for _ in 0..3 {
+                assert!(cmd.write_jump_cycle(true, true, 0.001, true));
+                assert_eq!(
+                    cmd.movement_steps(IN_JUMP),
+                    vec![(IN_JUMP, 0.0, false), (IN_JUMP, 0.001, true)]
+                );
+                assert_eq!(
+                    memory::read::<i32>(b + BASE_SUBTICK_FIELD + REPEATED_COUNT),
+                    Some(2)
+                );
+                assert_ne!(cmd.buttons() & IN_ATTACK, 0);
+                assert_ne!(cmd.buttons() & IN_JUMP, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn movement_writes_preserve_protobuf_header_and_clear_subtick_jump() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 16];
+        let mut step = [0u64; 8];
+        let mut rep = [1u64, step.as_mut_ptr() as u64];
+        let command_address = command.as_mut_ptr() as usize;
+        let base_address = base.as_mut_ptr() as usize;
+        let buttons_address = buttons.as_mut_ptr() as usize;
+        let step_address = step.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(command_address + CMD_BASE_CMD, base_address);
+            memory::write(base_address + BASE_BUTTON_STATE, buttons_address);
+            memory::write(base_address + 8, 0x123456789ABCDEF0u64);
+            memory::write(base_address + PB_CACHED_BITS, 123u32);
+            // Literal offsets from build 14201 dump, independent of accessor aliases.
+            memory::write(base_address + 0x48, 0x1234ABCDusize);
+            memory::write(base_address + 0x50, 456i32);
+            memory::write(base_address + 0x54, 789i32);
+            memory::write(base_address + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(
+                base_address + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            for i in 0..3 {
+                memory::write(
+                    command_address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8,
+                    IN_JUMP | IN_DUCK,
+                );
+                memory::write(buttons_address + PB_BUTTON_VALUE + i * 8, IN_JUMP | IN_DUCK);
+            }
+            memory::write(step_address + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(step_address + SUBTICK_PRESSED, true);
+            let cmd = UserCmd::from_raw(command_address).unwrap();
+            crate::mutation::set_allowed(false);
+            assert!(!cmd.set_forward_move(0.75));
+            assert_eq!(cmd.forward_move(), 0.0);
+            crate::mutation::set_allowed(true);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            let _reset = Reset;
+            assert!(cmd.set_forward_move(0.75));
+            assert_eq!(
+                memory::read::<u64>(base_address + 8),
+                Some(0x123456789ABCDEF0)
+            );
+            assert_eq!(
+                memory::read::<u32>(base_address + PB_CACHED_BITS),
+                Some(123)
+            );
+            assert_eq!(
+                memory::read::<u32>(base_address + PB_HAS_BITS).unwrap() & BASE_BITS_FORWARD_MOVE,
+                BASE_BITS_FORWARD_MOVE
+            );
+            assert_eq!(memory::read::<f32>(base_address + 0x58), Some(0.75));
+            assert_eq!(memory::read::<usize>(base_address + 0x48), Some(0x1234ABCD));
+            assert_eq!(memory::read::<i32>(base_address + 0x50), Some(456));
+            assert_eq!(cmd.client_tick(), 789);
+            cmd.clear_button_events(IN_JUMP);
+            for i in 0..3 {
+                assert_eq!(
+                    memory::read::<u64>(command_address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8),
+                    Some(IN_DUCK)
+                );
+                assert_eq!(
+                    memory::read::<u64>(buttons_address + PB_BUTTON_VALUE + i * 8),
+                    Some(IN_DUCK)
+                );
+            }
+            assert_eq!(memory::read::<u64>(step_address + SUBTICK_BUTTON), Some(0));
+            assert_eq!(
+                memory::read::<bool>(step_address + SUBTICK_PRESSED),
+                Some(false)
+            );
+            assert!(cmd.set_button(IN_DUCK, true));
+            assert_eq!(
+                memory::read::<u64>(buttons_address + PB_BUTTON_VALUE + 8),
+                Some(0)
+            );
+            assert_eq!(
+                memory::read::<u64>(buttons_address + PB_BUTTON_VALUE + 16),
+                Some(0)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod shot_history_tests {
+    use super::*;
+    #[test]
+    fn trigger_uses_last_history_and_preserves_scroll_base_view_and_jump_events() {
+        let _serial = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, event, _guard| unsafe {
+            let mut entries = [[0u64; 16]; 2];
+            let mut angles = [[0u64; 8]; 2];
+            let mut base_angle = [0u64; 8];
+            let first = entries[0].as_mut_ptr() as usize;
+            let last = entries[1].as_mut_ptr() as usize;
+            let mut rep = [2usize, first, last];
+            for (index, entry) in [first, last].into_iter().enumerate() {
+                memory::write(
+                    entry + HISTORY_VIEW_ANGLES,
+                    angles[index].as_mut_ptr() as usize,
+                );
+                memory::write(entry + PB_HAS_BITS, HISTORY_BITS_PLAYER_TICK);
+                memory::write(entry + HISTORY_PLAYER_TICK_COUNT, 201i32 + index as i32);
+                memory::write(
+                    angles[index].as_mut_ptr() as usize + PB_ANGLE_VALUE,
+                    [1.0f32, 2.0, 3.0],
+                );
+            }
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, 2i32);
+            memory::write(cmd.address() + CMD_HISTORY_REP, rep.as_mut_ptr() as usize);
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, 0i32);
+            memory::write(
+                cmd.base() + BASE_VIEW_ANGLES,
+                base_angle.as_mut_ptr() as usize,
+            );
+            memory::write(
+                base_angle.as_mut_ptr() as usize + PB_ANGLE_VALUE,
+                [12.0f32, 17.0, 2.0],
+            );
+            memory::write(
+                cmd.address() + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                [IN_JUMP, 0, IN_DUCK],
+            );
+            memory::write(event + PB_HAS_BITS, 7u32);
+            memory::write(event + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(event + SUBTICK_PRESSED, true);
+            memory::write(event + SUBTICK_WHEN, 0.4f32);
+            assert_eq!(cmd.primary_shot_tick(), Some(201));
+            assert_eq!(cmd.trigger_shot_sample().unwrap().0, Some(202));
+            assert!(cmd.set_trigger_shot(QAngle::new(4.0, 5.0, 0.0)));
+            assert_eq!(
+                memory::read::<i32>(cmd.address() + CMD_ATTACK1_HISTORY),
+                Some(1)
+            );
+            assert_eq!(cmd.primary_shot_tick(), Some(202));
+            assert_eq!(
+                memory::read::<[u64; 3]>(cmd.address() + CMD_BUTTONS + CMD_BUTTON_VALUE),
+                Some([IN_JUMP | IN_ATTACK, IN_ATTACK, IN_DUCK])
+            );
+            assert_eq!(
+                memory::read::<[f32; 3]>(base_angle.as_ptr() as usize + PB_ANGLE_VALUE),
+                Some([12.0, 17.0, 2.0])
+            );
+            for angle in &angles {
+                assert_eq!(
+                    memory::read::<[f32; 3]>(angle.as_ptr() as usize + PB_ANGLE_VALUE),
+                    Some([4.0, 5.0, 3.0])
+                );
+            }
+            assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.4, true)]);
+            // No history requires no native subtick allocation or fake index.
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, 0i32);
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, -1i32);
+            assert!(cmd.set_trigger_shot(QAngle::new(4.0, 5.0, 0.0)));
+            assert_eq!(
+                memory::read::<i32>(cmd.address() + CMD_ATTACK1_HISTORY),
+                Some(-1)
+            );
+            assert_eq!(cmd.subtick_count(), 1);
+        });
+    }
+    #[test]
+    fn ordinary_aa_updates_base_and_history_preserves_jump_and_rejects_indexed_shots() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, step, _| unsafe {
+            let mut base_angles = [0u64; 8];
+            let mut entries = [[0u64; 16]; 3];
+            let mut angles = [[0u64; 8]; 3];
+            let mut rep = [3usize, 0, 0, 0];
+            memory::write(
+                cmd.base() + BASE_VIEW_ANGLES,
+                base_angles.as_mut_ptr() as usize,
+            );
+            memory::write(
+                base_angles.as_mut_ptr() as usize + PB_ANGLE_VALUE,
+                [23.0f32, 10.0, 0.0],
+            );
+            memory::write(cmd.base() + BASE_FORWARD_MOVE, 1.0f32);
+            memory::write(
+                cmd.address() + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                IN_FORWARD | IN_JUMP,
+            );
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, 3i32);
+            memory::write(cmd.address() + CMD_HISTORY_REP, rep.as_mut_ptr() as usize);
+            for i in 0..3 {
+                let entry = entries[i].as_mut_ptr() as usize;
+                let angle = angles[i].as_mut_ptr() as usize;
+                rep[i + 1] = entry;
+                memory::write(
+                    entry + PB_HAS_BITS,
+                    HISTORY_BITS_VIEW_ANGLES | HISTORY_BITS_PLAYER_TICK,
+                );
+                memory::write(entry + HISTORY_VIEW_ANGLES, angle);
+                memory::write(entry + HISTORY_PLAYER_TICK_COUNT, 100 + i as i32);
+                memory::write(
+                    angle + PB_ANGLE_VALUE,
+                    [23.0f32 + i as f32, 10.0 + i as f32, 0.0],
+                );
+            }
+            memory::write(step + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            memory::write(step + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(step + SUBTICK_PRESSED, true);
+            memory::write(step + SUBTICK_WHEN, 0.4f32);
+            let pose = QAngle::new(89.0, -170.0, 0.0);
+            for _ in 0..3 {
+                assert!(cmd.set_antiaim_angles(pose));
+                assert_eq!(cmd.view_angles(), Some(pose));
+                assert_eq!(cmd.last_history_view(), Some(pose));
+                assert!((cmd.forward_move() + 1.0).abs() < 0.0001);
+                assert!(cmd.side_move().abs() < 0.0001);
+                for i in 0..3 {
+                    assert_eq!(
+                        memory::read::<[f32; 3]>(angles[i].as_ptr() as usize + PB_ANGLE_VALUE),
+                        Some([89.0, -170.0, 0.0])
+                    );
+                    assert_eq!(
+                        memory::read::<i32>(
+                            entries[i].as_ptr() as usize + HISTORY_PLAYER_TICK_COUNT
+                        ),
+                        Some(100 + i as i32)
+                    );
+                }
+                assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.4, true)]);
+            }
+            memory::write(cmd.address() + CMD_MESSAGE + PB_HAS_BITS, 0x20u32);
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, 1i32);
+            assert!(!cmd.set_antiaim_angles(QAngle::default()));
+            assert_eq!(cmd.view_angles(), Some(pose));
+            assert_eq!(cmd.last_history_view(), Some(pose));
+            memory::write(cmd.address() + CMD_MESSAGE + PB_HAS_BITS, 0u32);
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, MAX_HISTORY_ENTRIES + 1);
+            assert!(!cmd.set_antiaim_angles(QAngle::default()));
+            assert_eq!(cmd.view_angles(), Some(pose));
+        });
+    }
+
+    #[test]
+    fn shot_seed_tick_uses_selected_history_sample_and_requires_its_has_bit() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, _, _| unsafe {
+            let mut entries = [[0u64; 16]; 2];
+            let first = entries[0].as_mut_ptr() as usize;
+            let second = entries[1].as_mut_ptr() as usize;
+            let mut rep = [2usize, first, second];
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, 2i32);
+            memory::write(cmd.address() + CMD_HISTORY_REP, rep.as_mut_ptr() as usize);
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, -1i32);
+            memory::write(first + PB_HAS_BITS, HISTORY_BITS_PLAYER_TICK);
+            memory::write(second + PB_HAS_BITS, HISTORY_BITS_PLAYER_TICK);
+            memory::write(first + HISTORY_PLAYER_TICK_COUNT, 100i32);
+            memory::write(second + HISTORY_PLAYER_TICK_COUNT, 101i32);
+            assert_eq!(cmd.primary_shot_tick(), Some(101));
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, 0i32);
+            assert_eq!(cmd.primary_shot_tick(), Some(100));
+            memory::write(first + PB_HAS_BITS, 0u32);
+            assert_eq!(cmd.primary_shot_tick(), None);
+            let mut positions = [[0u64; 8]; 2];
+            let p0 = positions[0].as_mut_ptr() as usize;
+            let p1 = positions[1].as_mut_ptr() as usize;
+            memory::write(first + PB_HAS_BITS, HISTORY_BITS_SHOOT_POSITION);
+            memory::write(second + PB_HAS_BITS, HISTORY_BITS_SHOOT_POSITION);
+            memory::write(first + HISTORY_SHOOT_POSITION, p0);
+            memory::write(second + HISTORY_SHOOT_POSITION, p1);
+            memory::write(p0 + PB_ANGLE_VALUE, Vec3::new(10.0, 20.0, 64.0));
+            memory::write(p1 + PB_ANGLE_VALUE, Vec3::new(12.0, 20.0, 64.0));
+            assert_eq!(
+                cmd.primary_shot_position(),
+                Some(Vec3::new(10.0, 20.0, 64.0))
+            );
+            memory::write(cmd.address() + CMD_ATTACK1_HISTORY, -1i32);
+            assert_eq!(
+                cmd.primary_shot_position(),
+                Some(Vec3::new(12.0, 20.0, 64.0))
+            );
+            memory::write(p1 + PB_ANGLE_VALUE, Vec3::new(f32::NAN, 20.0, 64.0));
+            assert_eq!(cmd.primary_shot_position(), None);
+            memory::write(second + PB_HAS_BITS, 0u32);
+            assert_eq!(cmd.primary_shot_position(), None);
+        });
+    }
+
+    #[test]
+    fn clearing_movement_from_a_combined_event_keeps_the_jump_press() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, step, _| unsafe {
+            memory::write(step + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            memory::write(step + SUBTICK_BUTTON, IN_JUMP | IN_FORWARD);
+            memory::write(step + SUBTICK_PRESSED, true);
+            cmd.clear_button_events(IN_FORWARD);
+            assert_eq!(memory::read::<u64>(step + SUBTICK_BUTTON), Some(IN_JUMP));
+            assert_eq!(memory::read::<u8>(step + SUBTICK_PRESSED), Some(1));
+        });
+    }
+
+    #[test]
+    fn action_subticks_sort_stably_without_changing_the_messages() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut steps = [[0u64; 8]; 3];
+        let pointers = steps
+            .iter_mut()
+            .map(|step| step.as_mut_ptr() as usize)
+            .collect::<Vec<_>>();
+        let mut rep = [3usize, pointers[0], pointers[1], pointers[2]];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 3i32);
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            for (step, when) in pointers.iter().zip([0.75f32, 0.0, 0.75]) {
+                memory::write(*step + SUBTICK_WHEN, when);
+                memory::write(*step + SUBTICK_BUTTON, IN_JUMP);
+            }
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let guard = crate::mutation::acquire().unwrap();
+            let cmd = UserCmd::from_raw(address).unwrap();
+            assert!(cmd.sort_subtick_events(&guard));
+            assert_eq!(rep, [3, pointers[1], pointers[0], pointers[2]]);
+            for step in pointers {
+                assert_eq!(memory::read::<u64>(step + SUBTICK_BUTTON), Some(IN_JUMP));
+            }
+        }
+    }
+
+    fn with_subtick(test: impl FnOnce(UserCmd, usize, &crate::mutation::MutationGuard)) {
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let mut step = [0u64; 8];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        let s = step.as_mut_ptr() as usize;
+        let mut rep = [1usize, s];
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            memory::write(s, 0x1111_2222usize);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let guard = crate::mutation::acquire().unwrap();
+            test(UserCmd::from_raw(address).unwrap(), s, &guard);
+        }
+    }
+
+    #[test]
+    fn repeated_jump_press_reuses_its_subtick_without_growing_the_array() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, step, guard| unsafe {
+            memory::write(step + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            memory::write(step + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(step + SUBTICK_PRESSED, true);
+            memory::write(step + SUBTICK_WHEN, 0.0f32);
+            for _ in 0..100 {
+                cmd.clear_button_events(IN_JUMP);
+                assert_eq!(
+                    cmd.reuse_button_subtick(IN_JUMP, 0.0, true, guard),
+                    Some(true)
+                );
+                assert!(cmd.press_button(IN_JUMP));
+                assert_eq!(
+                    memory::read::<i32>(cmd.base() + BASE_SUBTICK_FIELD + REPEATED_COUNT),
+                    Some(1)
+                );
+            }
+            assert_eq!(memory::read::<usize>(step), Some(0x1111_2222));
+            assert_eq!(memory::read::<u64>(step + SUBTICK_BUTTON), Some(IN_JUMP));
+            assert_eq!(memory::read::<u8>(step + SUBTICK_PRESSED), Some(1));
+            assert_eq!(cmd.reuse_button_subtick(IN_JUMP, 0.5, true, guard), None);
+            assert_eq!(cmd.reuse_button_subtick(0, 0.0, false, guard), None);
+        });
+    }
+
+    #[test]
+    fn braking_clears_analog_events_but_keeps_jump_time_yaw_and_header() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, step, _| unsafe {
+            memory::write(step + PB_HAS_BITS, 0x7fu32);
+            memory::write(step + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(step + SUBTICK_PRESSED, true);
+            memory::write(step + SUBTICK_WHEN, 0.25f32);
+            memory::write(step + SUBTICK_ANALOG_FORWARD, [0.5f32, -0.5]);
+            memory::write(step + SUBTICK_YAW_DELTA, 3.0f32);
+            assert!(cmd.clear_analog_movement_events());
+            assert_eq!(
+                memory::read::<[f32; 2]>(step + SUBTICK_ANALOG_FORWARD),
+                Some([0.0, 0.0])
+            );
+            assert_eq!(
+                memory::read::<u32>(step + PB_HAS_BITS),
+                Some(0x7f & !SUBTICK_ANALOG_BITS)
+            );
+            assert_eq!(memory::read::<u64>(step + SUBTICK_BUTTON), Some(IN_JUMP));
+            assert_eq!(memory::read::<u8>(step + SUBTICK_PRESSED), Some(1));
+            assert_eq!(memory::read::<f32>(step + SUBTICK_WHEN), Some(0.25));
+            assert_eq!(memory::read::<f32>(step + SUBTICK_YAW_DELTA), Some(3.0));
+            assert_eq!(memory::read::<usize>(step), Some(0x1111_2222));
+        });
+    }
+    #[test]
+    fn jump_press_publishes_transition_without_changing_other_buttons() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        unsafe {
+            let address = command.as_mut_ptr() as usize;
+            let b = base.as_mut_ptr() as usize;
+            let pb = buttons.as_mut_ptr() as usize;
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_BUTTON_STATE, pb);
+            memory::write(
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                [IN_DUCK, IN_ATTACK, IN_RELOAD],
+            );
+            memory::write(pb + PB_BUTTON_VALUE, [IN_DUCK, IN_ATTACK, IN_RELOAD]);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(address).unwrap();
+            assert!(cmd.press_button(IN_JUMP));
+            for at in [
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                assert_eq!(
+                    memory::read::<[u64; 3]>(at),
+                    Some([IN_DUCK | IN_JUMP, IN_ATTACK | IN_JUMP, IN_RELOAD])
+                );
+            }
+        }
+    }
+    #[test]
+    fn analog_trajectory_preserves_jump_and_command_angles_during_replay() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        const STEP_COUNT: usize = MAX_MOVEMENT_TRAJECTORY_STEPS;
+        {
+            let mut command = [0u64; 32];
+            let mut base = [0u64; 32];
+            let mut buttons = [0u64; 8];
+            let mut angles = [0u64; 8];
+            let mut steps = [[0u64; 8]; STEP_COUNT + 2];
+            let pointers = steps
+                .iter_mut()
+                .map(|s| s.as_mut_ptr() as usize)
+                .collect::<Vec<_>>();
+            let n = STEP_COUNT + 1;
+            let mut rep = vec![n];
+            rep.extend_from_slice(&pointers[..n]);
+            let address = command.as_mut_ptr() as usize;
+            let b = base.as_mut_ptr() as usize;
+            unsafe {
+                memory::write(address + CMD_BASE_CMD, b);
+                memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
+                memory::write(b + BASE_VIEW_ANGLES, angles.as_mut_ptr() as usize);
+                memory::write(
+                    angles.as_mut_ptr() as usize + PB_ANGLE_VALUE,
+                    [89.0f32, 180.0, 0.0],
+                );
+                memory::write(
+                    address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                    IN_JUMP | IN_MOVELEFT,
+                );
+                memory::write(pointers[0] + PB_HAS_BITS, 7u32);
+                memory::write(pointers[0] + SUBTICK_BUTTON, IN_JUMP);
+                memory::write(pointers[0] + SUBTICK_PRESSED, true);
+                memory::write(pointers[0] + SUBTICK_WHEN, 0.5f32);
+                let moves = std::array::from_fn::<_, STEP_COUNT, _>(|i| {
+                    let angle = (170.0 + i as f32 * 8.0).to_radians();
+                    (angle.cos(), angle.sin())
+                });
+                for i in 0..n - 1 {
+                    memory::write(
+                        pointers[i + 1] + SUBTICK_WHEN,
+                        if i == STEP_COUNT {
+                            f32::from_bits(1.0f32.to_bits() - 1)
+                        } else {
+                            i as f32 / STEP_COUNT as f32
+                        },
+                    );
+                }
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        crate::mutation::set_allowed(false);
+                    }
+                }
+                crate::mutation::set_allowed(true);
+                let _reset = Reset;
+                let cmd = UserCmd::from_raw(address).unwrap();
+                assert!(cmd.write_movement_trajectory(
+                    rep.as_mut_ptr() as usize,
+                    pointers[..n].to_vec(),
+                    1,
+                    &moves,
+                    (0.3, -0.2),
+                ));
+                assert_eq!(cmd.view_angles(), Some(QAngle::new(89.0, 180.0, 0.0)));
+                assert_eq!(
+                    memory::read::<u64>(pointers[0] + SUBTICK_BUTTON),
+                    Some(IN_JUMP)
+                );
+                assert_eq!(memory::read::<u8>(pointers[0] + SUBTICK_PRESSED), Some(1));
+                let mut last = -1.0;
+                for p in &rep[1..] {
+                    let time = memory::read::<f32>(*p + SUBTICK_WHEN).unwrap();
+                    assert!(time >= last && time < 1.0);
+                    last = time;
+                }
+                {
+                    let mut result = (0.3, -0.2);
+                    for (i, p) in pointers[1..n].iter().enumerate() {
+                        let delta = memory::read::<[f32; 2]>(*p + SUBTICK_ANALOG_FORWARD).unwrap();
+                        result.0 += delta[0];
+                        result.1 += delta[1];
+                        assert!((result.0 - moves[i].0).abs() < 0.0001);
+                        assert!((result.1 - moves[i].1).abs() < 0.0001);
+                    }
+                    assert!(
+                        (result.0 - moves[STEP_COUNT - 1].0).abs() < 0.0001
+                            && (result.1 - moves[STEP_COUNT - 1].1).abs() < 0.0001
+                    );
+                }
+                // Production replay must reuse the 32-step trajectory without
+                // native allocation, duplicate pointers, or a lost jump edge.
+                memory::write(
+                    b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                    rep.as_mut_ptr() as usize,
+                );
+                for _ in 0..20 {
+                    assert!(cmd.movement_trajectory(&moves, (0.3, -0.2)));
+                    assert_eq!(
+                        memory::read::<i32>(b + BASE_SUBTICK_FIELD + REPEATED_COUNT),
+                        Some(n as i32)
+                    );
+                    let mut active = rep[1..n + 1].to_vec();
+                    active.sort_unstable();
+                    active.dedup();
+                    assert_eq!(active.len(), n);
+                    assert_eq!(
+                        memory::read::<u64>(pointers[0] + SUBTICK_BUTTON),
+                        Some(IN_JUMP)
+                    );
+                    assert_eq!(memory::read::<u8>(pointers[0] + SUBTICK_PRESSED), Some(1));
+                }
+                let mut next_steps = [[0u64; 8]; STEP_COUNT + 1];
+                let extra = n - 1;
+                let mut next = rep[1..n + 1].to_vec();
+                for (i, step) in next_steps.iter_mut().take(extra).enumerate() {
+                    let p = step.as_mut_ptr() as usize;
+                    memory::write(
+                        p + SUBTICK_WHEN,
+                        if i == STEP_COUNT {
+                            f32::from_bits(1.0f32.to_bits() - 1)
+                        } else {
+                            i as f32 / STEP_COUNT as f32
+                        },
+                    );
+                    next.push(p);
+                }
+                rep.resize(1 + next.len(), 0);
+                assert!(cmd.write_movement_trajectory(
+                    rep.as_mut_ptr() as usize,
+                    next,
+                    n,
+                    &moves,
+                    (0.3, -0.2),
+                ));
+                assert_eq!(
+                    memory::read::<i32>(b + BASE_SUBTICK_FIELD + REPEATED_COUNT),
+                    Some(n as i32)
+                );
+                assert_eq!(
+                    rep[1..n + 1]
+                        .iter()
+                        .filter(
+                            |&&p| memory::read::<u64>(p + SUBTICK_BUTTON).unwrap() & IN_JUMP != 0
+                        )
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    #[test]
+    fn quantized_frame_keeps_jump_orders_events_and_restores_yaw() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let mut steps = [[0u64; 8]; 3];
+        let entries = steps
+            .iter_mut()
+            .map(|s| s.as_mut_ptr() as usize)
+            .collect::<Vec<_>>();
+        let mut rep = [3usize, entries[0], entries[1], entries[2]];
+        let address = command.as_mut_ptr() as usize;
+        let base_address = base.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, base_address);
+            memory::write(
+                base_address + BASE_BUTTON_STATE,
+                buttons.as_mut_ptr() as usize,
+            );
+            memory::write(
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                IN_JUMP | IN_MOVELEFT,
+            );
+            memory::write(entries[0] + PB_HAS_BITS, 0x1fu32);
+            memory::write(entries[0] + SUBTICK_WHEN, 0.25f32);
+            memory::write(entries[0] + SUBTICK_BUTTON, IN_JUMP | IN_MOVELEFT);
+            memory::write(entries[0] + SUBTICK_PRESSED, true);
+            memory::write(entries[0] + SUBTICK_ANALOG_FORWARD, [0.2f32, 0.5]);
+            memory::write(entries[1] + SUBTICK_WHEN, 0.0f32);
+            memory::write(
+                entries[2] + SUBTICK_WHEN,
+                f32::from_bits(1.0f32.to_bits() - 1),
+            );
+            for &step in &entries {
+                memory::write(step + PB_ARENA_METADATA, 0x12345678usize);
+            }
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(address).unwrap();
+            assert!(cmd.write_quantized_frame(rep.as_mut_ptr() as usize, entries.clone(), 37.0));
+            assert_eq!(&rep[1..], &[entries[1], entries[0], entries[2]]);
+            assert_eq!(
+                memory::read::<u64>(entries[0] + SUBTICK_BUTTON),
+                Some(IN_JUMP)
+            );
+            assert_eq!(memory::read::<u8>(entries[0] + SUBTICK_PRESSED), Some(1));
+            assert_eq!(
+                memory::read::<u32>(entries[0] + PB_HAS_BITS).unwrap() & 0x18,
+                0
+            );
+            assert_eq!(cmd.forward_move(), 1.0);
+            assert_eq!(cmd.side_move(), 0.0);
+            assert_eq!(cmd.buttons(), IN_JUMP | IN_FORWARD);
+            assert_eq!(
+                memory::read::<f32>(entries[1] + SUBTICK_YAW_DELTA),
+                Some(37.0)
+            );
+            assert_eq!(
+                memory::read::<f32>(entries[2] + SUBTICK_YAW_DELTA),
+                Some(0.0)
+            );
+            for &step in &entries {
+                assert_eq!(
+                    memory::read::<usize>(step + PB_ARENA_METADATA),
+                    Some(0x12345678)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yaw_correction_rotates_analog_subticks_and_preserves_action_buttons() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut angles = [0u64; 8];
+        let mut buttons = [0u64; 8];
+        let mut step = [0u64; 8];
+        let mut rep = [1usize, step.as_mut_ptr() as usize];
+        let address = command.as_mut_ptr() as usize;
+        let base_address = base.as_mut_ptr() as usize;
+        let step_address = step.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, base_address);
+            memory::write(
+                base_address + BASE_VIEW_ANGLES,
+                angles.as_mut_ptr() as usize,
+            );
+            memory::write(
+                base_address + BASE_BUTTON_STATE,
+                buttons.as_mut_ptr() as usize,
+            );
+            memory::write(base_address + BASE_FORWARD_MOVE, 1.0f32);
+            memory::write(
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                IN_FORWARD | IN_JUMP | IN_ATTACK,
+            );
+            memory::write(base_address + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(
+                base_address + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            memory::write(step_address + PB_HAS_BITS, 0x19u32);
+            memory::write(step_address + SUBTICK_ANALOG_FORWARD, 0.5f32);
+            memory::write(step_address + SUBTICK_ANALOG_LEFT, 0.0f32);
+            memory::write(step_address + SUBTICK_BUTTON, IN_FORWARD | IN_JUMP);
+            memory::write(step_address + SUBTICK_PRESSED, true);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(address).unwrap();
+            assert!(cmd.press_button(IN_JUMP));
+            assert!(cmd.set_base_view_angles(QAngle::new(0.0, 90.0, 0.0)));
+            assert!(cmd.forward_move().abs() < 0.0001);
+            assert!((cmd.side_move() + 1.0).abs() < 0.0001);
+            assert_eq!(cmd.buttons(), IN_MOVERIGHT | IN_JUMP | IN_ATTACK);
+            for start in [
+                address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                buttons.as_ptr() as usize + PB_BUTTON_VALUE,
+            ] {
+                assert_ne!(memory::read::<u64>(start + 8).unwrap() & IN_JUMP, 0);
+            }
+            assert_eq!(
+                memory::read::<u64>(buttons.as_ptr() as usize + PB_BUTTON_VALUE),
+                Some(cmd.buttons())
+            );
+            assert!(
+                memory::read::<f32>(step_address + SUBTICK_ANALOG_FORWARD)
+                    .unwrap()
+                    .abs()
+                    < 0.0001
+            );
+            assert!(
+                (memory::read::<f32>(step_address + SUBTICK_ANALOG_LEFT).unwrap() + 1.0).abs()
+                    < 0.0001
+            );
+            assert_eq!(
+                memory::read::<u64>(step_address + SUBTICK_BUTTON),
+                Some(IN_JUMP)
+            );
+            let movement = (cmd.forward_move(), cmd.side_move());
+            let subtick = memory::read::<[f32; 2]>(step_address + SUBTICK_ANALOG_FORWARD);
+            let button_state = memory::read::<[u64; 3]>(address + CMD_BUTTONS + CMD_BUTTON_VALUE);
+            for _ in 0..100 {
+                assert!(cmd.set_base_view_angles(QAngle::new(89.0, 90.0, 0.0)));
+                assert_eq!((cmd.forward_move(), cmd.side_move()), movement);
+                assert_eq!(
+                    memory::read::<[f32; 2]>(step_address + SUBTICK_ANALOG_FORWARD),
+                    subtick
+                );
+                assert_eq!(
+                    memory::read::<[u64; 3]>(address + CMD_BUTTONS + CMD_BUTTON_VALUE),
+                    button_state
+                );
+            }
+            // Releasing forward must subtract its rotated vector, without
+            // turning the edge into a multi-direction button mask.
+            memory::write(step_address + PB_HAS_BITS, 7u32);
+            memory::write(step_address + SUBTICK_BUTTON, IN_FORWARD);
+            memory::write(step_address + SUBTICK_PRESSED, false);
+            memory::write(step_address + SUBTICK_WHEN, 0.5f32);
+            memory::write(step_address + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+            assert!(cmd.set_base_view_angles(QAngle::new(89.0, 45.0, 0.0)));
+            let delta = memory::read::<[f32; 2]>(step_address + SUBTICK_ANALOG_FORWARD).unwrap();
+            let expected = crate::math::correct_movement(-1.0, 0.0, 90.0, 45.0).unwrap();
+            assert!((delta[0] - expected.0).abs() < 0.0001);
+            assert!((delta[1] - expected.1).abs() < 0.0001);
+            assert_eq!(memory::read::<u64>(step_address + SUBTICK_BUTTON), Some(0));
+            assert_eq!(memory::read::<u32>(step_address + PB_HAS_BITS), Some(0x1c));
+            assert_eq!(memory::read::<f32>(step_address + SUBTICK_WHEN), Some(0.5));
+        }
+    }
+
+    #[test]
+    fn shot_angles_preserve_unrelated_subticks_and_reject_invalid_index() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut base_angles = [0u64; 8];
+        let mut buttons = [0u64; 8];
+        let mut entries = [[0u64; 8]; 3];
+        let mut angles = [[0u64; 8]; 3];
+        let mut rep = [0usize; 4];
+        let command_ptr = command.as_mut_ptr() as usize;
+        let base_ptr = base.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(command_ptr + CMD_BASE_CMD, base_ptr);
+            memory::write(base_ptr + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
+            memory::write(
+                base_ptr + BASE_VIEW_ANGLES,
+                base_angles.as_mut_ptr() as usize,
+            );
+            for i in 0..3 {
+                let entry = entries[i].as_mut_ptr() as usize;
+                let angle = angles[i].as_mut_ptr() as usize;
+                rep[i + 1] = entry;
+                memory::write(entry + HISTORY_VIEW_ANGLES, angle);
+                memory::write(angle + PB_ANGLE_VALUE, [i as f32, 10.0 + i as f32, 0.0]);
+            }
+            rep[0] = 3;
+            memory::write(command_ptr + CMD_HISTORY_COUNT, 3i32);
+            memory::write(command_ptr + CMD_HISTORY_REP, rep.as_mut_ptr() as usize);
+            memory::write(command_ptr + CMD_ATTACK1_HISTORY, 1i32);
+            let cmd = UserCmd::from_raw(command_ptr).unwrap();
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            assert!(cmd.set_shot_view_angles(QAngle::new(12.0, 34.0, 0.0)));
+            for i in 0..3 {
+                let value =
+                    memory::read::<[f32; 3]>(angles[i].as_ptr() as usize + PB_ANGLE_VALUE).unwrap();
+                assert_eq!(
+                    value,
+                    if i == 1 {
+                        [12.0, 34.0, 0.0]
+                    } else {
+                        [i as f32, 10.0 + i as f32, 0.0]
+                    }
+                );
+            }
+            memory::write(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE, IN_ATTACK);
+            let shot = QAngle::new(12.0, 34.0, 0.0);
+            let pose = QAngle::new(89.0, -160.0, 0.0);
+            assert!(cmd.set_onshot_base_angles(shot, pose));
+            assert_eq!(cmd.view_angles(), Some(pose));
+            assert_eq!(
+                memory::read::<[f32; 3]>(angles[1].as_ptr() as usize + PB_ANGLE_VALUE),
+                Some([12.0, 34.0, 0.0])
+            );
+            assert!(!cmd.set_onshot_base_angles(QAngle::default(), QAngle::default()));
+            assert_eq!(cmd.view_angles(), Some(pose));
+            memory::write(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE, 0u64);
+            assert!(!cmd.set_onshot_base_angles(shot, QAngle::default()));
+            memory::write(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE, IN_ATTACK);
+            memory::write(command_ptr + CMD_ATTACK1_HISTORY, -1i32);
+            assert!(!cmd.set_onshot_base_angles(shot, QAngle::default()));
+            assert_eq!(cmd.view_angles(), Some(pose));
+            assert!(cmd.set_shot_view_angles(QAngle::new(20.0, 40.0, 0.0)));
+            assert_eq!(
+                memory::read::<[f32; 3]>(angles[1].as_ptr() as usize + PB_ANGLE_VALUE),
+                Some([12.0, 34.0, 0.0])
+            );
+            memory::write(command_ptr + CMD_ATTACK1_HISTORY, 9i32);
+            assert!(!cmd.set_shot_view_angles(QAngle::default()));
+            assert_eq!(cmd.view_angles(), Some(QAngle::new(20.0, 40.0, 0.0)));
+            memory::write(command_ptr + CMD_ATTACK1_HISTORY, -1i32);
+            memory::write(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE, IN_JUMP);
+            assert!(cmd.set_primary_shot(QAngle::new(15.0, 25.0, 0.0)));
+            assert_eq!(
+                memory::read::<i32>(command_ptr + CMD_ATTACK1_HISTORY),
+                Some(2)
+            );
+            assert_eq!(
+                memory::read::<[f32; 3]>(angles[2].as_ptr() as usize + PB_ANGLE_VALUE),
+                Some([15.0, 25.0, 0.0])
+            );
+            assert_eq!(
+                memory::read::<u32>(command_ptr + CMD_MESSAGE + PB_HAS_BITS).unwrap() & 0x20,
+                0x20
+            );
+            for word in 0..3 {
+                assert_ne!(
+                    memory::read::<u64>(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE + word * 8)
+                        .unwrap()
+                        & IN_ATTACK,
+                    0
+                );
+                assert_ne!(
+                    memory::read::<u64>(buttons.as_ptr() as usize + PB_BUTTON_VALUE + word * 8)
+                        .unwrap()
+                        & IN_ATTACK,
+                    0
+                );
+            }
+            assert_ne!(cmd.buttons() & IN_JUMP, 0);
+        }
+    }
+}

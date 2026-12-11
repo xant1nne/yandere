@@ -1,0 +1,23 @@
+# Build output
+/target/
+**/target/
+/dist/
+*.pdb
+
+# Large binary game assets (excluded; exceed GitHub file size limits, not source)
+resources/assets/*.bin
+
+# Logs
+$log
+*.log
+yandere_log.txt
+
+# Graphify cache
+graphify-out/cache/last_query_stamp
+graphify-out/cache/ast/
+graphify-out/.graphify_python
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
