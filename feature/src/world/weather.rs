@@ -634,61 +634,32 @@ pub fn on_frame(state: &GameState) {
     );
     let rgb = Vec3::new(particles.tint[0], particles.tint[1], particles.tint[2]);
     unsafe {
-        if mode == 0 {
-            // 3D snow resource contract:
-            // CP0 = player origin, CP1 = RGB tint (0..255),
-            // CP2 = (quantity 0.1..3.0, speed 0.1..3.0, collide=1.0),
-            // CP3 = world acceleration (wind_x, wind_y, -50.0), CP4 = (size, 0, 0).
-            (api.control_point)(manager, guard.effect, 0, &origin, 0);
-            (api.control_point)(manager, guard.effect, 1, &rgb, 0);
-            let quantity = (particles.density / 1000.0).clamp(0.1, 3.0);
-            let speed = particles.speed.clamp(0.1, 3.0);
-            (api.control_point)(
-                manager,
-                guard.effect,
-                2,
-                &Vec3::new(quantity, speed, 1.0),
-                0,
-            );
-            let wind_strength = particles.wind * 18.0;
-            let gust_x = (seconds * 0.70).sin() * particles.wind.abs() * 5.0;
-            let gust_y = (seconds * 0.93 + 1.7).sin() * particles.wind.abs() * 5.0;
-            (api.control_point)(
-                manager,
-                guard.effect,
-                3,
-                &Vec3::new(wind_strength + gust_x, gust_y, -50.0),
-                0,
-            );
-            (api.control_point)(manager, guard.effect, 4, &Vec3::new(1.0, 0.0, 0.0), 0);
-        } else {
-            if let Some(tf) = api.transform {
-                let quat = if particles.wind.abs() > 0.01 {
-                    wind_tilt_quaternion(particles.wind, seconds)
-                } else {
-                    [0.0, 0.0, 0.0, 1.0]
-                };
-                let packed = PackedTransform {
-                    position: [origin.x, origin.y, origin.z, 0.0],
-                    rotation: quat,
-                };
-                tf(manager, guard.effect, 0, &packed, 0);
+        if let Some(tf) = api.transform {
+            let quat = if particles.wind.abs() > 0.01 {
+                wind_tilt_quaternion(particles.wind, seconds)
             } else {
-                (api.control_point)(manager, guard.effect, 0, &origin, 0);
-            }
-            (api.control_point)(manager, guard.effect, 1, &rgb, 0);
-            let density = particles.density;
-            let speed = particles.speed;
-            (api.control_point)(manager, guard.effect, 2, &Vec3::new(density, 0.0, 0.0), 0);
-            (api.control_point)(manager, guard.effect, 3, &Vec3::new(speed, speed, speed), 0);
-            (api.control_point)(
-                manager,
-                guard.effect,
-                4,
-                &Vec3::new(speed * speed, speed * speed, speed * speed),
-                0,
-            );
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let packed = PackedTransform {
+                position: [origin.x, origin.y, origin.z, 0.0],
+                rotation: quat,
+            };
+            tf(manager, guard.effect, 0, &packed, 0);
+        } else {
+            (api.control_point)(manager, guard.effect, 0, &origin, 0);
         }
+        (api.control_point)(manager, guard.effect, 1, &rgb, 0);
+        let density = particles.density;
+        let speed = particles.speed;
+        (api.control_point)(manager, guard.effect, 2, &Vec3::new(density, 0.0, 0.0), 0);
+        (api.control_point)(manager, guard.effect, 3, &Vec3::new(speed, speed, speed), 0);
+        (api.control_point)(
+            manager,
+            guard.effect,
+            4,
+            &Vec3::new(speed * speed, speed * speed, speed * speed),
+            0,
+        );
     }
     let resource_bit = match mode {
         1 => 2,
