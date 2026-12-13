@@ -452,6 +452,9 @@ fn trigger_candidate<'a>(
             continue;
         }
         let mut capsules = super::hitbox::capsules(player.address, &group.hitboxes);
+        if capsules.is_empty() {
+            capsules = super::hitbox::bone_capsules(player.address, &group.hitboxes);
+        }
         if group.give_me_your_seed {
             for capsule in &mut capsules {
                 capsule.radius *= SEED_CAPSULE_SCALE;

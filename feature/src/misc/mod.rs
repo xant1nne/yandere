@@ -5,6 +5,8 @@ pub mod camera;
 pub mod clantag;
 pub mod cvar;
 pub mod event_feed;
+pub mod nade_helper;
+pub mod projectile;
 pub mod scope;
 pub mod surface_crosshair;
 pub mod visuals;

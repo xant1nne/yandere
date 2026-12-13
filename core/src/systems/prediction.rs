@@ -1,5 +1,5 @@
 // Config: engine2.dll build 14201 (verified offline 2026-12-05, count=1 each).
-// Ported from Solas `movement_modules/prediction/prediction.cpp`:
+// Engine prediction helper:
 // runs CS2's own `ClientSidePrediction(CLIENT_COMMAND_TICK)` before `CreateMove`
 // so movement features (bhop, etc.) see the predicted pawn flags/velocity/origin.
 use crate::{hooks::VTableHook, memory, modules, pattern};

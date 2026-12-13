@@ -1,9 +1,9 @@
-// Config block: weapon key normalisation + display names, 1:1 with Celerity
+// Config block: weapon key normalisation + display names, 1:1 with standard
 // `ui/resources/icons/weapon_icons.hpp` (display_table). The icon font is not
 // embedded in this build, so the ESP shows the display text.
 use std::sync::Arc;
 
-/// `m_szName` from vdata arrives as e.g. `weapon_ak47`. Celerity lower-cases the
+/// `m_szName` from vdata arrives as e.g. `weapon_ak47`. standard lower-cases the
 /// string and strips the first matching prefix (`weapon_`, `item_`, `c_`).
 pub fn normalize_key(raw: &str) -> String {
     let mut key = raw.trim().to_ascii_lowercase();
@@ -16,7 +16,7 @@ pub fn normalize_key(raw: &str) -> String {
     key
 }
 
-/// Celerity `weapon_icons::display_table()`.
+/// Overlay/input layout:.
 pub fn display_name(key: &str) -> Option<&'static str> {
     Some(match key {
         "deagle" => "Desert Eagle",
@@ -109,7 +109,7 @@ mod tests {
     use super::{display_for_raw, normalize_key};
 
     #[test]
-    fn keys_are_normalised_like_celerity() {
+    fn keys_are_normalised() {
         assert_eq!(normalize_key("weapon_ak47"), "ak47");
         assert_eq!(normalize_key("item_awp"), "awp");
         assert_eq!(normalize_key("c_m4a1_silencer"), "m4a1_silencer");

@@ -9,7 +9,7 @@ Yandere D3D11 menu and HUD on top.
 |---|---|---|
 | `config` | typed settings + storage, skin catalog/registry, signatures (patterns, offsets), hotkeys, UI state | reference engine |
 | `core` | game systems + engine utilities (`core::systems`, `core::utilities`) | reference engine |
-| `resources` | weapon models/finishes, skin icons, VTEX/VPK decoders, weather particles | reference engine |
+| `resources` | weapon finishes, skin icons, VTEX/VPK decoders, weather particles, font data | reference engine |
 | `render` | D3D11 backend (`DrawList`/`Dx11`), menu, HUD, widgets, item preview | reference engine — the menu is the product surface |
 | `feature` | cheat behaviours: `combat/`, `esp/`, `movement/`, `world/` (materials), `misc/`, `changer/` | to be rewritten from scratch |
 | `app` | payload composition root, `yd_entry`, exported init status | to be rewritten from scratch |
@@ -30,9 +30,10 @@ tracers, esp_draw, control_icons), `inspect/`, `model/`, `movement_ui`.
 ## Menu
 
 Top tab bar, six tabs: **Legitbot, Players, Visuals, Skins, Misc, Config**. `Players`
-(tab 1) is the ESP preview page. `Skins` and `Legitbot` bodies are still empty
-("No features available yet"); the rest bind to live settings. No Ragebot tab, no
-Extensions tab, no Lua.
+(tab 1) is the ESP preview page. `Legitbot` has settings controls; `Skins` has catalog
+browsing, an applied-skin draft and an inspect-preview integration. Their presence
+in the menu does not establish working gameplay behavior; see the regression reports
+and runtime acceptance rules in `ROADMAP.md`. No Ragebot tab, no Extensions tab, no Lua.
 
 ## Dependencies
 
@@ -51,8 +52,11 @@ write ourselves.
   (`-C prefer-dynamic -C link-arg=/NODEFAULTLIB:LIBCMT`) so it has no static TLS/CRT and
   can be manual-mapped.
 - `loader/build.rs` embeds `target/release/yandere.dll` and its matching `std-*.dll`, and
-  asserts the payload imports exactly one dynamic std runtime.
-- At runtime the loader extracts the std runtime to
+  asserts the payload imports exactly one dynamic std runtime. It also embeds the std
+  runtime's non-system dependencies (the MSVC runtime family) and the loader extracts
+  them next to the std DLL, so the produced loader stays self-contained regardless of
+  which Rust toolchain built it.
+- At runtime the loader extracts the std runtime (and its bundled dependencies) to
   `%LOCALAPPDATA%\yandere\runtime\<std>\`, then manual-maps the payload: resolves imports,
   registers unwind data, runs TLS callbacks and `yd_entry`, and waits until
   `YANDERE_INIT_STATUS == 2` (ready). Loader errors are written to `yandere-loader.log`

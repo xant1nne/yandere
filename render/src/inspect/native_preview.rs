@@ -39,6 +39,7 @@ const SCRIPT: &str = r#"
         var dbg = $.CreatePanel('Label', host, key + 'Dbg', { hittest: false });
         dbg.style.x = '4px'; dbg.style.y = '2px'; dbg.style.color = '#ff5555';
         dbg.style.fontSize = '10px'; dbg.style.zIndex = 10002;
+        dbg.style.visibility = 'collapse';
         var espHost = $.CreatePanel('Panel', host, key + 'Esp', { hittest: false, hittestchildren: false });
         espHost.style.width = '100%'; espHost.style.height = '100%'; espHost.style.zIndex = 10001;
         var marker = $.CreatePanel('Panel', host, key + 'Marker', { hittest: false });
@@ -68,11 +69,13 @@ const SCRIPT: &str = r#"
             var n = state.rect(id, p.x, p.y - thick * 0.5, len, thick, color);
             if (n) { n.style.transformOrigin = '0% 50%'; n.style.transform = 'rotateZ(' + Math.atan2(dy, dx) * 180 / Math.PI + 'deg)'; }
         };
-        state.text = function (id, x, y, value, color) {
+        state.text = function (id, x, y, value, color, size) {
             var n = state.node(id, true);
             n.text = value;
-            n.style.x = x + 'px'; n.style.y = y + 'px'; n.style.color = color;
-            n.style.fontSize = '11px'; n.style.fontWeight = 'bold';
+            n.style.x = Math.round(x) + 'px'; n.style.y = Math.round(y) + 'px';
+            n.style.color = color;
+            n.style.fontSize = (size || 10) + 'px'; n.style.fontWeight = 'semi-bold';
+            n.style.textShadow = '0px 1px 2px 1.5 #000000dd';
         };
         state.drawEsp = function () {
             if (state.dead || !panel.IsValid()) return;
@@ -101,7 +104,7 @@ const SCRIPT: &str = r#"
             left = Math.max(state.marginX, left); right = Math.min(state.width - 2, right);
             top = Math.max(Math.max(14, state.marginY), top); bottom = Math.min(state.height - 32, bottom);
             if (right <= left || bottom <= top) return;
-            // Celerity box: height from feet to head, width = height * 0.5,
+            // standard box: height from feet to head, width = height * 0.5,
             // horizontally centred on the model.
             var boxH = bottom - top;
             var boxW = boxH * 0.5;
@@ -109,72 +112,91 @@ const SCRIPT: &str = r#"
             var x1 = Math.max(2, cx - boxW * 0.5), x2 = Math.min(state.width - 2, cx + boxW * 0.5);
             var y1 = top, y2 = bottom;
             var w = x2 - x1, h = y2 - y1;
-            var box = cfg.box || {};
-            if (box.on) {
-                var frac = Math.max(0.005, Math.min(0.5, box.corner || 0.25));
-                if (frac >= 0.5) {
-                    state.line('boxT', { x: x1 - 1, y: y1 - 1 }, { x: x2 + 1, y: y1 - 1 }, 'rgba(0,0,0,0.7)', 1);
-                    state.line('boxB', { x: x1 - 1, y: y2 + 1 }, { x: x2 + 1, y: y2 + 1 }, 'rgba(0,0,0,0.7)', 1);
-                    state.line('boxL', { x: x1 - 1, y: y1 }, { x: x1 - 1, y: y2 }, 'rgba(0,0,0,0.7)', 1);
-                    state.line('boxR', { x: x2 + 1, y: y1 }, { x: x2 + 1, y: y2 }, 'rgba(0,0,0,0.7)', 1);
-                    state.line('boxT2', { x: x1, y: y1 }, { x: x2, y: y1 }, box.color, 1);
-                    state.line('boxB2', { x: x1, y: y2 }, { x: x2, y: y2 }, box.color, 1);
-                    state.line('boxL2', { x: x1, y: y1 }, { x: x1, y: y2 }, box.color, 1);
-                    state.line('boxR2', { x: x2, y: y1 }, { x: x2, y: y2 }, box.color, 1);
-                } else {
-                    var len = Math.min(w, h) * frac;
-                    var corners = [[x1, y1, 1, 1], [x2, y1, -1, 1], [x1, y2, 1, -1], [x2, y2, -1, -1]];
-                    for (var i = 0; i < corners.length; ++i) {
-                        var c = corners[i];
-                        state.line('ch' + i, { x: c[0], y: c[1] }, { x: c[0] + c[2] * len, y: c[1] }, box.color, 1);
-                        state.line('cv' + i, { x: c[0], y: c[1] }, { x: c[0], y: c[1] + c[3] * len }, box.color, 1);
-                    }
-                }
-            }
-            if ((cfg.skeleton || {}).on) {
-                var sk = cfg.skeleton;
+            var skelCfg = cfg.skeleton || {};
+            if (skelCfg.on) {
                 var pairs = [['head_0', 'neck_0'], ['neck_0', 'spine_3'], ['spine_3', 'spine_2'],
                              ['spine_2', 'spine_1'], ['spine_1', 'spine_0'], ['spine_0', 'pelvis'],
                              ['spine_3', 'arm_upper_L'], ['arm_upper_L', 'arm_lower_L'], ['arm_lower_L', 'hand_L'],
                              ['spine_3', 'arm_upper_R'], ['arm_upper_R', 'arm_lower_R'], ['arm_lower_R', 'hand_R'],
                              ['pelvis', 'leg_upper_L'], ['leg_upper_L', 'leg_lower_L'], ['leg_lower_L', 'ankle_L'],
                              ['pelvis', 'leg_upper_R'], ['leg_upper_R', 'leg_lower_R'], ['leg_lower_R', 'ankle_R']];
+                var skThick = Math.max(1.0, skelCfg.thickness || 1.2);
                 for (var i = 0; i < pairs.length; ++i) {
                     var p = bones[pairs[i][0]], q = bones[pairs[i][1]];
-                    if (p && q) state.line('bone' + i, p, q, sk.color, Math.max(0.6, sk.thickness));
+                    if (p && q) {
+                        state.line('boneS' + i, p, q, 'rgba(6,8,12,0.65)', skThick + 1.4);
+                        state.line('bone' + i, p, q, skelCfg.color, skThick);
+                    }
+                }
+            }
+            var box = cfg.box || {};
+            if (box.on) {
+                state.rect('boxFill', x1, y1, w, h, 'rgba(6,8,12,0.14)');
+                var frac = Math.max(0.005, Math.min(0.5, box.corner || 0.25));
+                if (frac >= 0.5) {
+                    state.line('boxT', { x: x1 - 1, y: y1 - 1 }, { x: x2 + 1, y: y1 - 1 }, 'rgba(6,8,12,0.86)', 1);
+                    state.line('boxB', { x: x1 - 1, y: y2 + 1 }, { x: x2 + 1, y: y2 + 1 }, 'rgba(6,8,12,0.86)', 1);
+                    state.line('boxL', { x: x1 - 1, y: y1 }, { x: x1 - 1, y: y2 }, 'rgba(6,8,12,0.86)', 1);
+                    state.line('boxR', { x: x2 + 1, y: y1 }, { x: x2 + 1, y: y2 }, 'rgba(6,8,12,0.86)', 1);
+                    state.line('boxT2', { x: x1, y: y1 }, { x: x2, y: y1 }, box.color, 1);
+                    state.line('boxB2', { x: x1, y: y2 }, { x: x2, y: y2 }, box.color, 1);
+                    state.line('boxL2', { x: x1, y: y1 }, { x: x1, y: y2 }, box.color, 1);
+                    state.line('boxR2', { x: x2, y: y1 }, { x: x2, y: y2 }, box.color, 1);
+                } else {
+                    var len = Math.max(3, Math.min(w, h) * frac);
+                    var corners = [[x1, y1, 1, 1], [x2, y1, -1, 1], [x1, y2, 1, -1], [x2, y2, -1, -1]];
+                    for (var i = 0; i < corners.length; ++i) {
+                        var c = corners[i];
+                        var hx = c[2] > 0 ? c[0] - 1 : c[0] - len - 1;
+                        var vy = c[3] > 0 ? c[1] - 1 : c[1] - len - 1;
+                        state.rect('cho' + i, hx, c[1] - 1, len + 2, 3, 'rgba(6,8,12,0.86)');
+                        state.rect('cvo' + i, c[0] - 1, vy, 3, len + 2, 'rgba(6,8,12,0.86)');
+                    }
+                    for (var i = 0; i < corners.length; ++i) {
+                        var c = corners[i];
+                        var hx = c[2] > 0 ? c[0] : c[0] - len;
+                        var vy = c[3] > 0 ? c[1] : c[1] - len;
+                        state.rect('ch' + i, hx, c[1], len + 1, 1, box.color);
+                        state.rect('cv' + i, c[0], vy, 1, len + 1, box.color);
+                    }
                 }
             }
             var hp = cfg.health || {};
             if (hp.on) {
                 var fracH = Math.max(0, Math.min(1, hp.frac || 0));
-                var barX = x1 - 5, fillH = h * fracH;
-                state.rect('hpOut', barX - 1, y1 - 1, 4, h + 2, 'rgba(0,0,0,0.7)');
-                state.rect('hpBg', barX, y1, 2, h, 'rgba(0,0,0,0.8)');
-                if (fillH > 0) state.rect('hpFill', barX, y2 - fillH, 2, fillH, hp.color);
+                var barX = x1 - 6, fillH = Math.max(1, h * fracH);
+                state.rect('hpOut', barX - 1, y1 - 1, 5, h + 2, 'rgba(6,8,12,0.86)');
+                state.rect('hpBg', barX, y1, 3, h, 'rgba(14,16,22,0.72)');
+                if (fillH > 0) {
+                    state.rect('hpFill', barX, y2 - fillH, 3, fillH, hp.color);
+                    state.rect('hpCap', barX, y2 - fillH, 3, 1, 'rgba(255,255,255,0.52)');
+                }
                 if (hp.text && hp.value < 100)
-                    state.text('hpValue', barX - 3, y2 - fillH - 7, '' + hp.value, hp.textColor);
+                    state.text('hpValue', barX - 18, Math.max(y1, y2 - fillH - 4), '' + hp.value, hp.textColor, 9);
             }
             if ((cfg.name || {}).on && cfg.name.text)
-                state.text('name', x1 + (w - 46) * 0.5, y1 - 14, cfg.name.text, cfg.name.color);
+                state.text('name', x1 + (w - cfg.name.text.length * 5.2) * 0.5, y1 - 15, cfg.name.text, cfg.name.color, 11);
             var weapon = cfg.weapon || {};
             var ammo = cfg.ammo || {};
-            var below = y2 + 2;
+            var below = y2 + 3;
             if (ammo.on) {
                 var fracA = Math.max(0, Math.min(1, ammo.frac || 0));
-                state.rect('ammoOut', x1 - 1, below - 1, w + 2, 4, 'rgba(0,0,0,0.7)');
-                state.rect('ammoBg', x1, below, w, 2, 'rgba(0,0,0,0.8)');
-                if (fracA > 0) state.rect('ammoFill', x1, below, w * fracA, 2, ammo.color);
-                below += 4;
-                if (ammo.text) state.text('ammoText', x1 + 4, below, ammo.text, ammo.textColor);
-                below += ammo.text ? 11 : 0;
+                state.rect('ammoOut', x1 - 1, below - 1, w + 2, 4.5, 'rgba(6,8,12,0.86)');
+                state.rect('ammoBg', x1, below, w, 2.5, 'rgba(14,16,22,0.72)');
+                if (fracA > 0) {
+                    state.rect('ammoFill', x1, below, w * fracA, 2.5, ammo.color);
+                    state.rect('ammoCap', x1 + Math.max(0, w * fracA - 1), below, 1, 2.5, 'rgba(255,255,255,0.52)');
+                }
+                below += 5;
+                if (ammo.text) { state.text('ammoText', x1 + (w - ammo.text.length * 4.5) * 0.5, below, ammo.text, ammo.textColor, 9); below += 11; }
             }
             if (weapon.on && weapon.text)
-                state.text('weapon', x1 + (w - 40) * 0.5, below, weapon.text, weapon.color);
+                state.text('weapon', x1 + (w - weapon.text.length * 4.8) * 0.5, below, weapon.text.toUpperCase(), weapon.color, 9);
             var flags = cfg.flags || [], fy = y1;
             for (var i = 0; i < flags.length; ++i) {
                 if (!flags[i].on) continue;
-                state.text('flag' + i, x2 + 3, fy, flags[i].text, flags[i].color);
-                fy += 7;
+                state.text('flag' + i, x2 + 4, fy, flags[i].text.toUpperCase(), flags[i].color, 9);
+                fy += 10;
             }
         };
         state.frameHandler = $.RegisterForUnhandledEvent('UISceneFrameBoundary', state.drawEsp);
@@ -215,8 +237,11 @@ const SCRIPT: &str = r#"
     }
     panel.TransitionToCamera('cam_char_inspect_wide', 0);
     state.drawEsp();
-    state.dbg.text = 'P:' + (panel.IsValid() ? 1 : 0) + ' M:' + (state.model ? 1 : 0) +
-                     ' B:' + state.bones + ' ' + Math.round(state.width) + 'x' + Math.round(state.height);
+    state.dbg.style.visibility = a.debug ? 'visible' : 'collapse';
+    if (a.debug) {
+        state.dbg.text = 'P:' + (panel.IsValid() ? 1 : 0) + ' M:' + (state.model ? 1 : 0) +
+                         ' B:' + state.bones + ' ' + Math.round(state.width) + 'x' + Math.round(state.height);
+    }
 })(__ARGS__);
 "#;
 
@@ -229,7 +254,7 @@ pub struct PreviewFlag {
 }
 
 /// Everything the Panorama preview script needs to draw the exact same ESP the
-/// world overlay draws (Celerity geometry, real target values).
+/// world overlay draws (Source 2 layout).
 #[derive(Clone, Debug, Default)]
 pub struct PreviewConfig {
     pub enabled: bool,
@@ -290,10 +315,10 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Driver>> {
 }
 
 fn preferred_mode() -> PanelMode {
-    if crate::menu::is_menu_open() {
-        PanelMode::MainMenu
-    } else {
+    if yandere_core::state().snapshot().valid {
         PanelMode::Hud
+    } else {
+        PanelMode::MainMenu
     }
 }
 
@@ -394,6 +419,7 @@ fn build_script(
         "m": crate::dx11::MARKER_PX,
         "sw": screen.0,
         "sh": screen.1,
+        "debug": false,
         "model": model,
         "def": 5,
         "esp": {
@@ -474,10 +500,12 @@ pub fn clear_request() {
     crate::srv_capture::reset();
 }
 
-/// Tick only while the optional engine model is active. Own rendering needs no
-/// Panorama work in either the menu or a live match.
+/// Tick while the Panorama player preview is active or needs one final dispose tick.
 pub fn wants_menu_tick() -> bool {
-    lock().as_ref().map(|d| d.engine_active).unwrap_or(false)
+    lock()
+        .as_ref()
+        .map(|d| d.engine_active || d.last_active)
+        .unwrap_or(false)
 }
 
 fn log_fail(driver: &mut Driver, reason: &str) {
@@ -491,11 +519,25 @@ fn log_fail(driver: &mut Driver, reason: &str) {
 pub fn tick() {
     let mut guard = lock();
     let Some(driver) = guard.as_mut() else { return };
-    if !driver.engine_active {
+    if !driver.engine_active && !driver.last_active {
         return;
     }
     driver.ticks = driver.ticks.wrapping_add(1);
     let now = Instant::now();
+    if !driver.engine_active && driver.last_active {
+        if let Some(panorama) = driver.panorama.as_mut() {
+            let dispose = build_script(
+                false,
+                (0.0, 0.0, 0.0, 0.0),
+                (1920.0, 1080.0),
+                PreviewConfig::default(),
+            );
+            let _ = panorama.run_script(&dispose);
+        }
+        driver.last_active = false;
+        driver.last_send = now;
+        return;
+    }
     let preferred = preferred_mode();
     if driver.panorama.is_none() && now.duration_since(driver.last_try) > Duration::from_secs(1) {
         driver.last_try = now;

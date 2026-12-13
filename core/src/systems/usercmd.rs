@@ -21,7 +21,7 @@ const COMMAND_RING_SEQUENCE: usize = COMMAND_RING_COUNT * COMMAND_RING_STRIDE;
 // SDK CCSGOInputHistoryEntryPB::player_tick_count (has-bit 0x800).
 const HISTORY_PLAYER_TICK_COUNT: usize = 0x68;
 const HISTORY_BITS_PLAYER_TICK: u32 = 0x800;
-// amphs utilities/proto/proto.hpp: raw message + impl(0x10) + shoot_position(0x30).
+// Command pipeline: raw message + impl(0x10) + shoot_position(0x30).
 const HISTORY_SHOOT_POSITION: usize = 0x40;
 const HISTORY_BITS_SHOOT_POSITION: u32 = 0x20;
 pub const IN_JUMP: u64 = 1 << 1;
@@ -35,6 +35,7 @@ pub const IN_MOVELEFT: u64 = 1 << 9;
 pub const IN_MOVERIGHT: u64 = 1 << 10;
 pub const IN_ATTACK2: u64 = 1 << 11;
 pub const IN_RELOAD: u64 = 1 << 13;
+pub const IN_SPEED: u64 = 1 << 16;
 
 pub const BASE_BITS_BUTTON_PB: u32 = 0x2;
 pub const BASE_BITS_VIEW_ANGLES: u32 = 0x4;
@@ -54,6 +55,10 @@ const MOVEMENT_EPSILON: f32 = 0.0001;
 const SUBTICK_BUTTON_BITS: u32 = 0x7;
 const SUBTICK_ANALOG_BITS: u32 = 0x18;
 const LAST_SUBTICK_WHEN: f32 = f32::from_bits(1.0f32.to_bits() - 1);
+/// Command whose movement is owned by the base-axis base-write model this tick.
+/// The Command pipeline: finalize must then neither zero the base axes nor synthesize
+/// an analog sync step, or the base write is lost.
+static BASE_MOVEMENT_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn movement_buttons(original: u64, forward: f32, side: f32) -> u64 {
     let mut buttons = original & !MOVEMENT_DIRECTION_MASK;
     if forward > MOVEMENT_EPSILON {
@@ -70,7 +75,8 @@ fn movement_buttons(original: u64, forward: f32, side: f32) -> u64 {
 }
 const MAX_SUBTICK_STEPS: i32 = 32;
 // Engine validates <= 32 subtick moves per usercmd (ProcessUsercmds in client.dll);
-// exceeding 32 drops the entire list. 28 leaves headroom for bhop/jumpbug/trigger.
+// exceeding 32 drops the entire list. 28 leaves headroom for bhop/jumpbug/trigger
+// on legacy trajectories; `timed_quantized_strafe_trajectory` dynamically uses up to 32.
 pub const MAX_MOVEMENT_TRAJECTORY_STEPS: usize = 28;
 /// has-bits, button, pressed, time, analog forward/left deltas, movement yaw delta.
 pub type MovementEvent = (u32, u64, bool, f32, f32, f32, f32);
@@ -147,7 +153,7 @@ pub struct UserCmd {
     address: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct NativeMovement {
     forward: f32,
     side: f32,
@@ -442,7 +448,7 @@ impl UserCmd {
         Self::from_raw(address)
     }
 
-    /// Resolve amphs' native controller/sequence accessor before installing hooks.
+    /// Resolve subtick' native controller/sequence accessor before installing hooks.
     pub fn initialize_current_command() -> bool {
         CURRENT_COMMAND_GETTER
             .get_or_init(|| crate::pattern::scan_module("client.dll", SIG_GET_CURRENT_COMMAND))
@@ -475,6 +481,210 @@ impl UserCmd {
     /// Existing pitch/yaw samples remain outside movement ownership.
     /// Allocation is completed before existing events are changed; failure rolls back size.
     pub fn movement_trajectory(self, moves: &[(f32, f32)], initial: (f32, f32)) -> bool {
+        if moves.is_empty() || moves.len() > MAX_MOVEMENT_TRAJECTORY_STEPS {
+            return false;
+        }
+        let mut timed = [(0.0f32, 0.0f32, 0.0f32); MAX_MOVEMENT_TRAJECTORY_STEPS];
+        let n = moves.len() as f32;
+        for (i, &(f, s)) in moves.iter().enumerate() {
+            timed[i] = (i as f32 / n, f, s);
+        }
+        self.timed_movement_trajectory(&timed[..moves.len()], initial)
+    }
+
+    /// Publish explicitly timed `(when, yaw_delta)` quantized air-strafe subticks for
+    /// `sv_quantize_movement_input 1` + `sv_subtick_movement_view_angles 1` servers:
+    /// holds the nearest 8-way digital base `(base_fwd, base_side)` while rotating
+    /// the subtick movement frame via incremental `SUBTICK_YAW_DELTA` (`has_bits |= 0x40`)
+    /// and restores `yaw_delta = 0.0` at `LAST_SUBTICK_WHEN`.
+    pub fn timed_quantized_strafe_trajectory(
+        self,
+        steps: &[(f32, f32)],
+        base_axes: (f32, f32),
+        initial: (f32, f32),
+    ) -> bool {
+        let indexed_attack = unsafe {
+            let flags = read_command::<u32>(self.address + CMD_MESSAGE + PB_HAS_BITS).unwrap_or(0);
+            (flags & 0x20 != 0
+                && read_command::<i32>(self.address + CMD_ATTACK1_HISTORY).is_some_and(|i| i >= 0))
+                || (flags & 0x40 != 0
+                    && read_command::<i32>(self.address + CMD_ATTACK2_HISTORY)
+                        .is_some_and(|i| i >= 0))
+        };
+        if indexed_attack
+            || steps.is_empty()
+            || steps.len() + 1 > MAX_SUBTICK_STEPS as usize
+            || self.buttons() & (IN_ATTACK | IN_ATTACK2) != 0
+            || ![initial.0, initial.1, base_axes.0, base_axes.1]
+                .iter()
+                .all(|v| v.is_finite())
+            || base_axes.0.abs() > 1.001
+            || base_axes.1.abs() > 1.001
+            || steps.iter().any(|(w, y)| {
+                !w.is_finite() || !(0.0..=1.0).contains(w) || !y.is_finite() || y.abs() > 180.1
+            })
+        {
+            return false;
+        }
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+            let extra = steps.len() + 1; // +1 for LAST_SUBTICK_WHEN yaw_delta=0 restore
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return false;
+            }
+            let old_entries = if count == 0 {
+                Vec::new()
+            } else {
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(entries) = (0..count as usize)
+                    .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + i * 8))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                entries
+            };
+            let mut output = Vec::with_capacity(extra);
+            for &step in &old_entries {
+                let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                    return false;
+                };
+                let Some(button) = read_command::<u64>(step + SUBTICK_BUTTON) else {
+                    return false;
+                };
+                if button & !MOVEMENT_DIRECTION_MASK == 0 && flags & !0x5f == 0 {
+                    output.push(step);
+                    if output.len() == extra {
+                        break;
+                    }
+                }
+            }
+            let needed = extra - output.len();
+            if count as usize + needed > MAX_SUBTICK_STEPS as usize {
+                return false;
+            }
+            for _ in 0..needed {
+                if !self.push_subtick_button(0, 0.0, false) {
+                    guarded_write(field + REPEATED_COUNT, count);
+                    return false;
+                }
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                guarded_write(field + REPEATED_COUNT, count);
+                return false;
+            };
+            let Some(allocated) = (0..needed)
+                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
+                .collect::<Option<Vec<_>>>()
+            else {
+                guarded_write(field + REPEATED_COUNT, count);
+                return false;
+            };
+            output.extend(allocated);
+            let mut entries = old_entries;
+            entries.extend(output);
+
+            let mut discarded = Vec::new();
+            let mut retained = Vec::new();
+            for &step in &entries[..count as usize] {
+                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x5f != 0 {
+                    retained.push(step);
+                } else {
+                    discarded.push(step);
+                }
+            }
+            if retained.len() + extra > MAX_SUBTICK_STEPS as usize {
+                guarded_write(field + REPEATED_COUNT, count);
+                return false;
+            }
+            discarded.retain(|step| !entries[count as usize..].contains(step));
+            for &step in &retained {
+                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
+                guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+                guarded_write(step + PB_HAS_BITS, flags & !0x58);
+                guarded_write(step + PB_CACHED_BITS, 0u32);
+            }
+            let mut running_yaw = 0.0f32;
+            let mut written = Vec::with_capacity(extra);
+            for (i, &(when, target_yaw)) in steps.iter().enumerate() {
+                let yaw_delta = crate::math::angle_diff(target_yaw, running_yaw);
+                if i > 0 && yaw_delta.abs() < 1e-4 {
+                    discarded.push(entries[count as usize + i]);
+                    continue;
+                }
+                let step = entries[count as usize + i];
+                running_yaw = crate::math::angle_diff(running_yaw + yaw_delta, 0.0);
+                guarded_write(step + SUBTICK_BUTTON, 0u64);
+                guarded_write(step + SUBTICK_PRESSED, false);
+                guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
+                guarded_write(step + SUBTICK_YAW_DELTA, yaw_delta);
+                if i == 0 {
+                    let df = base_axes.0 - initial.0;
+                    let ds = base_axes.1 - initial.1;
+                    guarded_write(step + SUBTICK_ANALOG_FORWARD, [df, ds]);
+                    let mut flags = 0x4u32;
+                    if df != 0.0 {
+                        flags |= 0x8;
+                    }
+                    if ds != 0.0 {
+                        flags |= 0x10;
+                    }
+                    if yaw_delta != 0.0 {
+                        flags |= 0x40;
+                    }
+                    guarded_write(step + PB_HAS_BITS, flags);
+                } else {
+                    guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+                    guarded_write(step + PB_HAS_BITS, 0x44u32);
+                }
+                guarded_write(step + PB_CACHED_BITS, 0u32);
+                written.push(step);
+            }
+            let restore = entries[count as usize + steps.len()];
+            let restore_delta = crate::math::angle_diff(0.0, running_yaw);
+            if restore_delta.abs() >= 1e-4 {
+                guarded_write(restore + SUBTICK_BUTTON, 0u64);
+                guarded_write(restore + SUBTICK_PRESSED, false);
+                guarded_write(restore + SUBTICK_WHEN, LAST_SUBTICK_WHEN);
+                guarded_write(restore + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+                guarded_write(restore + SUBTICK_YAW_DELTA, restore_delta);
+                guarded_write(restore + PB_HAS_BITS, 0x44u32);
+                guarded_write(restore + PB_CACHED_BITS, 0u32);
+                written.push(restore);
+            } else {
+                discarded.push(restore);
+            }
+
+            retained.extend(written);
+            entries = retained;
+            entries.sort_by(|a, b| {
+                read_command::<f32>(*a + SUBTICK_WHEN)
+                    .unwrap_or(0.0)
+                    .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
+            });
+            let active_count = entries.len();
+            entries.extend(discarded);
+            for (i, step) in entries.into_iter().enumerate() {
+                guarded_write(rep + REPEATED_ELEMENTS + i * 8, step);
+            }
+            guarded_write(field + REPEATED_COUNT, active_count as i32);
+            self.set_forward_move(base_axes.0)
+                && self.set_side_move(base_axes.1)
+                && self.sync_movement_buttons()
+        }
+    }
+
+    /// Publish explicitly timed `(when, forward, side)` analog movement subticks.
+    /// Used by the dump-ported movement controllers (0x2cd860, 0x2cdde0, 0x2d0840, 0x2d0e80, 0x2d1490)
+    /// that quantize transition fractions onto the 1/64 subtick grid.
+    pub fn timed_movement_trajectory(self, moves: &[(f32, f32, f32)], initial: (f32, f32)) -> bool {
         let indexed_attack = unsafe {
             let flags = read_command::<u32>(self.address + CMD_MESSAGE + PB_HAS_BITS).unwrap_or(0);
             (flags & 0x20 != 0
@@ -488,8 +698,13 @@ impl UserCmd {
             || moves.len() > MAX_MOVEMENT_TRAJECTORY_STEPS
             || self.buttons() & (IN_ATTACK | IN_ATTACK2) != 0
             || ![initial.0, initial.1].iter().all(|v| v.is_finite())
-            || moves.iter().any(|(f, s)| {
-                !f.is_finite() || !s.is_finite() || f.abs() > 1.001 || s.abs() > 1.001
+            || moves.iter().any(|(w, f, s)| {
+                !w.is_finite()
+                    || !(0.0..=1.0).contains(w)
+                    || !f.is_finite()
+                    || !s.is_finite()
+                    || f.abs() > 1.001
+                    || s.abs() > 1.001
             })
         {
             return false;
@@ -555,7 +770,7 @@ impl UserCmd {
             let mut entries = old_entries;
             entries.extend(output);
             let written =
-                self.write_movement_trajectory(rep, entries, count as usize, moves, initial);
+                self.write_timed_movement_trajectory(rep, entries, count as usize, moves, initial);
             if !written {
                 guarded_write(field + REPEATED_COUNT, count);
             }
@@ -563,12 +778,32 @@ impl UserCmd {
         }
     }
 
+    #[cfg(test)]
     unsafe fn write_movement_trajectory(
+        self,
+        rep: usize,
+        entries: Vec<usize>,
+        count: usize,
+        moves: &[(f32, f32)],
+        initial: (f32, f32),
+    ) -> bool {
+        if moves.is_empty() || moves.len() > MAX_MOVEMENT_TRAJECTORY_STEPS {
+            return false;
+        }
+        let mut timed = [(0.0f32, 0.0f32, 0.0f32); MAX_MOVEMENT_TRAJECTORY_STEPS];
+        let n = moves.len() as f32;
+        for (i, &(f, s)) in moves.iter().enumerate() {
+            timed[i] = (i as f32 / n, f, s);
+        }
+        self.write_timed_movement_trajectory(rep, entries, count, &timed[..moves.len()], initial)
+    }
+
+    unsafe fn write_timed_movement_trajectory(
         self,
         rep: usize,
         mut entries: Vec<usize>,
         count: usize,
-        moves: &[(f32, f32)],
+        moves: &[(f32, f32, f32)],
         initial: (f32, f32),
     ) -> bool {
         if entries.len() != count + moves.len()
@@ -606,11 +841,11 @@ impl UserCmd {
             guarded_write(step + PB_CACHED_BITS, 0u32);
         }
         let mut previous = initial;
-        for (i, &(f, s)) in moves.iter().enumerate() {
+        for (i, &(when, f, s)) in moves.iter().enumerate() {
             let step = entries[count as usize + i];
             guarded_write(step + SUBTICK_BUTTON, 0u64);
             guarded_write(step + SUBTICK_PRESSED, false);
-            guarded_write(step + SUBTICK_WHEN, i as f32 / moves.len() as f32);
+            guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
             guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
             guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32);
             guarded_write(step + PB_CACHED_BITS, 0u32);
@@ -677,7 +912,115 @@ impl UserCmd {
         crc::ready(self)
     }
     pub fn finalize_crc(self) -> bool {
-        crc::finalize(self)
+        self.touch_base() && crc::finalize(self)
+    }
+
+    /// standard-model movement writes base `forwardmove`/`leftmove` directly.
+    /// While this command owns base movement, `finalize_subtick_movement` and
+    /// `publish_movement` leave those axes exactly as written.
+    pub fn mark_base_movement_owner(self) {
+        if self.address != 0 {
+            BASE_MOVEMENT_OWNER.store(self.address, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    pub fn clear_base_movement_owner(self) {
+        BASE_MOVEMENT_OWNER.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_base_movement_owner(self) -> bool {
+        self.address != 0
+            && BASE_MOVEMENT_OWNER.load(std::sync::atomic::Ordering::SeqCst) == self.address
+    }
+
+    /// Actual stored move-CRC string length/hash; no network acknowledgement is implied.
+    pub fn move_crc_state(self) -> Option<(usize, u64)> {
+        crc::stored_state(self)
+    }
+
+    /// Mirrors csgo_usercmd_pb::mutable_base without mutating read-only accessors.
+    fn touch_base(self) -> bool {
+        let base = self.base();
+        if base == 0 {
+            return false;
+        }
+        unsafe {
+            let parent = self.address + CMD_MESSAGE;
+            let Some(bits) = read_command::<u32>(parent + PB_HAS_BITS) else {
+                return false;
+            };
+            guarded_write(parent + PB_HAS_BITS, bits | 1)
+        }
+    }
+
+    /// Read-only raw protobuf metadata: base bits/size, parent bits/size,
+    /// repeated current size and allocated message count. These are not wire bytes.
+    pub fn protobuf_metadata(self) -> Option<[u32; 6]> {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return None;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT)?;
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                return None;
+            }
+            let allocated = match read_command_ptr(field + REPEATED_REP) {
+                Some(rep) => read_command::<u32>(rep)?,
+                None if count == 0 => 0,
+                None => return None,
+            };
+            if count as u32 > allocated {
+                return None;
+            }
+            Some([
+                read_command(base + PB_HAS_BITS)?,
+                read_command(base + PB_CACHED_BITS)?,
+                read_command(self.address + CMD_MESSAGE + PB_HAS_BITS)?,
+                read_command(self.address + CMD_MESSAGE + PB_CACHED_BITS)?,
+                count as u32,
+                allocated,
+            ])
+        }
+    }
+
+    /// Hash of live movement fields and events for late-overwrite detection.
+    /// This is an in-memory read-back, not a native serialized payload or server ack.
+    pub fn movement_fingerprint(self) -> Option<u64> {
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut mix = |word: u64| {
+            hash = (hash ^ word).wrapping_mul(0x100000001b3);
+        };
+        let metadata = self.protobuf_metadata()?;
+        mix(self.forward_move().to_bits() as u64);
+        mix(self.side_move().to_bits() as u64);
+        mix(self.buttons());
+        mix(self.base_buttons());
+        let angles = self.view_angles()?;
+        for angle in [angles.pitch, angles.yaw, angles.roll] {
+            mix(angle.to_bits() as u64);
+        }
+        mix(metadata[4] as u64);
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            if metadata[4] != 0 {
+                let rep = read_command_ptr(field + REPEATED_REP)?;
+                for i in 0..metadata[4] as usize {
+                    let step = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8)?;
+                    mix(read_command::<u32>(step + PB_HAS_BITS)? as u64);
+                    mix(read_command::<u64>(step + SUBTICK_BUTTON)?);
+                    mix(read_command::<u8>(step + SUBTICK_PRESSED)? as u64);
+                    for offset in [
+                        SUBTICK_WHEN,
+                        SUBTICK_ANALOG_FORWARD,
+                        SUBTICK_ANALOG_LEFT,
+                        SUBTICK_YAW_DELTA,
+                    ] {
+                        mix(read_command::<u32>(step + offset)? as u64);
+                    }
+                }
+            }
+        }
+        Some(hash)
     }
 
     #[inline]
@@ -689,7 +1032,7 @@ impl UserCmd {
         unsafe { memory::read(self.address + CMD_COMMAND_NUMBER).unwrap_or(0) }
     }
 
-    /// 1:1 with `amphs systems::input::is_subtick_overwrite`
+    /// 1:1 with Command system:
     /// (`cmd/core/systems/impl/input.cpp:347-350`): CS2 marks a prebuilt
     /// "subtick overwrite" command by writing `2` to the command-type word at
     /// `cmd+0x94` (`client.dll` CreateMove RVA 0xB606B1 does the same read).
@@ -699,7 +1042,7 @@ impl UserCmd {
     }
 
     /// Live subtick-move count from the base message (`-1` when unreadable).
-    /// Diagnostic read-back only; mirrors `amphs` `subtick_moves_size()`.
+    /// Diagnostic read-back only; mirrors `subtick` `subtick_moves_size()`.
     pub fn subtick_count(self) -> i32 {
         unsafe {
             let base = self.base();
@@ -715,7 +1058,7 @@ impl UserCmd {
         unsafe { read_command::<u32>(self.base() + BASE_HAS_BITS).unwrap_or(0) }
     }
 
-    /// Clear all three button copies and matching queued subtick events (Celerity bhop).
+    /// Clear all three button copies and matching queued subtick events (Source 2 layout).
     pub fn clear_button_events(self, bits: u64) {
         let Some(guard) = crate::mutation::acquire() else {
             return;
@@ -894,10 +1237,10 @@ impl UserCmd {
     /// appends a clean press+release subtick pair (`0.0` -> `0.999`) on the landing tick.
     pub fn push_subtick_jump_pair(self) -> bool {
         self.clear_button_events(IN_JUMP);
-        self.set_button(IN_JUMP, false);
-        let pressed = self.push_subtick_button(IN_JUMP, 0.0, true);
-        let released = self.push_subtick_button(IN_JUMP, 0.999, false);
-        pressed && released
+        let scroll = self.set_scroll_button(IN_JUMP, true);
+        let pressed = self.append_subtick_button(IN_JUMP, 0.0, true);
+        let released = self.append_subtick_button(IN_JUMP, 0.999, false);
+        scroll && pressed && released
     }
 
     /// air predicted landing uses `(false, Some((true, when)))` so an early prediction
@@ -992,6 +1335,29 @@ impl UserCmd {
     }
 
     pub fn write_jump_cycle(self, down: bool, changed: bool, when: f32, repress: bool) -> bool {
+        self.write_jump_cycle_inner(down, changed, when, repress, None)
+    }
+
+    /// Command pipeline: keep native changed/scroll masks; transitions live in steps.
+    pub fn write_bhop_jump(self, held: bool, landing: Option<f32>) -> bool {
+        let when = landing.unwrap_or(0.0);
+        self.write_jump_cycle_inner(
+            landing.is_some(),
+            landing.is_some(),
+            when,
+            landing.is_some() && when > 1.0 / 64.0,
+            Some(held),
+        )
+    }
+
+    fn write_jump_cycle_inner(
+        self,
+        down: bool,
+        changed: bool,
+        when: f32,
+        repress: bool,
+        native_held: Option<bool>,
+    ) -> bool {
         if !when.is_finite()
             || !(0.0..1.0).contains(&when)
             || (repress && (!down || !changed || when <= 0.0))
@@ -1002,6 +1368,16 @@ impl UserCmd {
             return false;
         };
         unsafe {
+            let native_masks = if native_held.is_some() {
+                let Some(masks) =
+                    read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)
+                else {
+                    return false;
+                };
+                Some(masks)
+            } else {
+                None
+            };
             let field = self.base() + BASE_SUBTICK_FIELD;
             let needed = if changed { 1 + usize::from(repress) } else { 0 };
             let mut steps = [0usize; 2];
@@ -1020,9 +1396,13 @@ impl UserCmd {
                     let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
                         return false;
                     };
-                    if read_command::<u64>(step + SUBTICK_BUTTON) == Some(IN_JUMP)
-                        && read_command::<u32>(step + PB_HAS_BITS).is_some_and(|v| v & !7 == 0)
-                    {
+                    let bits = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(u32::MAX);
+                    let reusable = bits & !7 == 0
+                        || (native_held.is_some()
+                            && bits & !(7 | SUBTICK_ANALOG_BITS) == 0
+                            && read_command::<[f32; 2]>(step + SUBTICK_ANALOG_FORWARD)
+                                == Some([0.0; 2]));
+                    if read_command::<u64>(step + SUBTICK_BUTTON) == Some(IN_JUMP) && reusable {
                         steps[reserved] = step;
                         reserved += 1;
                     }
@@ -1046,10 +1426,27 @@ impl UserCmd {
                 reserved += 1;
             }
             self.clear_button_events(IN_JUMP);
-            if !self.set_button(IN_JUMP, down) {
+            if !self.set_button(IN_JUMP, native_held.unwrap_or(down)) {
                 return false;
             }
-            if changed {
+            if let Some(masks) = native_masks {
+                let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                for i in 1..3 {
+                    for address in [
+                        self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8,
+                        pb + PB_BUTTON_VALUE + i * 8,
+                    ] {
+                        let Some(value) = read_command::<u64>(address) else {
+                            return false;
+                        };
+                        if !guard.write(address, (value & !IN_JUMP) | (masks[i] & IN_JUMP)) {
+                            return false;
+                        }
+                    }
+                }
+            } else if changed {
                 let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
                     return false;
                 };
@@ -1077,7 +1474,15 @@ impl UserCmd {
                             when
                         },
                     )
-                    || !guard.write(step + PB_HAS_BITS, 7u32)
+                    || !guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                    || !guard.write(
+                        step + PB_HAS_BITS,
+                        if native_held.is_some() {
+                            7 | SUBTICK_ANALOG_BITS
+                        } else {
+                            7
+                        },
+                    )
                     || !guard.write(step + PB_CACHED_BITS, 0u32)
                 {
                     return false;
@@ -1091,7 +1496,7 @@ impl UserCmd {
         self.push_subtick_button_inner(button, when, pressed, true)
     }
 
-    /// Always appends a distinct subtick button step (like amphs `acquire_subtick_step`)
+    /// Always appends a distinct subtick button step (like subtick `acquire_subtick_step`)
     /// without overwriting an earlier step for the same button (needed for release+press pairs).
     pub fn append_subtick_button(self, button: u64, when: f32, pressed: bool) -> bool {
         self.push_subtick_button_inner(button, when, pressed, false)
@@ -1175,19 +1580,29 @@ impl UserCmd {
     }
 
     /// Clears engine-generated subtick moves (`m_current_size = 0`) before feature
-    /// producers run, 1:1 with `amphs/project/core/systems/impl/input.cpp:293-295`.
-    pub fn desubtick(self) {
+    /// producers run, 1:1 with `subtick/project/core/systems/impl/input.cpp:293-295`.
+    pub fn desubtick(self) -> bool {
         let Some(guard) = crate::mutation::acquire() else {
-            return;
+            return false;
         };
         if crate::modules::build_supported() != Some(true) {
-            return;
+            return false;
         }
+        self.clear_subtick_list(&guard)
+    }
+
+    fn clear_subtick_list(self, guard: &crate::mutation::MutationGuard) -> bool {
         unsafe {
             let base = self.base();
-            if base != 0 {
-                let _ = guard.write(base + BASE_SUBTICK_FIELD + REPEATED_COUNT, 0i32);
+            if base == 0 {
+                return false;
             }
+            if !read_command::<i32>(base + BASE_SUBTICK_FIELD + REPEATED_COUNT)
+                .is_some_and(|count| (0..=MAX_SUBTICK_STEPS).contains(&count))
+            {
+                return false;
+            }
+            guard.write(base + BASE_SUBTICK_FIELD + REPEATED_COUNT, 0i32)
         }
     }
 
@@ -1233,121 +1648,196 @@ impl UserCmd {
         }
     }
 
-    /// Keep engine input intact unless a producer actually changes the analog
-    /// stream. A coarse axes edit becomes one owned trajectory; a detailed
-    /// producer trajectory keeps its timing. Button-only edits never zero WASD.
+    /// input.cpp:23-106: a stream with no move fields needs a when=0 sync,
+    /// including unchanged axes. Producer-owned button/analog steps are retained.
     pub fn publish_movement(self, native: NativeMovement, initial: Option<(f32, f32)>) -> bool {
         let axes = (self.forward_move(), self.side_move());
         if ![axes.0, axes.1].iter().all(|value| value.is_finite()) {
             return false;
         }
-        let Some(signature) = self.analog_signature() else {
+        let Some(has_moves) = self.has_move_subticks() else {
             return false;
         };
-        if signature != native.analog_signature {
-            return true;
-        }
-        if axes.0.to_bits() == native.forward.to_bits() && axes.1.to_bits() == native.side.to_bits()
-        {
+        if has_moves {
             return true;
         }
         let Some(initial) = initial else {
+            if self.is_base_movement_owner() {
+                return true;
+            }
             self.set_forward_move(native.forward);
             self.set_side_move(native.side);
             self.sync_movement_buttons();
             return false;
         };
-        self.movement_trajectory(&[axes], initial)
+        self.append_movement_sync(initial)
     }
 
-    /// Finalizes subtick movement 1:1 with `amphs/cheat.cpp:1487-1541`:
+    fn has_move_subticks(self) -> Option<bool> {
+        let (bits, count) = self.subtick_bits()?;
+        Some(
+            bits[..count]
+                .iter()
+                .any(|bits| bits & (SUBTICK_ANALOG_BITS | 0x40 | 1) != 0),
+        )
+    }
+
+    /// Raw active-step has-bits for stage diagnostics, without allocations.
+    pub fn subtick_bits(self) -> Option<([u32; MAX_SUBTICK_STEPS as usize], usize)> {
+        let count = self.protobuf_metadata()?[4] as usize;
+        let mut bits = [0u32; MAX_SUBTICK_STEPS as usize];
+        if count != 0 {
+            unsafe {
+                let rep = read_command_ptr(self.base() + BASE_SUBTICK_FIELD + REPEATED_REP)?;
+                for (i, value) in bits[..count].iter_mut().enumerate() {
+                    let step = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8)?;
+                    *value = read_command(step + PB_HAS_BITS)?;
+                }
+            }
+        }
+        Some((bits, count))
+    }
+
+    fn append_movement_sync(self, initial: (f32, f32)) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        let count = self.subtick_count();
+        if !(0..MAX_SUBTICK_STEPS).contains(&count)
+            || ![initial.0, initial.1, self.forward_move(), self.side_move()]
+                .iter()
+                .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        if !self.append_subtick_button(0, 0.0, false) {
+            return false;
+        }
+        unsafe {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + count as usize * 8) else {
+                return false;
+            };
+            if !self.write_movement_sync(step, initial, &guard) {
+                return false;
+            }
+        }
+        self.sort_subtick_events(&guard)
+    }
+
+    fn write_movement_sync(
+        self,
+        step: usize,
+        initial: (f32, f32),
+        guard: &crate::mutation::MutationGuard,
+    ) -> bool {
+        let delta = [
+            self.forward_move() - initial.0,
+            self.side_move() - initial.1,
+        ];
+        if !delta.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        unsafe {
+            guard.write(step + SUBTICK_BUTTON, 0u64)
+                && guard.write(step + SUBTICK_PRESSED, false)
+                && guard.write(step + SUBTICK_WHEN, 0.0f32)
+                && guard.write(step + SUBTICK_ANALOG_FORWARD, delta)
+                && guard.write(
+                    step + PB_HAS_BITS,
+                    SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+                )
+                && guard.write(step + PB_CACHED_BITS, 0u32)
+        }
+    }
+
+    /// Finalizes subtick movement 1:1 with `subtick/cheat.cpp:1487-1541`:
     /// - If `subtick_moves_size > 0` and no analog step exists yet, emits a `when=0`
     ///   analog sync step against `initial` impulses so WASD isn't lost.
     /// - Sorts all subtick steps by `when`.
     /// - Zeroes `base.forwardmove` and `base.leftmove` whenever `subtick_moves_size > 0`.
-    pub fn finalize_amphs_subtick(self, initial: Option<(f32, f32)>) {
+    pub fn finalize_subtick_cmd(self, initial: Option<(f32, f32)>) {
+        self.finalize_subtick_movement(initial, false);
+    }
+
+    /// Compatibility entry point: the reference wire finalization is shared by
+    /// analog and quantized input. Only the producer chooses the wish axes.
+    pub fn finalize_subtick_movement(self, initial: Option<(f32, f32)>, _quantized: bool) {
+        if self.is_base_movement_owner() {
+            return;
+        }
         let Some(guard) = crate::mutation::acquire() else {
             return;
         };
         if crate::modules::build_supported() != Some(true) {
             return;
         }
+        let Some((bits, count)) = self.subtick_bits() else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let mut has_analog = false;
         unsafe {
-            let base = self.base();
-            if base == 0 {
+            let field = self.base() + BASE_SUBTICK_FIELD;
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
                 return;
-            }
-            let field = base + BASE_SUBTICK_FIELD;
-            let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(0);
-            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
-                return;
-            }
-            let mut has_analog = false;
-            if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
-                for i in 0..count as usize {
-                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
-                        continue;
-                    };
-                    let bits = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
-                    // amphs detects analog deltas on every event, including
-                    // events that also carry a button transition.
-                    if bits & SUBTICK_ANALOG_BITS != 0 {
-                        let af = read_command::<f32>(step + SUBTICK_ANALOG_FORWARD).unwrap_or(0.0);
-                        let al = read_command::<f32>(step + SUBTICK_ANALOG_LEFT).unwrap_or(0.0);
-                        if af.abs() > 0.0001 || al.abs() > 0.0001 {
-                            has_analog = true;
-                            break;
-                        }
-                    }
+            };
+            for (i, flags) in bits[..count].iter().enumerate() {
+                if flags & SUBTICK_ANALOG_BITS == 0 {
+                    continue;
                 }
-            }
-            // Only a chain that actually carries the analog axes may claim the
-            // base forward/left move. A button-only subtick (bhop jump) with no
-            // analog step must leave held WASD untouched, otherwise the player
-            // loses movement on every hop. amphs gets the chain from its
-            // always-on airstrafe producer; this port can run without one.
-            let mut analog_carried = has_analog;
-            // amphs cheat.cpp:1462 wraps the whole sync block in
-            // `subtick_moves_size() > 0`; a command with no subticks keeps its
-            // base axes untouched (no phantom step, no zeroing).
-            if count > 0 && !has_analog && count < 32 {
-                let (seed_fw, seed_lt) = initial.unwrap_or((0.0, 0.0));
-                let delta_fw = self.forward_move() - seed_fw;
-                let delta_lt = self.side_move() - seed_lt;
-                // cheat.cpp:1493: only emit the `when=0` analog sync step when the
-                // base axes actually moved off the seed.
-                if delta_fw.is_finite()
-                    && delta_lt.is_finite()
-                    && (delta_fw.abs() > 0.001 || delta_lt.abs() > 0.001)
-                {
-                    let prev_count = count;
-                    if self.append_subtick_button(0, 0.0, false) {
-                        analog_carried = true;
-                        if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
-                            if let Some(step) =
-                                read_command_ptr(rep + REPEATED_ELEMENTS + prev_count as usize * 8)
-                            {
-                                guard.write(step + SUBTICK_ANALOG_FORWARD, [delta_fw, delta_lt]);
-                                guard.write(
-                                    step + PB_HAS_BITS,
-                                    SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
-                                );
-                            }
-                        }
-                    }
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                    return;
+                };
+                let Some(delta) = read_command::<[f32; 2]>(step + SUBTICK_ANALOG_FORWARD) else {
+                    return;
+                };
+                if !delta.iter().all(|v| v.is_finite()) {
+                    return;
                 }
-            }
-            let _ = self.sort_subtick_events(&guard);
-            // amphs cheat.cpp:1537-1541 zeroes the base axes so the engine
-            // consumes the subtick chain instead of applying base forward/left on
-            // top of it. Gate it on the analog chain actually carrying the axes.
-            if analog_carried {
-                let _ = self.set_forward_move(0.0);
-                let _ = self.set_side_move(0.0);
+                has_analog |= delta[0] != 0.0 || delta[1] != 0.0;
             }
         }
+        if !has_analog {
+            // Missing prestate is not an all-zero seed. Leave native axes alone
+            // rather than zeroing input without a valid replacement stream.
+            let Some(initial) = initial else {
+                return;
+            };
+            let delta = [
+                self.forward_move() - initial.0,
+                self.side_move() - initial.1,
+            ];
+            if !delta.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            if (delta[0].abs() > 0.001 || delta[1].abs() > 0.001)
+                && !self.append_movement_sync(initial)
+            {
+                return;
+            }
+        }
+        if !self.sort_subtick_events(&guard) {
+            return;
+        }
+        // Engine behavior: never zero base forward_move/side_move after
+        // writing subtick moves; CS2 copies them into MovementServices and
+        // zeroing them brakes the player on air/landing ticks.
+        self.finish_movement_axes(false);
     }
 
+    fn finish_movement_axes(self, has_subticks: bool) {
+        if has_subticks {
+            let _ = self.set_forward_move(0.0);
+            let _ = self.set_side_move(0.0);
+        }
+        let _ = self.touch_base();
+    }
     fn sort_subtick_events(self, guard: &crate::mutation::MutationGuard) -> bool {
         unsafe {
             let field = self.base() + BASE_SUBTICK_FIELD;
@@ -1411,6 +1901,10 @@ impl UserCmd {
     /// The real camera is preserved separately by the camera/input hooks.
     /// Never replace indexed shot angles with a non-shooting pose.
     pub fn set_antiaim_angles(self, angles: QAngle) -> bool {
+        self.set_antiaim_angles_with_fix(angles, true)
+    }
+
+    pub fn set_antiaim_angles_with_fix(self, angles: QAngle, fix_movement: bool) -> bool {
         unsafe {
             let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
                 return false;
@@ -1443,7 +1937,7 @@ impl UserCmd {
                 }
             }
         }
-        self.write_view_angles(angles, true)
+        self.write_view_angles(angles, fix_movement)
     }
 
     /// Read-only final input-history sample for command lifecycle diagnostics.
@@ -1529,7 +2023,7 @@ impl UserCmd {
         }
     }
 
-    /// amphs legit.cpp: update available history angles, select the last sample,
+    /// Command pipeline: update available history angles, select the last sample,
     /// and publish held+changed. Scroll and base angles remain native.
     pub fn set_trigger_shot(self, angles: QAngle) -> bool {
         if ![angles.pitch, angles.yaw]
@@ -2184,7 +2678,7 @@ impl UserCmd {
         }
     }
 
-    /// Celerity IN_BUTTON_DOWN / IN_BUTTON_UP: clear transition words even if
+    /// standard IN_BUTTON_DOWN / IN_BUTTON_UP: clear transition words even if
     /// the primary word already matches, and synchronize the protobuf copy.
     pub fn set_button(self, bit: u64, down: bool) -> bool {
         let Some(guard) = crate::mutation::acquire() else {
@@ -2225,6 +2719,103 @@ impl UserCmd {
         }
     }
 
+    /// Atomic button transition helper
+    /// (`ragebot.cpp:305`, `usercmd.cpp:606-628`): sets `buttons[0]` (`held`) and
+    /// `buttons[1]` (`changed = down != was_down`), clears `buttons[2]` for `bit`,
+    /// and drops subtick steps for `bit` when `!down`.
+    pub fn set_button_transition(self, bit: u64, down: bool, was_down: bool) -> bool {
+        if !down {
+            self.clear_button_events(bit);
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let mut ok = true;
+            let base = self.base();
+            let pb = if base != 0 {
+                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+            } else {
+                0
+            };
+            let changed_flag = down != was_down;
+            for address in [
+                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                if address == PB_BUTTON_VALUE {
+                    continue;
+                }
+                let old_held = read_command::<u64>(address).unwrap_or(0);
+                let old_changed = read_command::<u64>(address + 8).unwrap_or(0);
+                let old_scroll = read_command::<u64>(address + 16).unwrap_or(0);
+                let new_held = if down {
+                    old_held | bit
+                } else {
+                    old_held & !bit
+                };
+                let new_changed = if changed_flag {
+                    old_changed | bit
+                } else {
+                    old_changed & !bit
+                };
+                let new_scroll = old_scroll & !bit;
+                ok &= guard.write(address, new_held);
+                ok &= guard.write(address + 8, new_changed);
+                ok &= guard.write(address + 16, new_scroll);
+            }
+            if pb != 0 {
+                set_bits(pb, 7);
+                if base != 0 {
+                    set_bits(base, BASE_BITS_BUTTON_PB);
+                }
+            }
+            ok
+        }
+    }
+
+    /// Writes `bit` into `CInButtonState::nValueScroll` (`buttons[2]`) while clearing
+    /// held (`buttons[0]`) and changed (`buttons[1]`) bits on both command and protobuf
+    /// button states (CS2 command pipeline / 0x1a5290 CS2 bhop impulse path).
+    pub fn set_scroll_button(self, bit: u64, down: bool) -> bool {
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
+        unsafe {
+            let mut ok = true;
+            let base = self.base();
+            let pb = if base != 0 {
+                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+            } else {
+                0
+            };
+            for address in [
+                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                pb + PB_BUTTON_VALUE,
+            ] {
+                if address == PB_BUTTON_VALUE {
+                    continue;
+                }
+                for index in 0..3 {
+                    let old = read_command::<u64>(address + index * 8).unwrap_or(0);
+                    let value = if index == 2 && down {
+                        old | bit
+                    } else {
+                        old & !bit
+                    };
+                    ok &= guard.write(address + index * 8, value);
+                }
+            }
+            if pb != 0 {
+                set_bits(pb, 7);
+                if base != 0 {
+                    set_bits(base, BASE_BITS_BUTTON_PB);
+                }
+            }
+            ok
+        }
+    }
+
     #[inline]
     pub fn forward_move(self) -> f32 {
         unsafe { read_command::<f32>(self.base() + BASE_FORWARD_MOVE).unwrap_or(0.0) }
@@ -2233,7 +2824,7 @@ impl UserCmd {
     pub fn set_forward_move(self, value: f32) -> bool {
         unsafe {
             let base = self.base();
-            if base == 0 {
+            if base == 0 || !self.touch_base() {
                 return false;
             }
             set_bits(base, BASE_BITS_FORWARD_MOVE);
@@ -2249,7 +2840,7 @@ impl UserCmd {
     pub fn set_side_move(self, value: f32) -> bool {
         unsafe {
             let base = self.base();
-            if base == 0 {
+            if base == 0 || !self.touch_base() {
                 return false;
             }
             set_bits(base, BASE_BITS_SIDE_MOVE);
@@ -2536,6 +3127,7 @@ mod tests {
             memory::write(base_address + BASE_BUTTON_STATE, buttons_address);
             memory::write(base_address + 8, 0x123456789ABCDEF0u64);
             memory::write(base_address + PB_CACHED_BITS, 123u32);
+            memory::write(command_address + CMD_MESSAGE + PB_CACHED_BITS, 456u32);
             // Literal offsets from build 14201 dump, independent of accessor aliases.
             memory::write(base_address + 0x48, 0x1234ABCDusize);
             memory::write(base_address + 0x50, 456i32);
@@ -2576,6 +3168,14 @@ mod tests {
                 Some(123)
             );
             assert_eq!(
+                memory::read::<u32>(command_address + CMD_MESSAGE + PB_CACHED_BITS),
+                Some(456)
+            );
+            assert_eq!(
+                memory::read::<u32>(command_address + CMD_MESSAGE + PB_HAS_BITS).unwrap() & 1,
+                1
+            );
+            assert_eq!(
                 memory::read::<u32>(base_address + PB_HAS_BITS).unwrap() & BASE_BITS_FORWARD_MOVE,
                 BASE_BITS_FORWARD_MOVE
             );
@@ -2609,6 +3209,103 @@ mod tests {
                 Some(0)
             );
         }
+    }
+
+    #[test]
+    fn cleared_native_stream_and_sync_preserve_wish_and_action_events() {
+        let _serial = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let mut angles = [0u64; 8];
+        let mut step = [0u64; 8];
+        let mut sync = [0u64; 8];
+        let sync_address = sync.as_mut_ptr() as usize;
+        let mut rep = [2usize, step.as_mut_ptr() as usize, sync_address];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        let event = step.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
+            memory::write(b + BASE_VIEW_ANGLES, angles.as_mut_ptr() as usize);
+            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+            memory::write(
+                b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            memory::write(event + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            memory::write(event + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(event + SUBTICK_WHEN, 0.5f32);
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mutation::set_allowed(false);
+            }
+        }
+        crate::mutation::set_allowed(true);
+        let _reset = Reset;
+        let cmd = unsafe { UserCmd::from_raw(address).unwrap() };
+        assert!(cmd.set_forward_move(1.0) && cmd.set_side_move(-1.0));
+        assert!(cmd.sync_movement_buttons());
+        unsafe {
+            memory::write(
+                event + PB_HAS_BITS,
+                SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+            );
+            memory::write(event + SUBTICK_ANALOG_FORWARD, [0.5f32, 0.25]);
+        }
+        let native_before = cmd.capture_native_movement();
+        let guard = crate::mutation::acquire().unwrap();
+        assert!(cmd.clear_subtick_list(&guard));
+        assert_eq!((cmd.forward_move(), cmd.side_move()), (1.0, -1.0));
+        assert_eq!(cmd.subtick_count(), 0);
+        assert_eq!(cmd.has_move_subticks(), Some(false));
+        let native_after = cmd.capture_native_movement().unwrap();
+        assert!(native_before != Some(native_after));
+        // Simulate native append with preallocated fixture messages, then run
+        // the production sync writer/finalizer (no engine ABI is mocked).
+        unsafe {
+            guard.write(event + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            guard.write(event + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
+            guard.write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 2i32);
+        }
+        assert!(cmd.write_movement_sync(sync_address, (1.0, 0.0), &guard));
+        assert!(cmd.sort_subtick_events(&guard));
+        cmd.finish_movement_axes(true);
+        assert_eq!((cmd.forward_move(), cmd.side_move()), (0.0, 0.0));
+        let delta =
+            unsafe { memory::read::<[f32; 2]>(sync_address + SUBTICK_ANALOG_FORWARD).unwrap() };
+        assert_eq!((1.0 + delta[0], delta[1]), (1.0, -1.0));
+        assert!(cmd.publish_movement(native_after, Some((1.0, 0.0))));
+        assert_eq!(cmd.subtick_count(), 2);
+        let metadata = cmd.protobuf_metadata().unwrap();
+        assert_eq!(&metadata[1..], &[0, 1, 0, 2, 2]);
+        let hash = cmd.movement_fingerprint().unwrap();
+        unsafe {
+            memory::write(event + SUBTICK_WHEN, 0.75f32);
+        }
+        assert_ne!(cmd.movement_fingerprint(), Some(hash));
+        assert_eq!(cmd.movement_steps(IN_JUMP), vec![(IN_JUMP, 0.75, false)]);
+        assert!(cmd.clear_subtick_list(&guard));
+        assert!(cmd.set_forward_move(1.0));
+        cmd.finish_movement_axes(false);
+        assert_eq!(cmd.forward_move(), 1.0);
+        // input.cpp::apply emits sync even when base == seed; the late sync
+        // does not repeat the producer finalization or zero base again.
+        assert!(cmd.write_movement_sync(sync_address, (1.0, 0.0), &guard));
+        unsafe {
+            guard.write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
+        }
+        assert_eq!(cmd.has_move_subticks(), Some(true));
+        assert_eq!(
+            unsafe { memory::read::<[f32; 2]>(sync_address + SUBTICK_ANALOG_FORWARD) },
+            Some([0.0; 2])
+        );
+        assert_eq!(cmd.forward_move(), 1.0);
     }
 }
 
@@ -3027,6 +3724,11 @@ mod shot_history_tests {
             let b = base.as_mut_ptr() as usize;
             unsafe {
                 memory::write(address + CMD_BASE_CMD, b);
+                memory::write(
+                    b + BASE_SUBTICK_FIELD + REPEATED_REP,
+                    rep.as_mut_ptr() as usize,
+                );
+                memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 1i32);
                 memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
                 memory::write(b + BASE_VIEW_ANGLES, angles.as_mut_ptr() as usize);
                 memory::write(
@@ -3071,6 +3773,12 @@ mod shot_history_tests {
                     &moves,
                     (0.3, -0.2),
                 ));
+                let active = cmd.subtick_count() as usize;
+                assert_eq!(active, n);
+                for (index, pointer) in rep[1..=active].iter().enumerate() {
+                    assert!(!rep[1..index + 1].contains(pointer), "aliased active event");
+                }
+                assert_eq!(cmd.protobuf_metadata().unwrap()[4..], [n as u32, n as u32]);
                 assert_eq!(cmd.view_angles(), Some(QAngle::new(89.0, 180.0, 0.0)));
                 assert_eq!(
                     memory::read::<u64>(pointers[0] + SUBTICK_BUTTON),

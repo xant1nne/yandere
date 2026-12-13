@@ -1,25 +1,30 @@
-// Config block: shared ESP element rendering, 1:1 port of Celerity
-// `src/features/visuals/` (`player_esp.cpp`, `visuals_shared.cpp`).
-//
-// Lives in the render crate (not `feature`) so the world overlay and the menu
-// preview draw through the exact same code: the preview cannot drift into a
-// "fake" look again. Pure DrawList work — no game reads happen here.
+// Shared ESP renderer used by both the live world overlay and the menu preview.
+// Pure DrawList work — no game reads happen here.
 use crate::draw::DrawList;
 use crate::pixel_font;
 use yandere_config::settings::{esp_bits, has_flag, EspPlayerSettings, Rgba};
-use yandere_core::bone::SKELETON_PAIRS;
+use yandere_core::bone::{ids, SKELETON_PAIRS};
 use yandere_core::math::Vec2;
 
-/// Celerity draws flags with `get_pixel_font_height() + 2` line stride.
-const FLAG_LINE: f32 = pixel_font::HEIGHT + 2.0;
-/// Health bar geometry from `draw_health_bar`: 2px wide, 5px left of the box.
-const HEALTH_BAR_WIDTH: f32 = 2.0;
+const FLAG_LINE: f32 = pixel_font::HEIGHT + 3.0;
+const HEALTH_BAR_WIDTH: f32 = 3.0;
 const HEALTH_BAR_GAP: f32 = 5.0;
-const OUTLINE_COLOR: Rgba = [0, 0, 0, 180];
-/// Ammo bar offset below the box (`draw_ammo(..., offset_y = 2.0)`).
-const AMMO_OFFSET: f32 = 2.0;
-/// Gradient bars are split into at most this many slices.
-const GRADIENT_STEPS: usize = 24;
+const AMMO_BAR_HEIGHT: f32 = 2.5;
+const AMMO_OFFSET: f32 = 3.0;
+const NAME_SCALE: f32 = 0.85;
+
+const OUTLINE_DARK: Rgba = [6, 8, 12, 220];
+const OUTLINE_INNER: Rgba = [6, 8, 12, 150];
+const TRACK_DARK: Rgba = [14, 16, 22, 180];
+const SKEL_SHADOW: Rgba = [6, 8, 12, 165];
+const TEXT_SHADOW: Rgba = [4, 6, 10, 215];
+const BAR_HIGHLIGHT: Rgba = [255, 255, 255, 130];
+
+const FLAG_COLOR_MONEY: Rgba = [135, 235, 165, 240];
+const FLAG_COLOR_ARMOR: Rgba = [150, 208, 255, 240];
+const FLAG_COLOR_SCOPED: Rgba = [255, 205, 95, 245];
+const FLAG_COLOR_BOMB: Rgba = [255, 95, 110, 250];
+
 /// Highest bone index the skeleton pairs touch (spine_3 lives at 23).
 pub const BONE_SLOTS: usize = 24;
 
@@ -55,104 +60,78 @@ fn lerp_color(a: Rgba, b: Rgba, t: f32) -> Rgba {
     ]
 }
 
-/// Vertical gradient, top `top` -> bottom `bottom` (Celerity health bar).
-fn gradient_vertical(dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, top: Rgba, bottom: Rgba) {
-    if h <= 0.0 {
-        return;
-    }
-    let steps = (h.ceil() as usize).clamp(1, GRADIENT_STEPS);
-    let slice = h / steps as f32;
-    for index in 0..steps {
-        let t = index as f32 / (steps.saturating_sub(1)).max(1) as f32;
-        dl.rect(
-            x,
-            y + slice * index as f32,
-            w,
-            slice,
-            lerp_color(top, bottom, t),
-        );
-    }
+#[inline]
+fn with_alpha(c: Rgba, a: u8) -> Rgba {
+    [c[0], c[1], c[2], a]
 }
 
-/// Horizontal gradient, left `left` -> right `right` (Celerity ammo bar).
-fn gradient_horizontal(dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, left: Rgba, right: Rgba) {
-    if w <= 0.0 {
-        return;
-    }
-    let steps = (w.ceil() as usize).clamp(1, GRADIENT_STEPS);
-    let slice = w / steps as f32;
-    for index in 0..steps {
-        let t = index as f32 / (steps.saturating_sub(1)).max(1) as f32;
-        dl.rect(
-            x + slice * index as f32,
-            y,
-            slice,
-            h,
-            lerp_color(left, right, t),
-        );
-    }
+/// Crisp outlined label using the main UI font.
+fn draw_outlined_text(dl: &mut DrawList, x: f32, y: f32, text: &str, color: Rgba, scale: f32) {
+    let shadow = with_alpha(
+        TEXT_SHADOW,
+        ((color[3] as u16 * TEXT_SHADOW[3] as u16) / 255) as u8,
+    );
+    dl.text(x - 1.0, y, text, shadow, scale);
+    dl.text(x + 1.0, y, text, shadow, scale);
+    dl.text(x, y - 1.0, text, shadow, scale);
+    dl.text(x, y + 1.0, text, shadow, scale);
+    dl.text(x, y, text, color, scale);
 }
 
-/// Celerity `draw_corners`: corner length is a fraction of the smaller box side;
-/// `0.5` degenerates into a full rectangle with a 1px black outline.
-fn draw_corners(
-    dl: &mut DrawList,
-    box_min: Vec2,
-    box_max: Vec2,
-    color: Rgba,
-    outline: Rgba,
-    corner_fraction: f32,
-) {
-    let x1 = box_min.x;
-    let y1 = box_min.y;
-    let x2 = box_max.x;
-    let y2 = box_max.y;
-    let width = (x2 - x1).max(1.0);
-    let height = (y2 - y1).max(1.0);
-    let fraction = corner_fraction.clamp(0.005, 0.5);
+/// Full or corner bounding box with subtle vertical vignette and 4-sided crisp outlines.
+fn draw_box(dl: &mut DrawList, cfg: &EspPlayerSettings, box_min: Vec2, box_max: Vec2) {
+    if !cfg.r#box {
+        return;
+    }
+    let x1 = box_min.x.floor();
+    let y1 = box_min.y.floor();
+    let x2 = box_max.x.floor();
+    let y2 = box_max.y.floor();
+    let w = (x2 - x1).max(1.0);
+    let h = (y2 - y1).max(1.0);
+    let color = cfg.box_color;
+    let alpha_scale = color[3] as f32 / 255.0;
+
+    // Subtle translucent vertical vignette inside the box so the target pops cleanly.
+    let fill_top = with_alpha(color, (16.0 * alpha_scale) as u8);
+    let fill_bot = [6, 8, 12, (36.0 * alpha_scale) as u8];
+    dl.rect_multicolor(x1, y1, w, h, fill_top, fill_top, fill_bot, fill_bot);
+
+    let outer = with_alpha(OUTLINE_DARK, (OUTLINE_DARK[3] as f32 * alpha_scale) as u8);
+    let inner = with_alpha(OUTLINE_INNER, (OUTLINE_INNER[3] as f32 * alpha_scale) as u8);
+    let fraction = cfg.corner_length.clamp(0.005, 0.5);
+
     if fraction >= 0.5 {
-        dl.outline(x1 - 1.0, y1 - 1.0, width + 2.0, height + 2.0, 1.0, outline);
-        dl.outline(x1 + 1.0, y1 + 1.0, width - 2.0, height - 2.0, 1.0, outline);
-        dl.outline(x1, y1, width, height, 1.0, color);
+        dl.outline(x1 - 1.0, y1 - 1.0, w + 2.0, h + 2.0, 1.0, outer);
+        if w > 3.0 && h > 3.0 {
+            dl.outline(x1 + 1.0, y1 + 1.0, w - 2.0, h - 2.0, 1.0, inner);
+        }
+        dl.outline(x1, y1, w, h, 1.0, color);
         return;
     }
-    let len = width.min(height) * fraction;
+
+    let len = (w.min(h) * fraction).max(3.0);
     let corners = [
         (x1, y1, 1.0f32, 1.0f32),
         (x2, y1, -1.0f32, 1.0f32),
         (x1, y2, 1.0f32, -1.0f32),
         (x2, y2, -1.0f32, -1.0f32),
     ];
-    for (cx, cy, sx, _sy) in corners {
-        let start = if sx > 0.0 { cx - 1.0 } else { cx - len };
-        let end = if sx > 0.0 { cx + 1.0 + len } else { cx + 2.0 };
-        dl.rect(start, cy - 1.0, end - start, 1.0, outline);
-        let start = if sx > 0.0 { cx } else { cx - len };
-        let end = if sx > 0.0 { cx + 1.0 + len } else { cx + 1.0 };
-        dl.rect(start, cy, end - start, 1.0, color);
-    }
-    for (cx, cy, _sx, sy) in corners {
-        let start = if sy > 0.0 { cy - 1.0 } else { cy - len };
-        let end = if sy > 0.0 { cy + 1.0 + len } else { cy + 2.0 };
-        dl.rect(cx - 1.0, start, 1.0, end - start, outline);
-        let start = if sy > 0.0 { cy } else { cy - len };
-        let end = if sy > 0.0 { cy + 1.0 + len } else { cy + 1.0 };
-        dl.rect(cx, start, 1.0, end - start, color);
-    }
-}
 
-fn draw_box(dl: &mut DrawList, cfg: &EspPlayerSettings, box_min: Vec2, box_max: Vec2) {
-    if !cfg.r#box {
-        return;
+    // Pass 1: crisp 3px dark casing around every horizontal and vertical corner leg.
+    for (cx, cy, sx, sy) in corners {
+        let hx = if sx > 0.0 { cx - 1.0 } else { cx - len - 1.0 };
+        dl.rect(hx, cy - 1.0, len + 2.0, 3.0, outer);
+        let vy = if sy > 0.0 { cy - 1.0 } else { cy - len - 1.0 };
+        dl.rect(cx - 1.0, vy, 3.0, len + 2.0, outer);
     }
-    draw_corners(
-        dl,
-        box_min,
-        box_max,
-        cfg.box_color,
-        OUTLINE_COLOR,
-        cfg.corner_length,
-    );
+    // Pass 2: razor-sharp 1px colored corner legs.
+    for (cx, cy, sx, sy) in corners {
+        let hx = if sx > 0.0 { cx } else { cx - len };
+        dl.rect(hx, cy, len + 1.0, 1.0, color);
+        let vy = if sy > 0.0 { cy } else { cy - len };
+        dl.rect(cx, vy, 1.0, len + 1.0, color);
+    }
 }
 
 fn draw_health_bar(
@@ -166,48 +145,50 @@ fn draw_health_bar(
     if !cfg.health_bar || health <= 0 || animated_health <= 0.0 {
         return;
     }
-    let fraction = animated_health.min(100.0) / 100.0;
-    let box_h = box_max.y - box_min.y;
-    let fill_h = box_h * fraction;
-    let bar_x = box_min.x - HEALTH_BAR_GAP;
-    let bar_y = box_max.y - fill_h;
+    let fraction = (animated_health / 100.0).clamp(0.0, 1.0);
+    let x1 = box_min.x.floor();
+    let y1 = box_min.y.floor();
+    let y2 = box_max.y.floor();
+    let box_h = (y2 - y1).max(1.0);
+    let fill_h = (box_h * fraction).clamp(1.0, box_h);
+    let bar_x = x1 - HEALTH_BAR_GAP - 1.0;
+    let bar_y = (y2 - fill_h).floor();
+
     let show_bar = has_flag(cfg.health_type, esp_bits::BAR);
     let show_gradient = has_flag(cfg.health_type, esp_bits::GRADIENT);
     let show_text = has_flag(cfg.health_type, esp_bits::TEXT);
 
-    let draw_value = |dl: &mut DrawList, text_x_base: f32, text_y_base: f32, centered: bool| {
+    let draw_value = |dl: &mut DrawList, anchor_x: f32, anchor_y: f32| {
         let text = format!("{health}");
         let text_w = pixel_font::text_width(&text);
-        let text_x = if centered {
-            (text_x_base - text_w * 0.5 + 1.0).floor()
-        } else {
-            (text_x_base - text_w - 2.0).floor()
-        };
-        let text_y = if centered {
-            (text_y_base - pixel_font::HEIGHT - 1.0).floor()
-        } else {
-            text_y_base
-        };
-        pixel_font::draw(dl, text_x, text_y, [255, 255, 255, 255], &text);
+        let tx = (anchor_x - text_w - 2.0).floor();
+        let ty = anchor_y
+            .clamp(y1, (y2 - pixel_font::HEIGHT).max(y1))
+            .floor();
+        pixel_font::draw(dl, tx, ty, [242, 245, 250, 245], &text);
     };
 
     if show_bar {
+        // Outer dark border + recessed empty track.
         dl.rect(
             bar_x - 1.0,
-            box_min.y - 1.0,
+            y1 - 1.0,
             HEALTH_BAR_WIDTH + 2.0,
             box_h + 2.0,
-            OUTLINE_COLOR,
+            OUTLINE_DARK,
         );
+        dl.rect(bar_x, y1, HEALTH_BAR_WIDTH, box_h, TRACK_DARK);
+
+        let top_col = lerp_color(cfg.health_low_color, cfg.health_high_color, fraction);
         if show_gradient {
-            let top = lerp_color(cfg.health_low_color, cfg.health_high_color, fraction);
-            gradient_vertical(
-                dl,
+            dl.rect_multicolor(
                 bar_x,
                 bar_y,
                 HEALTH_BAR_WIDTH,
-                fill_h,
-                top,
+                (y2 - bar_y).max(1.0),
+                top_col,
+                top_col,
+                cfg.health_low_color,
                 cfg.health_low_color,
             );
         } else {
@@ -215,15 +196,18 @@ fn draw_health_bar(
                 bar_x,
                 bar_y,
                 HEALTH_BAR_WIDTH,
-                fill_h,
-                cfg.health_high_color,
+                (y2 - bar_y).max(1.0),
+                top_col,
             );
         }
+        // Subtle 1px specular cap on top of the active fill.
+        dl.rect(bar_x, bar_y, HEALTH_BAR_WIDTH, 1.0, BAR_HIGHLIGHT);
+
         if show_text && health < 100 {
-            draw_value(dl, bar_x, bar_y, true);
+            draw_value(dl, bar_x, bar_y - 1.0);
         }
     } else if show_text && health < 100 {
-        draw_value(dl, box_min.x - HEALTH_BAR_GAP, box_min.y - 2.0, false);
+        draw_value(dl, x1 - 3.0, y1);
     }
 }
 
@@ -238,27 +222,54 @@ fn draw_skeleton(
         return;
     }
     let box_h = (box_max.y - box_min.y).max(1.0);
-    let max_segment = box_h * 0.48;
+    let max_segment_sq = (box_h * 0.48).powi(2);
     let min_x = box_min.x - box_h * 0.35;
     let max_x = box_max.x + box_h * 0.35;
     let min_y = box_min.y - box_h * 0.08;
     let max_y = box_max.y + box_h * 0.08;
+
+    let in_bounds = |p: Vec2| p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y;
+
+    let mut segments = [(Vec2::default(), Vec2::default()); 18];
+    let mut count = 0usize;
     for (index_a, index_b) in SKELETON_PAIRS {
         let (Some(a), Some(b)) = (bones[index_a], bones[index_b]) else {
             continue;
         };
-        if a.x < min_x || a.x > max_x || a.y < min_y || a.y > max_y {
-            continue;
-        }
-        if b.x < min_x || b.x > max_x || b.y < min_y || b.y > max_y {
+        if !in_bounds(a) || !in_bounds(b) {
             continue;
         }
         let dx = a.x - b.x;
         let dy = a.y - b.y;
-        if dx * dx + dy * dy > max_segment * max_segment {
+        if dx * dx + dy * dy > max_segment_sq {
             continue;
         }
-        dl.line(a.x, a.y, b.x, b.y, 1.0, cfg.skeleton_color);
+        if count < segments.len() {
+            segments[count] = (a, b);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+
+    let alpha_scale = cfg.skeleton_color[3] as f32 / 255.0;
+    let shadow = with_alpha(SKEL_SHADOW, (SKEL_SHADOW[3] as f32 * alpha_scale) as u8);
+
+    // Pass 1: soft dark casing for crisp readability on bright maps.
+    for &(a, b) in &segments[..count] {
+        dl.line(a.x, a.y, b.x, b.y, 2.6, shadow);
+    }
+    // Pass 2: clean core bone lines.
+    for &(a, b) in &segments[..count] {
+        dl.line(a.x, a.y, b.x, b.y, 1.2, cfg.skeleton_color);
+    }
+    // Subtle outlined head marker for instant head-level alignment.
+    if let Some(head) = bones[ids::HEAD] {
+        if in_bounds(head) {
+            dl.circle_filled(head.x, head.y, 2.5, shadow);
+            dl.circle_filled(head.x, head.y, 1.4, cfg.skeleton_color);
+        }
     }
 }
 
@@ -272,19 +283,19 @@ fn draw_name(
     if !cfg.name {
         return;
     }
-    let Some(name) = name else {
+    let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let name = name.to_ascii_lowercase();
-    if name.is_empty() {
+    let box_w = (box_max.x - box_min.x).max(1.0);
+    let label = dl.truncate(raw, (box_w + 80.0).max(96.0), NAME_SCALE);
+    if label.is_empty() {
         return;
     }
-    let text_w = dl.text_width(&name, 1.0);
-    let text_h = dl.text_height(1.0);
-    let x = (box_min.x + (box_max.x - box_min.x - text_w) * 0.5).floor();
-    let y = (box_min.y - text_h - 2.0).floor();
-    dl.text(x + 1.0, y + 1.0, &name, [0, 0, 0, 255], 1.0);
-    dl.text(x, y, &name, cfg.name_color, 1.0);
+    let text_w = dl.text_width(&label, NAME_SCALE);
+    let text_h = dl.text_height(NAME_SCALE);
+    let x = (box_min.x + (box_w - text_w) * 0.5).floor();
+    let y = (box_min.y - text_h - 4.0).floor();
+    draw_outlined_text(dl, x, y, &label, cfg.name_color, NAME_SCALE);
 }
 
 fn draw_flags(
@@ -297,27 +308,26 @@ fn draw_flags(
     if !cfg.flags {
         return;
     }
-    let color = cfg.flags_color;
-    let x = box_max.x + 3.0;
-    let mut y = box_min.y;
-    let line = |dl: &mut DrawList, y: &mut f32, text: &str| {
-        pixel_font::draw(dl, x, *y, color, text);
-        *y += FLAG_LINE;
+    let x = (box_max.x + 4.0).floor();
+    let mut y = box_min.y.floor();
+    let mut line = |text: &str, color: Rgba| {
+        pixel_font::draw(dl, x, y, color, text);
+        y += FLAG_LINE;
     };
     if has_flag(cfg.flags_type, esp_bits::FLAG_DISTANCE) {
-        line(dl, &mut y, &format!("{:.0}m", target.distance));
+        line(&format!("{:.0}M", target.distance), cfg.flags_color);
     }
     if has_flag(cfg.flags_type, esp_bits::FLAG_CASH) && target.money > 0 {
-        line(dl, &mut y, &format!("${}", target.money));
+        line(&format!("${}", target.money), FLAG_COLOR_MONEY);
     }
     if has_flag(cfg.flags_type, esp_bits::FLAG_ARMOR) && target.armor > 0 {
-        line(dl, &mut y, if target.helmet { "HK" } else { "K" });
+        line(if target.helmet { "HK" } else { "K" }, FLAG_COLOR_ARMOR);
     }
     if has_flag(cfg.flags_type, esp_bits::FLAG_SCOPED) && target.scoped {
-        line(dl, &mut y, "scoped");
+        line("SCOPED", FLAG_COLOR_SCOPED);
     }
     if has_flag(cfg.flags_type, esp_bits::FLAG_BOMB) && target.has_c4 {
-        line(dl, &mut y, "bomb");
+        line("C4", FLAG_COLOR_BOMB);
     }
 }
 
@@ -332,38 +342,55 @@ fn draw_ammo(
     if !cfg.ammo || target.clip < 0 || target.max_clip <= 0 {
         return 0.0;
     }
-    let fraction = target.clip as f32 / target.max_clip as f32;
-    let box_w = box_max.x - box_min.x;
-    let fill_w = box_w * fraction;
-    let bar_y = box_max.y + offset_y;
+    let fraction = (target.clip as f32 / target.max_clip as f32).clamp(0.0, 1.0);
+    let x1 = box_min.x.floor();
+    let box_w = (box_max.x.floor() - x1).max(1.0);
+    let fill_w = (box_w * fraction).max(0.0);
+    let bar_y = (box_max.y + offset_y).floor();
     let mut total_height = 0.0;
+
     if has_flag(cfg.ammo_type, esp_bits::BAR) {
         dl.rect(
-            box_min.x - 1.0,
+            x1 - 1.0,
             bar_y - 1.0,
             box_w + 2.0,
-            4.0,
-            OUTLINE_COLOR,
+            AMMO_BAR_HEIGHT + 2.0,
+            OUTLINE_DARK,
         );
-        if has_flag(cfg.ammo_type, esp_bits::GRADIENT) {
-            let right = lerp_color(cfg.ammo_low_color, cfg.ammo_high_color, fraction);
-            gradient_horizontal(dl, box_min.x, bar_y, fill_w, 2.0, cfg.ammo_low_color, right);
-        } else {
-            dl.rect(box_min.x, bar_y, fill_w, 2.0, cfg.ammo_high_color);
+        dl.rect(x1, bar_y, box_w, AMMO_BAR_HEIGHT, TRACK_DARK);
+        if fill_w > 0.5 {
+            let right_col = lerp_color(cfg.ammo_low_color, cfg.ammo_high_color, fraction);
+            if has_flag(cfg.ammo_type, esp_bits::GRADIENT) {
+                dl.rect_multicolor(
+                    x1,
+                    bar_y,
+                    fill_w,
+                    AMMO_BAR_HEIGHT,
+                    cfg.ammo_low_color,
+                    right_col,
+                    right_col,
+                    cfg.ammo_low_color,
+                );
+            } else {
+                dl.rect(x1, bar_y, fill_w, AMMO_BAR_HEIGHT, right_col);
+            }
+            dl.rect(
+                (x1 + fill_w - 1.0).max(x1),
+                bar_y,
+                1.0,
+                AMMO_BAR_HEIGHT,
+                BAR_HIGHLIGHT,
+            );
         }
-        total_height += 4.0;
+        total_height += AMMO_BAR_HEIGHT + 3.0;
     }
     if has_flag(cfg.ammo_type, esp_bits::TEXT) {
-        let text = format!("{} / {}", target.clip, target.max_clip);
+        let text = format!("{}/{}", target.clip, target.max_clip);
         let text_w = pixel_font::text_width(&text);
-        let x = (box_min.x + (box_w - text_w) * 0.5).floor();
-        let y = if total_height > 0.0 {
-            bar_y + 4.0
-        } else {
-            bar_y
-        };
-        pixel_font::draw(dl, x, y, [255, 255, 255, 255], &text);
-        total_height += pixel_font::HEIGHT;
+        let x = (x1 + (box_w - text_w) * 0.5).floor();
+        let y = (bar_y + total_height).floor();
+        pixel_font::draw(dl, x, y, [230, 235, 245, 235], &text);
+        total_height += pixel_font::HEIGHT + 2.0;
     }
     total_height
 }
@@ -384,15 +411,16 @@ fn draw_weapon(
     };
     let icon = has_flag(cfg.weapon_type, esp_bits::WEAPON_ICON) && target.weapon_definition > 0;
     let text_enabled = has_flag(cfg.weapon_type, esp_bits::WEAPON_TEXT) || !icon;
+    let center_x = (box_min.x + box_max.x) * 0.5;
     let mut height = 0.0;
     if icon {
         dl.inventory_icon(
             target.weapon_definition,
             0,
             (
-                (box_min.x + box_max.x) * 0.5 - 18.0,
-                box_max.y + offset_y,
-                36.0,
+                (center_x - 20.0).floor(),
+                (box_max.y + offset_y).floor(),
+                40.0,
                 16.0,
             ),
         );
@@ -401,10 +429,10 @@ fn draw_weapon(
     if !text_enabled {
         return height;
     }
-    let text = name.to_ascii_lowercase();
+    let text = name.to_ascii_uppercase();
     let text_w = pixel_font::text_width(&text);
-    let x = (box_min.x + (box_max.x - box_min.x - text_w) * 0.5).floor();
-    let y = box_max.y + offset_y + height;
+    let x = (center_x - text_w * 0.5).floor();
+    let y = (box_max.y + offset_y + height).floor();
     pixel_font::draw(dl, x, y, cfg.weapon_color, &text);
     height + pixel_font::HEIGHT
 }
@@ -419,6 +447,8 @@ pub fn draw_target(dl: &mut DrawList, cfg: &EspPlayerSettings, target: &EspTarge
     if box_max.x <= box_min.x || box_max.y <= box_min.y {
         return;
     }
+    // Draw skeleton behind box borders and typography so text/bars stay unobstructed.
+    draw_skeleton(dl, cfg, &target.bones, box_min, box_max);
     draw_box(dl, cfg, box_min, box_max);
     draw_health_bar(
         dl,
@@ -428,13 +458,12 @@ pub fn draw_target(dl: &mut DrawList, cfg: &EspPlayerSettings, target: &EspTarge
         box_min,
         box_max,
     );
-    draw_skeleton(dl, cfg, &target.bones, box_min, box_max);
     draw_name(dl, cfg, target.name, box_min, box_max);
     draw_flags(dl, cfg, target, box_min, box_max);
     let mut offset_y = AMMO_OFFSET;
     let ammo_height = draw_ammo(dl, cfg, target, box_min, box_max, offset_y);
     if ammo_height > 0.0 {
-        offset_y += ammo_height + 2.0;
+        offset_y += ammo_height + 1.0;
     }
     draw_weapon(dl, cfg, target, box_min, box_max, offset_y);
 }
@@ -455,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn target_draws_with_celerity_geometry() {
+    fn target_draws_with_expected_geometry() {
         let mut dl = crate::draw::DrawList::new();
         dl.begin(400.0, 300.0);
         let mut cfg = EspPlayerSettings::default();

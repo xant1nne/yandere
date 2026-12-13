@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use yandere_config::constants::DEFAULT_PROFILE;
 use yandere_config::storage::{default_dir, Storage};
 use yandere_core::hooks::VTableHook;
-use yandere_core::input_system::{
-    current_is_subtick_overwrite, input as cmd_input, weapon_select_handle,
-};
+use yandere_core::input_system::{current_is_subtick_overwrite, input as cmd_input};
 use yandere_core::usercmd::UserCmd;
 
 const CREATE_MOVE_SLOT: usize = 5;
@@ -35,6 +33,8 @@ static COMMAND_READY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FRAME_STAGE: Mutex<Option<VTableHook>> = Mutex::new(None);
 static FRAME_STAGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static CAPTURE_THREAD: AtomicU32 = AtomicU32::new(0);
+static CAPTURE_INPUT: AtomicUsize = AtomicUsize::new(0);
+static CAPTURED_CMD: AtomicUsize = AtomicUsize::new(0);
 static READY_CONTEXT: Mutex<Option<ReadyContext>> = Mutex::new(None);
 static COMMAND_GATE: command_gate::CommandGate = command_gate::CommandGate::new();
 static CM_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -60,8 +60,13 @@ static FINAL_BASE_BTN: AtomicU64 = AtomicU64::new(0);
 static FINAL_SUB: AtomicI32 = AtomicI32::new(0);
 static FINAL_HASBITS: AtomicU32 = AtomicU32::new(0);
 static FINAL_CRC: AtomicU32 = AtomicU32::new(0);
+static ENGINE_PB: [AtomicU32; 6] = [const { AtomicU32::new(u32::MAX) }; 6];
+static FINAL_PB: [AtomicU32; 6] = [const { AtomicU32::new(u32::MAX) }; 6];
+static FINAL_MOVE_HASH: AtomicU64 = AtomicU64::new(0);
 static LAST_PROFILE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_JUMP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CONSUMPTION_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+static CONSUMPTION_PENDING_SEQ: AtomicI32 = AtomicI32::new(0);
 static COMMAND_POINTER_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static ACCESSOR_MISSES: AtomicUsize = AtomicUsize::new(0);
 static OVERWRITE_PRESERVED: AtomicUsize = AtomicUsize::new(0);
@@ -69,6 +74,13 @@ static RETENTION_CHECKS: AtomicUsize = AtomicUsize::new(0);
 static RETENTION_CHANGED_BEFORE: AtomicUsize = AtomicUsize::new(0);
 static RETENTION_CHANGED_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LAST_PUBLISHED_SEQ: AtomicI32 = AtomicI32::new(0);
+
+fn command_steps(cmd: UserCmd) -> String {
+    match cmd.subtick_bits() {
+        Some((bits, count)) => format!("count={count} bits={:X?}", &bits[..count]),
+        None => "unreadable".to_owned(),
+    }
+}
 
 // Read-only comparison against the last command we published. A mismatch proves
 // a later edit, not who made it or whether the server already consumed it.
@@ -83,10 +95,13 @@ unsafe fn observe_command_retention(cursor: (usize, i32), after_native: bool) {
         return;
     }
     RETENTION_CHECKS.fetch_add(1, Ordering::Relaxed);
+    let live_hash = cmd.movement_fingerprint();
+    let expected_hash = FINAL_MOVE_HASH.load(Ordering::Relaxed);
     let changed = cmd.buttons() != FINAL_BTN.load(Ordering::Relaxed)
         || cmd.subtick_count() != FINAL_SUB.load(Ordering::Relaxed)
         || cmd.forward_move().to_bits() != FINAL_FWD.load(Ordering::Relaxed)
-        || cmd.side_move().to_bits() != FINAL_SIDE.load(Ordering::Relaxed);
+        || cmd.side_move().to_bits() != FINAL_SIDE.load(Ordering::Relaxed)
+        || live_hash != Some(expected_hash);
     if changed {
         let counter = if after_native {
             &RETENTION_CHANGED_AFTER
@@ -95,10 +110,11 @@ unsafe fn observe_command_retention(cursor: (usize, i32), after_native: bool) {
         };
         if counter.fetch_add(1, Ordering::Relaxed) == 0 {
             diag::log(&format!(
-                "movement retention: after_native={after_native} seq={} expected=[btn:{:X} sub:{} fwd:{:?} side:{:?}] actual=[btn:{:X} sub:{} fwd:{} side:{}]",
+                "movement retention: after_native={after_native} seq={} expected=[btn:{:X} sub:{} fwd:{:?} side:{:?}] actual=[btn:{:X} sub:{} fwd:{} side:{}] hash_expected={:016X} hash_actual={:X?} pb_now={:?}",
                 cursor.1, FINAL_BTN.load(Ordering::Relaxed), FINAL_SUB.load(Ordering::Relaxed),
                 f32::from_bits(FINAL_FWD.load(Ordering::Relaxed)), f32::from_bits(FINAL_SIDE.load(Ordering::Relaxed)),
                 cmd.buttons(), cmd.subtick_count(), cmd.forward_move(), cmd.side_move(),
+                expected_hash, live_hash, cmd.protobuf_metadata(),
             ));
         }
     }
@@ -146,6 +162,14 @@ unsafe extern "system" fn hk_frame_stage_notify(this: *mut c_void, stage: i32) {
     }
     let state = yandere_core::state();
     yandere_feature::skins::on_frame_stage(stage, &state);
+    // Native Panorama item inspect (Skins tab) and player ESP preview (Players tab)
+    // are both driven from the game UI thread in FrameStageNotify.
+    if yandere_render::item_preview::wants_menu_tick() {
+        yandere_render::item_preview::tick();
+    }
+    if yandere_render::native_preview::wants_menu_tick() {
+        yandere_render::native_preview::tick();
+    }
     if stage == FRAME_STAGE_NET_UPDATE_END {
         yandere_feature::visuals::reveal_radar_game_thread(&state);
         yandere_feature::world::weather::on_frame(&state);
@@ -215,43 +239,55 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
         CM_SLOT0.fetch_add(1, Ordering::Relaxed);
     } else {
         CM_OTHER.fetch_add(1, Ordering::Relaxed);
+        original(this, slot, active);
+        return;
     }
     if active {
         yandere_feature::misc::camera::capture_input_view();
     }
-    // amphs cheat.cpp:1162-1211 never inspects `slot`/`active`: it reads the
-    // *current* command through `input::get_current_cmd` and only refuses a
-    // "subtick overwrite" one. Capture the ring cursor for type checks and
-    // read-only retention diagnostics; sequence advances are diagnostic only.
     let ring_before = UserCmd::local_ring_cursor();
     if let Some(cursor) = ring_before {
         observe_command_retention(cursor, false);
     }
-    // amphs cheat.cpp:1173-1178 / input::get_current_cmd + is_subtick_overwrite.
-    // CS2 marks a prebuilt "subtick overwrite" command with `cmd+0x94 == 2` and,
-    // unlike the normal path, does not advance the sequence for it. amphs bails
-    // out before calling the original and re-applies weapon select by hand.
-    // Preserve this prebuilt command as amphs does. Delegate to the native
-    // overwrite branch only when weapon selection needs engine handling.
+    // CS2 invokes CreateMove multiple times per tick (subtick overwrite calls
+    // with cmd+0x94 == 2). Calling `original` and returning early wiped our
+    // movement edits before MovementServices consumed the tick; always run the
+    // post-original movement + CRC pass after `original` (CS2 CCSGOInput pipeline).
     if current_is_subtick_overwrite() {
-        let weapon_handle = weapon_select_handle(this as usize);
-        if weapon_handle == Some(0) {
-            // amphs does not re-enter the native builder for a prebuilt command.
-            // Calling it here can replace the command already published above.
-            let count = OVERWRITE_PRESERVED.fetch_add(1, Ordering::Relaxed) + 1;
-            if count == 1 {
-                diag::log(
-                    "movement: preserved prebuilt command (overwrite path, no weapon selection)",
-                );
-            }
-            return;
-        }
-        // Pending weapon selection or unreadable frame data: let the engine
-        // handle its own selection path and leave this command untouched.
-        original(this, slot, active);
-        return;
+        OVERWRITE_PRESERVED.fetch_add(1, Ordering::Relaxed);
     }
+    let sample_at = GetTickCount64();
+    let sample_consumption = active
+        && !yandere_render::menu::is_menu_open()
+        && yandere_feature::movement::game_has_input_focus()
+        && sample_at.saturating_sub(LAST_CONSUMPTION_DIAG_MS.load(Ordering::Relaxed))
+            >= FRAME_DIAGNOSTIC_INTERVAL_MS;
+    let pending = CONSUMPTION_PENDING_SEQ.swap(0, Ordering::Relaxed);
+    if pending != 0 {
+        diag::log(&format!("movement_consumption_next: published_seq={pending} ring={ring_before:?} services={:?} server_ack=unavailable",
+            yandere_feature::movement::movement_services_state()));
+    }
+    let services_before = sample_consumption
+        .then(yandere_feature::movement::movement_services_state)
+        .flatten();
+    // Pre-prediction ground check: sample FL_ONGROUND *before*
+    // original CreateMove runs prediction for this command, otherwise a
+    // predicted jump clears FL_ONGROUND and bhop cancels its own jump.
+    let pre_grounded = unsafe {
+        yandere_core::pawn::Pawn::local()
+            .and_then(|p| p.flags())
+            .map(|f| f & yandere_core::usercmd::FL_ONGROUND != 0)
+    };
+    yandere_feature::movement::set_pre_original_grounded(pre_grounded);
+    CAPTURE_INPUT.store(this as usize, Ordering::Release);
+    CAPTURED_CMD.store(0, Ordering::Release);
+    CAPTURE_THREAD.store(GetCurrentThreadId(), Ordering::Release);
     original(this, slot, active);
+    CAPTURE_THREAD.store(0, Ordering::Release);
+    let captured_cmd = CAPTURED_CMD.swap(0, Ordering::AcqRel);
+    let services_after_native = sample_consumption
+        .then(yandere_feature::movement::movement_services_state)
+        .flatten();
     if let (Some(before), Some(after)) = (ring_before, UserCmd::local_ring_cursor()) {
         if before.0 == after.0 {
             observe_command_retention(before, true);
@@ -269,11 +305,15 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
     let Some(ring_cmd) = (unsafe { UserCmd::from_ring_cursor(after) }) else {
         return;
     };
-    // amphs cheat.cpp:1211 `systems::g_input.update()`: the input system owns
-    // the command the native builder just produced. The native builder can
-    // rebuild the same sequence between ticks; a once-per-sequence gate would
-    // leave those later commands without feature edits.
-    let Some(sequence) = cmd_input().update() else {
+    // Prefer the exact CUserCmd* captured by slot-6 CommandReady inside
+    // CreateMove (CS2 CCSGOInput pipeline); fall back to the native
+    // sequence accessor on calls where slot 6 did not run.
+    let Some(sequence) = (if captured_cmd != 0 {
+        cmd_input().update_captured(captured_cmd)
+    } else {
+        None
+    })
+    .or_else(|| cmd_input().update()) else {
         // The native accessor can transiently fail to resolve the current command
         // (ring cursor not advanced yet, round transition/respawn, pawn or
         // controller momentarily unavailable). That is not a fault: keep the gate
@@ -318,15 +358,49 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
     ENGINE_SIDE.store(cmd.side_move().to_bits(), Ordering::Relaxed);
     ENGINE_BTN.store(cmd.buttons(), Ordering::Relaxed);
     ENGINE_SUB.store(cmd.subtick_count(), Ordering::Relaxed);
-    // amphs captures SetupMove's seed after the native builder, before features.
+    for (slot, value) in ENGINE_PB
+        .iter()
+        .zip(cmd.protobuf_metadata().unwrap_or([u32::MAX; 6]))
+    {
+        slot.store(value, Ordering::Relaxed);
+    }
+    let steps_native = sample_consumption.then(|| command_steps(cmd));
+    if !cmd_input().desubtick() {
+        diag::log("movement: desubtick/baseline capture failed; producers skipped");
+        return;
+    }
+    let steps_cleared = sample_consumption.then(|| command_steps(cmd));
+    // Command pipeline: SetupMove's seed after the native builder, before features.
     let movement_current = yandere_feature::movement::capture_tick();
+    let crc_before = if sample_consumption {
+        cmd.move_crc_state()
+    } else {
+        None
+    };
     yandere_feature::misc::camera::begin_command(cmd);
     yandere_feature::combat::cmd::on_create_move_with_movement(cmd, &state, movement_current);
+    let steps_features = sample_consumption.then(|| {
+        format!(
+            "axes=({}, {}) buttons={:X} {}",
+            cmd.forward_move(),
+            cmd.side_move(),
+            cmd.buttons(),
+            command_steps(cmd)
+        )
+    });
     let applied = cmd_input().apply(movement_current.and_then(|m| m.impulses()));
     if !applied.movement {
         diag::log("movement: analog publication failed; native axes restored if seed missing");
     }
     let crc_ok = applied.crc;
+    if sample_consumption {
+        LAST_CONSUMPTION_DIAG_MS.store(sample_at, Ordering::Relaxed);
+        CONSUMPTION_PENDING_SEQ.store(sequence, Ordering::Relaxed);
+        diag::log(&format!("movement_consumption: seq={sequence} command={} before_original={services_before:?} after_original={services_after_native:?} hook_exit={:?} crc_before={crc_before:?} crc_after={:?} crc_bytes_match={crc_ok} server_ack=unavailable",
+            cmd.command_number(), yandere_feature::movement::movement_services_state(), cmd.move_crc_state()));
+        diag::log(&format!("movement_steps: seq={sequence} native={steps_native:?} desubtick={steps_cleared:?} features={steps_features:?} apply=[axes=({}, {}) buttons={:X} {}]",
+            cmd.forward_move(), cmd.side_move(), cmd.buttons(), command_steps(cmd)));
+    }
     let jump = yandere_core::usercmd::IN_JUMP;
     if ENGINE_BTN.load(Ordering::Relaxed) & jump != 0 || cmd.buttons() & jump != 0 {
         let now = GetTickCount64();
@@ -357,6 +431,13 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
     FINAL_SUB.store(cmd.subtick_count(), Ordering::Relaxed);
     FINAL_HASBITS.store(cmd.base_has_bits(), Ordering::Relaxed);
     FINAL_CRC.store(u32::from(crc_ok), Ordering::Relaxed);
+    for (slot, value) in FINAL_PB
+        .iter()
+        .zip(cmd.protobuf_metadata().unwrap_or([u32::MAX; 6]))
+    {
+        slot.store(value, Ordering::Relaxed);
+    }
+    FINAL_MOVE_HASH.store(cmd.movement_fingerprint().unwrap_or(0), Ordering::Relaxed);
     LAST_PUBLISHED_SEQ.store(sequence, Ordering::Relaxed);
     MOVE_RAN.fetch_add(1, Ordering::Relaxed);
 }
@@ -367,39 +448,14 @@ unsafe extern "system" fn hk_command_ready(input: usize, address: usize) -> usiz
     if original == 0 {
         return 0;
     }
+    // Hook capture: capture the live CUserCmd* passed by the engine
+    // during our active CreateMove call on this thread and input instance.
     if COMMAND_GATE.enabled()
         && CAPTURE_THREAD.load(Ordering::Acquire) == GetCurrentThreadId()
-        && !yandere_render::menu::is_menu_open()
-        && yandere_feature::movement::game_has_input_focus()
+        && CAPTURE_INPUT.load(Ordering::Acquire) == input
+        && address != 0
     {
-        if let Some(after) = UserCmd::local_ring_cursor() {
-            let selected = {
-                let mut context = READY_CONTEXT.lock();
-                context.as_mut().and_then(|context| {
-                    let cmd = UserCmd::from_new_ring_command(context.phase.before(), after)?;
-                    if cmd.address() != address || !context.phase.claim(after) {
-                        return None;
-                    }
-                    Some((cmd, context.movement))
-                })
-            };
-            if let Some((cmd, movement)) = selected {
-                if cmd.crc_ready() {
-                    LAST_CMD_BASE.store(cmd.base(), Ordering::Relaxed);
-                    if let Some(flags) =
-                        unsafe { yandere_core::pawn::Pawn::local().and_then(|p| p.flags()) }
-                    {
-                        LAST_PAWN_FLAGS.store(flags, Ordering::Relaxed);
-                    }
-                    let state = yandere_core::state();
-                    yandere_feature::combat::cmd::on_create_move_with_movement(
-                        cmd, &state, movement,
-                    );
-                    let _ = cmd.finalize_crc();
-                    MOVE_RAN.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+        CAPTURED_CMD.store(address, Ordering::Release);
     }
     let call: CommandReadyFn = std::mem::transmute(original);
     call(input, address)
@@ -431,7 +487,7 @@ fn install_movement_hooks() {
     }
     CREATE_MOVE_ORIGINAL.store(slot_target, Ordering::Release);
     if !UserCmd::initialize_current_command() {
-        diag::log("movement: amphs native command accessor signature unavailable");
+        diag::log("movement: native command accessor signature unavailable");
         return;
     }
     let Some(hook) = (unsafe {
@@ -446,7 +502,31 @@ fn install_movement_hooks() {
     };
     CREATE_MOVE_ORIGINAL.store(hook.original(), Ordering::SeqCst);
     *CREATE_MOVE.lock() = Some(hook);
-    diag::log("movement hooks: CreateMove (slot 5, post-original amphs pipeline) ready");
+
+    // Install dump hook #2 (CCSGOInput slot 6 = CommandReady, 0xCE99A0) when
+    // the vtable entry matches the verified build-14201 RVA.
+    let mut ready_hooked = false;
+    if let Some(client) = yandere_core::modules::module_base("client.dll") {
+        let ready_target =
+            unsafe { yandere_core::memory::read_ptr(vtable + COMMAND_READY_SLOT * 8) }.unwrap_or(0);
+        if ready_target == client + COMMAND_READY_RVA {
+            COMMAND_READY_ORIGINAL.store(ready_target, Ordering::Release);
+            if let Some(ready_hook) = unsafe {
+                VTableHook::install(
+                    input,
+                    COMMAND_READY_SLOT,
+                    hk_command_ready as *const () as usize,
+                )
+            } {
+                COMMAND_READY_ORIGINAL.store(ready_hook.original(), Ordering::SeqCst);
+                *COMMAND_READY.lock() = Some(ready_hook);
+                ready_hooked = true;
+            }
+        }
+    }
+    diag::log(&format!(
+        "movement hooks: CreateMove (slot 5) + CommandReady (slot 6, hooked={ready_hooked}) ready"
+    ));
 }
 
 fn movement_enabled(settings: &yandere_config::Settings) -> bool {
@@ -454,6 +534,8 @@ fn movement_enabled(settings: &yandere_config::Settings) -> bool {
     let mv = &m.movement;
     m.bhop
         || m.autostrafe
+        || mv.strafe_assist
+        || mv.movement_fix
         || mv.jumpbug
         || mv.edgejump
         || mv.edgestop
@@ -557,6 +639,11 @@ pub fn initialize() -> Result<(), String> {
 
     yandere_render::set_overlay(yandere_feature::draw_esp);
     yandere_render::set_frame_callback(on_frame);
+    yandere_render::movement_ui::register_nade(
+        yandere_feature::misc::nade_helper::reload,
+        yandere_feature::misc::nade_helper::status,
+    );
+    diag::log(&yandere_feature::misc::nade_helper::reload());
     diag::log("initialize world: begin");
     let world_started = std::time::Instant::now();
     yandere_feature::world::install();
@@ -577,6 +664,7 @@ pub fn initialize() -> Result<(), String> {
         "skins init: {}",
         yandere_feature::skins::initialize()
     ));
+    yandere_render::native_preview::init();
     install_frame_stage_hook();
     diag::log(&format!(
         "movement init: crc={} subtick={} world_trace={} hull_trace={}",
@@ -766,7 +854,7 @@ fn command_probe() -> String {
         }
     };
     format!(
-        "cmdprobe: eng fwd={} side={} btn=0x{:X} sub={} | out fwd={} side={} btn=0x{:X} bbtn=0x{:X} sub={} hb=0x{:X} crc={}",
+        "cmdprobe: eng fwd={} side={} btn=0x{:X} sub={} | out fwd={} side={} btn=0x{:X} bbtn=0x{:X} sub={} hb=0x{:X} crc={} | pb=[base_bits,base_size,parent_bits,parent_size,current,allocated] before={:?} after={:?} move_hash={:016X}",
         f(ENGINE_FWD.load(Ordering::Relaxed)),
         f(ENGINE_SIDE.load(Ordering::Relaxed)),
         ENGINE_BTN.load(Ordering::Relaxed),
@@ -778,6 +866,9 @@ fn command_probe() -> String {
         FINAL_SUB.load(Ordering::Relaxed),
         FINAL_HASBITS.load(Ordering::Relaxed),
         FINAL_CRC.load(Ordering::Relaxed),
+        ENGINE_PB.each_ref().map(|value| value.load(Ordering::Relaxed)),
+        FINAL_PB.each_ref().map(|value| value.load(Ordering::Relaxed)),
+        FINAL_MOVE_HASH.load(Ordering::Relaxed),
     )
 }
 

@@ -81,8 +81,6 @@ pub struct Dx11 {
     rasterizer: ID3D11RasterizerState,
     depth_stencil: ID3D11DepthStencilState,
     preview: Option<PreviewCapture>,
-    weapon: Option<crate::model::inspect::WeaponRenderer>,
-    weapon_initialization_failed: bool,
     model: Option<crate::model::ModelRenderer>,
     stage_idx: usize,
     last_log: Instant,
@@ -329,8 +327,6 @@ impl Dx11 {
             rasterizer,
             depth_stencil,
             preview: None,
-            weapon: None,
-            weapon_initialization_failed: false,
             model,
             stage_idx: 0,
             last_log: Instant::now(),
@@ -739,38 +735,6 @@ impl Dx11 {
         p.ready
     }
 
-    /// Own DX11 geometry into an owned RTV; no backbuffer capture or game scene.
-    pub unsafe fn render_weapon(
-        &mut self,
-        request: &crate::skin_inspect::Request,
-    ) -> Option<ID3D11ShaderResourceView> {
-        let start = Instant::now();
-        if self.weapon.is_none() && !self.weapon_initialization_failed {
-            self.weapon = crate::model::inspect::WeaponRenderer::new(&self.device);
-            self.weapon_initialization_failed = self.weapon.is_none();
-        }
-        if self.weapon_initialization_failed {
-            crate::skin_inspect::report_error("DX11 preview initialization failed".into());
-        }
-        let result = self
-            .weapon
-            .as_mut()
-            .and_then(|renderer| renderer.render(&self.device, &self.context, request));
-        // The owned pass must never leave its render target bound in the game.
-        self.context
-            .OMSetRenderTargets(Some(&[self.rtv.clone()]), None::<&ID3D11DepthStencilView>);
-        self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: self.width as f32,
-            Height: self.height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]));
-        crate::skin_inspect::profile(start);
-        result
-    }
-
     /// Owned-model pass into the offscreen target. Returns its SRV for the preview window.
     pub unsafe fn render_model(
         &mut self,
@@ -822,13 +786,6 @@ impl Dx11 {
         override_srv: Option<&ID3D11ShaderResourceView>,
     ) {
         self.draw_preview_impl(rect, override_srv, false);
-    }
-    pub unsafe fn draw_weapon_preview(
-        &self,
-        rect: (f32, f32, f32, f32),
-        srv: &ID3D11ShaderResourceView,
-    ) {
-        self.draw_preview_impl(rect, Some(srv), true);
     }
     unsafe fn draw_preview_impl(
         &self,

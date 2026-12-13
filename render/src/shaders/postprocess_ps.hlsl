@@ -110,11 +110,37 @@ float4 main(PS_IN i) : SV_Target {
         }
     }
 
-    // 3. Nightmode darkening with subtle cool ambient shift
+    // 3. Cinematic Nightmode shader pass (HUD-protected):
+    //    - Deepens shadows & midtones into moonlight indigo while preserving bright lights.
+    //    - Adds soft nocturnal bright-pass bloom so lamps, tracers, and fire glow naturally.
     if (p1.w > 0.001f) {
         float nm = saturate(p1.w);
-        col *= lerp(1.0f, 0.28f, nm);
-        col *= lerp(float3(1.0f, 1.0f, 1.0f), float3(0.84f, 0.90f, 1.08f), nm);
+        float hud_mask = hud_protection_mask(i.uv);
+        float eff = nm * hud_mask;
+        if (eff > 0.001f) {
+            float3 orig = col;
+            float l = luma709(saturate(orig));
+            // Nonlinear moonlight curve: crush ambient shadows while keeping emissive highlights alive.
+            float3 dark = pow(max(orig, 0.0f), lerp(1.0f, 1.38f, eff));
+            float hi_preserve = smoothstep(0.52f, 0.96f, l);
+            float dim = lerp(lerp(1.0f, 0.22f, eff), lerp(1.0f, 0.72f, eff), hi_preserve);
+            dark *= dim;
+            // Cool midnight split-toning: indigo shadows, cleaner silver-warm highlights.
+            float3 shadow_tint = float3(0.74f, 0.84f, 1.16f);
+            float3 hi_tint     = float3(0.98f, 0.96f, 1.04f);
+            dark *= lerp(float3(1.0f, 1.0f, 1.0f), lerp(shadow_tint, hi_tint, hi_preserve), eff);
+            // Subtle nocturnal bright-light bloom (4-tap wide halo around bright sources).
+            float2 bo = texel * 6.0f;
+            float3 glow_acc = max(orig - 0.56f, 0.0f);
+            glow_acc += max(gScene.Sample(gSampler, saturate(i.uv + float2( bo.x,  bo.y))).rgb - 0.56f, 0.0f);
+            glow_acc += max(gScene.Sample(gSampler, saturate(i.uv + float2(-bo.x,  bo.y))).rgb - 0.56f, 0.0f);
+            glow_acc += max(gScene.Sample(gSampler, saturate(i.uv + float2( bo.x, -bo.y))).rgb - 0.56f, 0.0f);
+            glow_acc += max(gScene.Sample(gSampler, saturate(i.uv + float2(-bo.x, -bo.y))).rgb - 0.56f, 0.0f);
+            dark += glow_acc * (0.14f * eff);
+            // Gentle filmic S-curve for crisp midnight contrast.
+            float3 scurve = dark * dark * (3.0f - 2.0f * saturate(dark));
+            col = lerp(dark, scurve, eff * 0.25f);
+        }
     }
 
     // 4. NVIDIA Color: Tint Color + Tint Intensity

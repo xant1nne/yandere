@@ -250,7 +250,7 @@ impl Pawn {
         unsafe { memory::read_unchecked::<u8>(self.address + PAWN_ACTUAL_MOVE_TYPE) }
     }
 
-    /// `m_vecAbsVelocity` — скорость в мировых координатах (movement/jumpbug).
+    /// `m_vecAbsVelocity` — world-space absolute velocity (physics/world effects/HUD).
     #[inline]
     pub fn abs_velocity(self) -> Option<Vec3> {
         unsafe { memory::read_unchecked::<[f32; 3]>(self.address + PAWN_ABS_VELOCITY) }
@@ -267,6 +267,8 @@ impl Pawn {
         unsafe { memory::read_unchecked::<u8>(self.address + PAWN_LIFE_STATE) }
     }
 
+    /// `m_vecVelocity` (networked) — the velocity the movement system integrates;
+    /// the reference `prestate.networked_velocity` used by all movement features.
     #[inline]
     pub fn velocity(self) -> Option<Vec3> {
         unsafe { memory::read_unchecked::<[f32; 3]>(self.address + PAWN_VELOCITY) }

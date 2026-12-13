@@ -8,7 +8,7 @@ const ADD_LISTENER_SLOT: usize = 3;
 const ADD_LISTENER_RVA: usize = 0x9C97D0;
 const REMOVE_LISTENER_SLOT: usize = 5;
 const REMOVE_LISTENER_RVA: usize = 0xA00C50;
-// amphs patterns.cpp:154 — verified unique in local client.dll 14201 (RVA 0x9B07D6 -> target 0x2221B70).
+// Command pipeline: — verified unique in local client.dll 14201 (RVA 0x9B07D6 -> target 0x2221B70).
 const SIG_GAME_EVENT_MANAGER: &str = "48 8B 0D ? ? ? ? 48 8B 01 FF 50 ? FF C3";
 const GET_NAME_RVA: usize = 0x9E7650;
 const GET_INT_RVA: usize = 0x9E6920;

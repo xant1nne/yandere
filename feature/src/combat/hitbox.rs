@@ -21,7 +21,7 @@ const GROUP_BONES: [&[usize]; 6] = [
 ];
 const MAX_HIT_POINTS: usize = 11;
 const REQUIRED_BONE_COUNT: usize = ids::RIGHT_FOOT + 1;
-// amphs systems/impl/hitboxes.cpp: model -> render mesh -> CHitBox set/remap.
+// Command pipeline: model -> render mesh -> CHitBox set/remap.
 const MODEL_HANDLES: [usize; 2] = [0x1e0, 0x210];
 const MODEL_MESH_ARRAY: usize = 0x78;
 const MESH_SET_FLAGS: usize = 0x164;
@@ -201,6 +201,74 @@ pub(crate) fn capsules(pawn: usize, selected: &[bool; 5]) -> Vec<Capsule> {
         return Vec::new();
     }
     query().unwrap_or_default()
+}
+
+/// Fallback hit capsules constructed directly from the verified `BoneArray`
+/// skeleton when the internal `CModel`/`CHitBoxSet` layout is unavailable.
+pub(crate) fn bone_capsules(pawn: usize, selected: &[bool; 5]) -> Vec<Capsule> {
+    let Some(bones) = (unsafe { BoneArray::from_pawn(pawn) }) else {
+        return Vec::new();
+    };
+    let positions = unsafe { bones.read_positions::<{ ids::SPINE_3 + 1 }>() };
+    capsules_from_positions(selected, |bone| positions.get(bone).copied().flatten())
+}
+
+fn capsules_from_positions(
+    selected: &[bool; 5],
+    mut read: impl FnMut(usize) -> Option<Vec3>,
+) -> Vec<Capsule> {
+    use super::math::HitGroup;
+    // Standard CS2 player capsule segments mapped to the 5 legitbot hitbox slots:
+    // 0=Head, 1=Chest, 2=Stomach, 3=Arms, 4=Legs.
+    const SEGMENTS: [(usize, HitGroup, usize, usize, f32); 13] = [
+        (0, HitGroup::Head, ids::HEAD, ids::NECK, 4.3),
+        (1, HitGroup::Chest, ids::SPINE_2, ids::SPINE_3, 6.2),
+        (1, HitGroup::Chest, ids::SPINE_3, ids::NECK, 5.2),
+        (2, HitGroup::Stomach, ids::PELVIS, ids::SPINE_1, 6.5),
+        (2, HitGroup::Stomach, ids::SPINE_1, ids::SPINE_2, 6.2),
+        (3, HitGroup::Arm, ids::LEFT_SHOULDER, ids::LEFT_ELBOW, 3.3),
+        (3, HitGroup::Arm, ids::LEFT_ELBOW, ids::LEFT_HAND, 2.8),
+        (3, HitGroup::Arm, ids::RIGHT_SHOULDER, ids::RIGHT_ELBOW, 3.3),
+        (3, HitGroup::Arm, ids::RIGHT_ELBOW, ids::RIGHT_HAND, 2.8),
+        (4, HitGroup::Leg, ids::LEFT_HIP, ids::LEFT_KNEE, 4.2),
+        (4, HitGroup::Leg, ids::LEFT_KNEE, ids::LEFT_FOOT, 3.5),
+        (4, HitGroup::Leg, ids::RIGHT_HIP, ids::RIGHT_KNEE, 4.2),
+        (4, HitGroup::Leg, ids::RIGHT_KNEE, ids::RIGHT_FOOT, 3.5),
+    ];
+    let mut out = Vec::with_capacity(SEGMENTS.len());
+    for (slot, group, a, b, radius) in SEGMENTS {
+        if !selected[slot] {
+            continue;
+        }
+        let (Some(start), Some(end)) = (read(a), read(b)) else {
+            continue;
+        };
+        if !super::math::finite(start)
+            || !super::math::finite(end)
+            || start.sub(end).length_sqr() < 1.0
+        {
+            continue;
+        }
+        let (start, end) = if slot == 0 {
+            let dir = start.sub(end);
+            let len = dir.length_sqr().sqrt();
+            if len > 0.5 && len < 20.0 {
+                let top = start.add(dir.scale(2.5 / len));
+                (start.sub(dir.scale(1.5 / len)), top)
+            } else {
+                (start, start.add(Vec3::new(0.0, 0.0, 2.5)))
+            }
+        } else {
+            (start, end)
+        };
+        out.push(Capsule {
+            start,
+            end,
+            radius,
+            group,
+        });
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -392,5 +460,26 @@ mod tests {
         ));
         let invalid = selected_points(&selected, |_| Some(Vec3::new(f32::NAN, 0.0, 0.0)));
         assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn bone_capsule_fallback_produces_ray_hittable_capsules_for_selected_groups() {
+        let mut pts = [Vec3::default(); ids::SPINE_3 + 1];
+        pts[ids::PELVIS] = Vec3::new(0.0, 0.0, 38.0);
+        pts[ids::SPINE_1] = Vec3::new(0.0, 0.0, 46.0);
+        pts[ids::SPINE_2] = Vec3::new(0.0, 0.0, 52.0);
+        pts[ids::SPINE_3] = Vec3::new(0.0, 0.0, 58.0);
+        pts[ids::NECK] = Vec3::new(0.0, 0.0, 62.0);
+        pts[ids::HEAD] = Vec3::new(0.0, 0.0, 66.0);
+        let caps =
+            capsules_from_positions(&[true, true, false, false, false], |i| pts.get(i).copied());
+        assert_eq!(caps.len(), 3);
+        let head_hit = caps
+            .iter()
+            .find(|c| matches!(c.group, super::super::math::HitGroup::Head))
+            .and_then(|c| {
+                c.ray_entry(Vec3::new(-50.0, 0.0, 66.0), Vec3::new(1.0, 0.0, 0.0), 200.0)
+            });
+        assert!(head_hit.is_some());
     }
 }

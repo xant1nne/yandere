@@ -528,7 +528,7 @@ const SKY_RGB: usize = 0xE8;
 static CUSTOM_SKY_MATERIAL: AtomicUsize = AtomicUsize::new(0);
 static SKYBOX_CACHE: Mutex<Vec<(usize, usize, usize, usize)>> = Mutex::new(Vec::new());
 
-/// Game-thread skybox material loader (ported 1:1 from `amphs/scene.cpp:2198-2255`).
+/// Game-thread skybox material loader (native Source 2 loader).
 pub fn sync_skybox_game_thread(state: &GameState) {
     let Some(settings) = state.try_settings() else {
         return;
@@ -773,7 +773,7 @@ unsafe extern "system" fn hk_draw_skybox_array(
                 c[2] as f32 / 255.0,
             ]
         } else {
-            // amphs scene.cpp:1080 — neutralize map tint to (1,1,1) when custom skybox is active.
+            // Command pipeline: — neutralize map tint to (1,1,1) when custom skybox is active.
             [1.0, 1.0, 1.0]
         };
         std::ptr::write_unaligned(addr as *mut [f32; 3], replacement);

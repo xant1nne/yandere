@@ -20,12 +20,12 @@ use yandere_core::modules::create_interface;
 use yandere_core::modules::module_base;
 use yandere_core::pattern::scan_module;
 use yandere_core::state::GameState;
-use yandere_resources::weather_particles::{RAIN_VPCF, SNOW_VPCF, STARS_VPCF};
+use yandere_resources::weather_particles::{controls, RAIN_VPCF, SNOW_VPCF, STARS_VPCF};
 use yandere_resources::LIGHTNING_TRACER_VPCF;
 
 pub const INVALID_EFFECT: u32 = u32::MAX;
 
-/// Source 2 global shader parameter hashes for rain wetness & wind (from neverlose reference).
+/// Source 2 global shader parameter hashes for rain wetness & wind (Source 2 shader globals).
 pub mod shader_hash {
     pub const WIND_DIRECTION: u32 = 0x2A41_6C12;
     pub const WIND_STRENGTH_FREQ: u32 = 0xEB0D_997E;
@@ -37,8 +37,6 @@ pub mod shader_hash {
 const PATH_SNOW: &[u8] = b"particles/embedded/snow.vpcf\0";
 // Native rain has short textured trails, precipitation blockers and impact children.
 const PATH_RAIN: &[u8] = b"particles/embedded/rain.vpcf\0";
-const MAX_WEATHER_DENSITY: f32 = 10000.0;
-const MAX_WEATHER_SPEED: f32 = 4.0;
 static STOPPING: AtomicBool = AtomicBool::new(false);
 const PATH_STARS: &[u8] = b"particles/embedded/stars.vpcf\0";
 const PATH_TRACER: &[u8] = b"particles/embedded/tracer.vpcf\0";
@@ -91,7 +89,7 @@ impl PathBuffer {
 type BlockingLoadResourceFn = unsafe extern "system" fn(usize, *mut PathBuffer, usize) -> usize;
 
 /// Preloads a `pak01` `.vtex` via `IResourceSystem` (`precache` + vfunc 79),
-/// ported 1:1 from `amphs/project/core/features/world/impl/scene.cpp:2198-2230`.
+/// native Source 2 loader.
 pub(crate) unsafe fn preload_vtex(path: &str) -> Option<usize> {
     if yandere_core::modules::build_supported() != Some(true) {
         return None;
@@ -625,42 +623,72 @@ pub fn on_frame(state: &GameState) {
         return;
     }
 
-    let rgb = Vec3::new(color[0] as f32, color[1] as f32, color[2] as f32);
+    let seconds = guard.started_at.elapsed().as_secs_f32();
+    let particles = controls(
+        mode,
+        color,
+        particle_density,
+        particle_speed,
+        wind_clamped,
+        seconds,
+    );
+    let rgb = Vec3::new(particles.tint[0], particles.tint[1], particles.tint[2]);
     unsafe {
-        if let Some(tf) = api.transform {
-            let quat = if mode != 2 && wind_clamped.abs() > 0.01 {
-                wind_tilt_quaternion(wind_clamped, guard.started_at.elapsed().as_secs_f32())
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            };
-            let packed = PackedTransform {
-                position: [origin.x, origin.y, origin.z, 0.0],
-                rotation: quat,
-            };
-            tf(manager, guard.effect, 0, &packed, 0);
-        } else {
+        if mode == 0 {
+            // 3D snow resource contract:
+            // CP0 = player origin, CP1 = RGB tint (0..255),
+            // CP2 = (quantity 0.1..3.0, speed 0.1..3.0, collide=1.0),
+            // CP3 = world acceleration (wind_x, wind_y, -50.0), CP4 = (size, 0, 0).
             (api.control_point)(manager, guard.effect, 0, &origin, 0);
+            (api.control_point)(manager, guard.effect, 1, &rgb, 0);
+            let quantity = (particles.density / 1000.0).clamp(0.1, 3.0);
+            let speed = particles.speed.clamp(0.1, 3.0);
+            (api.control_point)(
+                manager,
+                guard.effect,
+                2,
+                &Vec3::new(quantity, speed, 1.0),
+                0,
+            );
+            let wind_strength = particles.wind * 18.0;
+            let gust_x = (seconds * 0.70).sin() * particles.wind.abs() * 5.0;
+            let gust_y = (seconds * 0.93 + 1.7).sin() * particles.wind.abs() * 5.0;
+            (api.control_point)(
+                manager,
+                guard.effect,
+                3,
+                &Vec3::new(wind_strength + gust_x, gust_y, -50.0),
+                0,
+            );
+            (api.control_point)(manager, guard.effect, 4, &Vec3::new(1.0, 0.0, 0.0), 0);
+        } else {
+            if let Some(tf) = api.transform {
+                let quat = if particles.wind.abs() > 0.01 {
+                    wind_tilt_quaternion(particles.wind, seconds)
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                let packed = PackedTransform {
+                    position: [origin.x, origin.y, origin.z, 0.0],
+                    rotation: quat,
+                };
+                tf(manager, guard.effect, 0, &packed, 0);
+            } else {
+                (api.control_point)(manager, guard.effect, 0, &origin, 0);
+            }
+            (api.control_point)(manager, guard.effect, 1, &rgb, 0);
+            let density = particles.density;
+            let speed = particles.speed;
+            (api.control_point)(manager, guard.effect, 2, &Vec3::new(density, 0.0, 0.0), 0);
+            (api.control_point)(manager, guard.effect, 3, &Vec3::new(speed, speed, speed), 0);
+            (api.control_point)(
+                manager,
+                guard.effect,
+                4,
+                &Vec3::new(speed * speed, speed * speed, speed * speed),
+                0,
+            );
         }
-        (api.control_point)(manager, guard.effect, 1, &rgb, 0);
-        let density = if particle_density.is_finite() {
-            particle_density.clamp(0.0, MAX_WEATHER_DENSITY)
-        } else {
-            1000.0
-        };
-        let speed = if particle_speed.is_finite() {
-            particle_speed.clamp(0.1, MAX_WEATHER_SPEED)
-        } else {
-            1.0
-        };
-        (api.control_point)(manager, guard.effect, 2, &Vec3::new(density, 0.0, 0.0), 0);
-        (api.control_point)(manager, guard.effect, 3, &Vec3::new(speed, speed, speed), 0);
-        (api.control_point)(
-            manager,
-            guard.effect,
-            4,
-            &Vec3::new(speed * speed, speed * speed, speed * speed),
-            0,
-        );
     }
     let resource_bit = match mode {
         1 => 2,

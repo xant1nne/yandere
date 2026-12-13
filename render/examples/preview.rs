@@ -315,7 +315,7 @@ fn main() {
         ah,
         1320,
         750,
-        1,
+        0,
         0,
         r"target/tmp/menu_preview_legit.png",
     );
@@ -329,7 +329,7 @@ fn main() {
         ah,
         1340,
         750,
-        2,
+        1,
         0,
         r"target/tmp/menu_preview_players.png",
     );
@@ -343,7 +343,7 @@ fn main() {
         ah,
         1320,
         750,
-        4,
+        3,
         0,
         r"target/tmp/menu_preview_skins.png",
     );
@@ -356,13 +356,13 @@ fn main() {
             ah,
             1320,
             750,
-            4,
+            3,
             subtab,
             &format!(r"target/tmp/menu_preview_{name}.png"),
         );
     }
     // Visuals / World tabs (layout regression checks)
-    state.settings_mut().ui.skins_browsing = Some(38);
+    state.settings_mut().ui.skins_browsing = Some(7);
     render_one(
         &mut menu,
         &state,
@@ -371,7 +371,7 @@ fn main() {
         ah,
         1320,
         750,
-        4,
+        3,
         0,
         r"target/tmp/menu_preview_skin_inspect.png",
     );
@@ -389,6 +389,6 @@ fn main() {
             weather.wet_world = true;
             weather.rain_lightning = true;
         }
-        render_one(&mut menu, &state, atlas, aw, ah, 1320, 750, 3, subtab, path);
+        render_one(&mut menu, &state, atlas, aw, ah, 1320, 750, 2, subtab, path);
     }
 }

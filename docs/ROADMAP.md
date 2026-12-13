@@ -1,6 +1,6 @@
-# Port roadmap: `amphs` (C++) -> `yandere-core` (Rust)
+# Port roadmap: `reference` (C++) -> `yandere-core` (Rust)
 
-Reference root: `C:\Users\dmitr\Downloads\AyuGram Desktop\amphs\amphs`.
+Reference root: `<local-path> Desktop\reference\reference`.
 Target: CS2 build **14201**, tested **offline / `-insecure` community servers only**.
 
 ## Frozen surface (do not touch)
@@ -8,25 +8,76 @@ Target: CS2 build **14201**, tested **offline / `-insecure` community servers on
 - **Menu + loader**: stay visually 1:1 with the reference. No new tabs, no Lua.
 - **ESP**: keep ours as-is. Not part of the port.
 - Six tabs: Legitbot, Players, Visuals, Skins, Misc, Config.
+- Existing controls may be bound to settings and their persistence corrected without
+  changing the layout, labels, tabs or visual style. Any new control or visual change
+  is outside this frozen surface and requires explicit approval.
 
 ## Current status (honest)
 
-Working: menu, loader/inject end-to-end, config/persistence, HUD/watermark, ESP (ours),
-and a couple of basic world functions.
+Previously reported working: menu, loader/inject end-to-end, config/persistence,
+HUD/watermark, ESP (ours), and a couple of basic world functions. These are historical
+reports, not fresh runtime verification of the current working tree.
 
-**Non-working stubs that must be replaced** (menu toggles exist, no engine effect):
+**Reported non-working features requiring investigation** (menu toggles exist,
+but no verified engine effect):
 movement, weather particles, 3D snow, chams, world material, snow cover / wet floors,
 custom skybox, atmosphere / time of day, frost, post-fx passes.
 
-The Rust port currently *compiles* a visual layer (`feature/src/world/*`,
-`feature/src/movement/*`) but it is not wired to real engine primitives, so nothing
-happens in game.
+Implementation exists in `feature/src/world/*` and `feature/src/movement/*`.
+Source presence and compilation do not establish runtime wiring or explain a reported
+failure. Determine that separately for each module; do not classify every implementation
+as a stub without evidence.
+
+Status vocabulary used below:
+
+- **implemented / unverified**: logic is present in source; runtime acceptance is open.
+- **reported broken**: a test report describes failure; the current cause is unconfirmed.
+- **verified**: a dated runtime result identifies the tested build and acceptance result.
+
+The appendix is an implementation map, not a runtime completion checklist. No feature
+may be promoted to verified solely because its row says reuse or extend.
+
+### Nade suite (implemented / unverified, 2026-12-12)
+
+Added outside the `reference` port, all menus/controls new and therefore awaiting approval
+against the frozen surface:
+
+- **Grenade trajectory (prediction + tracer)** - `feature/src/misc/projectile.rs`.
+  Prefires the held grenade in `CreateMove` with the reference `projectile.trajectory`
+  integrator (gravity x0.4, hull 2u, elasticity 0.45, velocity inherit 1.25, per-family
+  detonation rules) and draws the cached path on the overlay. Uses
+  `trace::hull_trace_checked` with the grenade collision mask `0x201CF003` and reads
+  `CCSWeaponBaseVData.m_flThrowVelocity` / `C_BaseCSGrenade.m_flThrowStrength` by schema
+  name. Needs an in-game look: bounce/landing accuracy and per-command trace cost.
+- **Nade helper (lineups)** - `feature/src/misc/nade_helper.rs` +
+  `resources/src/nade_lineups.rs`. Loads reference/reference-format JSON from
+  `<configs>/nades/*.json` at runtime, draws stored trajectories, "stand here" and
+  "aim here" guides, and snaps view angles to the nearest lineup while its bind is held.
+  Never tested against a live map; path/label projection unverified.
+- **Binds** - `core/src/systems/input.rs` gains `BindLatch` (Always/Hold/Toggle latch) and
+  `KeyCapture` (arbitrary VK capture). The menu bind editor (`render/src/menu/core.rs`)
+  now captures any key instead of the fixed 10-key combo, and the hotkeys overlay names
+  arbitrary keys. No `config/src/bind.rs` was added: the existing serialized
+  `MovementBind { key, mode }` already covers persistence, so a second bind type would
+  duplicate it.
+
+### Reported in the 2026-12-12 test build (must fix)
+
+- **Skins 3D item preview** - looks bad / unusable. The native `MapItemPreviewPanel`
+  driver (`render/src/inspect/item_preview.rs`) is wired to the menu but has never been
+  confirmed in game; the capture marker, per-build item id (`GetFauxItemIDFromDefAndPaintIndex`)
+  and camera all need an in-game look before it counts as done.
+- **Skins changer** - applying a skin does nothing in game. The menu writes the typed
+  `settings.skins` block (`applied` / `knife` / `gloves` / `agent_*` + `apply_revision`),
+  but the apply path in `feature/src/changer/*` produces no visible change.
+- **Movement** - every movement feature is dead in game.
+- **Triggerbot** - does not fire.
 
 ## Rules for the port
 
 1. One module at a time; each ships only when verified in game. No new placeholders.
 2. Build shared **engine primitives** first (P-series), then features on top.
-3. `amphs` signatures are **build-specific** (pinned to 14172 / 10-22). Every pattern,
+3. `reference` signatures are **build-specific** (pinned to 14172 / 10-22). Every pattern,
    RVA and struct offset must be re-found and validated against the local modules
    (`client.dll`, `scenesystem.dll`, `materialsystem2.dll`, `tier0.dll`,
    `soundsystem.dll`, `resourcesystem.dll`) before use.
@@ -37,7 +88,7 @@ happens in game.
 
 ## Shared engine primitives (build once, reuse everywhere)
 
-| id | primitive | what it gives us | `amphs` anchor |
+| id | primitive | what it gives us | `reference` anchor |
 |---|---|---|---|
 | P1 | Hook infra (vtable/call detour, near stub) | inject/restore detours | `hooking::manager` (already have Rust equivalent) |
 | P2 | Pattern/signature + RVA registry | resolve engine symbols per build | `protection\patterns.cpp` |
@@ -52,9 +103,50 @@ happens in game.
 
 ## Phases
 
+Execution order: M1 -> R1 -> M1.5 dependency gate -> M1.5 -> M2..M10.
+The dependency gate completes P4/P5/P6 before M1.5 consumers need them; M3/M7
+then add their own features on those shared primitives rather than rebuilding them.
+All phases below remain open until their acceptance evidence is recorded.
+
+### Acceptance ledger (2026-12-12 source audit)
+
+| phase | evidence available now | outstanding acceptance |
+|---|---|---|
+| M1 | movement source and unit tests exist; reported broken | offline movement measurements |
+| R1 | existing combat source and unit tests exist; reported broken | successful reproduction/retest |
+| M1.5 | changer and native inspect integration exist; both reported broken | dependency gate, night/sky results, changer and preview retests |
+| M2 | weather/lightning modules and particle resources exist | visible effects, toggle cleanup |
+| M3 | material modules exist; app calls settings synchronization | material behavior and restoration |
+| M4 | chams modules exist | requested categories/layers and optional glow results |
+| M5 | built-in sky selection and basic material variants exist; requested shader packs and night-light tables not found | full sky/theme/night-light implementation and results |
+| M6 | eight postprocess presets exist; requested 18 atmosphere presets and time-of-day publisher not found | atmosphere implementation, atomic application and restoration |
+| M7 | backbuffer postprocess exists; requested scene passes not found | scene handoff, requested passes and MSAA results |
+| M8 | shader exposure and motion blur exist; frost and exposure-volume implementation not found | remaining implementation and runtime results |
+| M9 | thunder playback uses WinMM/MCI; requested rain-loop / Media Foundation / XAudio2 path not found | rain-loop implementation, playback and resource cleanup |
+| M10 | static checks below passed on the current working tree | full runtime regression and deployment |
+
+No live game check or deployment was performed in this audit. Source existence is
+recorded only to prevent already-written code from being mistaken for missing code.
+
+Evidence for the remaining-phase inventory:
+- `config/src/settings.rs::PostProcessSettings::apply_preset` selects eight image
+  grading presets. It does not supply the M6 atmosphere snapshot/restore contract.
+- `render/src/backend/postprocess.rs::apply` copies the supplied backbuffer and draws
+  a fullscreen triangle with no depth target. Its shader in
+  `render/src/shaders/postprocess_ps.hlsl` performs grading and camera blur. That
+  establishes existing postprocess work, not the M7 scene-depth handoff or snow mesh.
+- `feature/src/world/lightning.rs::ThunderAudio` plays the embedded MP3 through MCI;
+  its `close` path closes playback and removes the temporary file. This is an
+  existing thunder path, not evidence of the requested M9 rain-loop backend.
+- The target checkout has no top-level `assets/` or `tools/` directory. The M5 shader
+  pack and generation-tool deliverables listed below have not been found in the
+  current source inventory. This statement does not cover the reference checkout.
+
+These are source observations, not proof that the corresponding effects work in game.
+
 ### M1 - Movement  ← *starting point*
 
-Goal: real, verifiable movement. `amphs` sources: `project/core/features/movement/*`,
+Goal: real, verifiable movement. `reference` sources: `project/core/features/movement/*`,
 orchestrated in `project/core/hooks/impl/cheat.cpp` (create_move ~1220-1568).
 Our files: `feature/src/movement/*`, `core/src/systems/usercmd*.rs`.
 
@@ -65,7 +157,7 @@ Layout to confirm for 14201 (`usercmd` layout in `systems.hpp:136`):
   `random_seed@0x5C`, `m_consumed_server_angle_changes@0x6C`, `cmd_flags@0x70`.
 - `subtick_move_step` = **0x28**: `button@0x08`, `pressed@0x10`, `when@0x14`,
   `analog_forward@0x18`, `analog_left@0x1C`, `pitch@0x20`, **`yaw@0x24`**.
-- Engine subtick cap **32**; `amphs` self-budget **28**. `message_impl_offset = 0x10`.
+- Engine subtick cap **32**; `reference` self-budget **28**. `message_impl_offset = 0x10`.
 - Button state `{vtable, value, value_changed, value_scroll}` -> pb buttonstate1/2/3.
 
 Sub-tasks (order = priority):
@@ -95,32 +187,65 @@ Sub-tasks (order = priority):
 Test: offline map; measure bhop speed gain, strafe gain in air, jumpbug no-damage
 landing, edgejump cadence.
 
+Pixel-surf audit (2026-12-13): `feature/src/movement/pixelsurf.rs` had a move-type
+filter that only rejected the bitwise result `7|8|9`, so ladder, noclip and observer
+could pass through. It also retained the previous wall lock when origin, velocity,
+camera or tracing became unavailable, and ignored `pixel_surf_silent`. Those defects
+are fixed and covered by unit tests. The controller is still only a four-direction,
+one-unit nearest-wall probe with a tangent heading; it has no finite-surface sweep,
+lip/ledge candidate scoring, multi-tick forecast or contact confirmation like the
+reference `pixel_surf_prediction` / `pixel_surf_spots` path. Therefore it remains
+implemented / unverified, and the next redesign should be staged as:
+
+1. pure geometry layer: swept hull contact, normal classification and candidate
+   scoring, with deterministic tests against finite walls, lips, corners and gaps;
+2. forecast layer: bounded two-tick movement prediction that can reject a wall which
+   is reachable only for one frame or would lose tangential speed;
+3. command layer: encode the chosen world wish while preserving user input edges,
+   then add runtime diagnostics for probe count, candidate, forecast validity and
+   hand-back.
+
+Do not call the feature working until the three layers have tests and an offline
+runtime retest records sustained contact, preserved tangential speed and clean exit.
+
+### R1 - Reported triggerbot regression
+
+This is a repair of our existing combat implementation, not a port of
+`reference/features/combat/**`. Keep its configuration and existing UI surface.
+Record a reproducible offline test, its expected and observed firing behavior,
+the tested build and the result after a fix. Acceptance remains open while the
+2026-12-12 failure report has no successful retest.
+
 ### M1.5 - Extra port targets (requested next, right after movement)
 
-Beyond the main `amphs` port. Appended here (not renumbered) so M2..M10 keep their ids.
+Beyond the main `reference` port. Appended here (not renumbered) so M2..M10 keep their ids.
 
-- **Night mode (ночной режим)** - source `amphs`. `features\world\impl\night_lights.cpp`,
+Dependency gate: P4 (scene materials), P5 (scene render handoff) and P6 (D3D11
+helpers) must have their own verified results before night mode and sky rendering
+can be accepted. This gate does not imply completion of the later M3/M7 features.
+
+- **Night mode (ночной режим)** - source `reference`. `features\world\impl\night_lights.cpp`,
   `night_lights_table.hpp`, `postfx\postfx_ps_night_lights.hlsl`; reuses primitives
   P4/P5/P6 and the client dynamic-light manager (see M5 "Night lights"). Its own shaders
   live in `assets\` (`assets\shader_markers\*` + night sky packs).
-- **Custom skybox loading** - source `amphs`. `features\world\impl\sky_shader.cpp`,
+- **Custom skybox loading** - source `reference`. `features\world\impl\sky_shader.cpp`,
   `sky_shader_packs.cpp`, `sky_dome.cpp`, `sky_objects.cpp` (see M5 sky path). Assets:
   `assets\sky_shaders\*.hlsl` + `*.json` (`sky_pack_1`, `sky_pack_2`, `space_pack`,
-  `cloud_pack`, `amphs_skies`, `amphs_materials`), plus `assets\galaxy\*`,
+  `cloud_pack`, `reference_skies`, `reference_materials`), plus `assets\galaxy\*`,
   `assets\prism_vortex\*`.
-- **Skins changer** - source `amphs` `features\changer\**` -> `feature\src\changer\*`
+- **Skins changer** - source `reference` `features\changer\**` -> `feature\src\changer\*`
   (extend; we already own a changer).
 - **Skins: 3D weapon inspect preview (inside the changer)** - source `velocity-cs2`:
-  `C:\Users\dmitr\Downloads\AyuGram Desktop\velocity-linux\velocity-linux\velocity-cs2`
+  `<local-path> Desktop\velocity-linux\velocity-linux\velocity-cs2`
   - the in-menu 3D weapon/skin model preview (the "inspect"), *not* code inspection.
   Port it.
 
 Note (request wording): night mode, custom skyboxes and the skin changer come from
-`amphs`; from `velocity-linux\velocity-cs2` only the 3D weapon inspect preview.
+`reference`; from `velocity-linux\velocity-cs2` only the 3D weapon inspect preview.
 
 ### M2 - Particles + Weather + Lightning
 
-`amphs`: `world\impl\weather.cpp`, `lightning`, `rain_audio` (audio in M9).
+`reference`: `world\impl\weather.cpp`, `lightning`, `rain_audio` (audio in M9).
 Primitive P3. Effects: snow/rain/stars (ours) plus sakura/ash/butterflies/fireflies/
 autumn leaves/shooting stars/hearts; rain control-point map (CP3-CP10), splash/ripple/
 mist children; wet-surface shader params. Lightning: natural bolt + classic v3, interval
@@ -128,16 +253,18 @@ mist children; wet-surface shader params. Lightning: natural bolt + classic v3, 
 
 ### M3 - Scene material override + World material + Snow cover / wet
 
-`amphs`: `world\impl\surface_weather.cpp`, `material_clone.hpp`.
+`reference`: `world\impl\surface_weather.cpp`, `material_clone.hpp`.
 Primitive P4. Hook the scene draw batch (primitive record 0x70: material@0x20,
 copy@0x28, color@0x50; scene-object@0x18). Material classification on the game thread;
 signature-keyed clone cache; snow-cover tiers + "tops" per-face; wet floors
 (darken albedo/roughness, flat-gloss normals, `F_SPECULAR_INDIRECT`). Engine pak01
-textures. Then re-enable `world_material` / `world_color` in `app` (currently forced off).
+textures. Verify the existing settings-to-feature path for `world_material` /
+`world_color`; the current `app` calls material settings synchronization, so a
+forced-off override must not be assumed without reproducing it.
 
 ### M4 - Chams + Glow
 
-`amphs`: `esp\player\player.chams.cpp`, `item.chams.cpp`, `*.glow.cpp`,
+`reference`: `esp\player\player.chams.cpp`, `item.chams.cpp`, `*.glow.cpp`,
 `glow_outline.cpp`, `aura.cpp`, `primitive_buffer.hpp`, `glove/viewmodel/history`.
 **Salvage the logic, write our own render.** Categorization (enemy/team/local/ragdolls,
 weapon, arms, gloves, charm, item groups), 3 layers (secondary/ignorez, primary/visible,
@@ -148,7 +275,7 @@ per-primitive tint @0x50, dissolve, backtrack/onshot history. Glow = separate su
 
 ### M5 - Custom skybox + World themes + Night lights
 
-`amphs`: `sky_shader.cpp`, `sky_shader_packs.cpp`, `sky_dome.cpp`, `sky_objects.cpp`,
+`reference`: `sky_shader.cpp`, `sky_shader_packs.cpp`, `sky_dome.cpp`, `sky_objects.cpp`,
 `world_theme.cpp`, `world_theme_table.hpp`, `scene_layers.cpp`, `night_lights.cpp`,
 `night_lights_table.hpp`, `shader_materials_table.hpp`.
 
@@ -187,14 +314,14 @@ materials}.py` -> generated headers embedded via `include_str!`/`include_bytes!`
 
 ### M6 - Atmosphere presets + Time of day
 
-`amphs`: `atmosphere.cpp` (18 presets applying a whole look atomically; snapshot/restore),
+`reference`: `atmosphere.cpp` (18 presets applying a whole look atomically; snapshot/restore),
 `time_of_day.cpp` (override layer: sky/world/sun color, fog, bloom; sun color at light
 scene object +0xE4; frame stage 7 publisher + render-worker snapshot ring).
 No own render - pure override layer over the settings both write.
 
 ### M7 - Own D3D11 passes (3D snow etc.)
 
-`amphs`: `deep_snow.cpp`, `deep_snow_level.cpp`, `postfx.cpp`, `postfx_depth.cpp`,
+`reference`: `deep_snow.cpp`, `deep_snow_level.cpp`, `postfx.cpp`, `postfx_depth.cpp`,
 `flashlight.cpp`, `smoke_alpha.cpp`, `kill_wave.cpp`.
 Primitives P5 + P6. **Volumetric 3D snow** (traced mesh over 8u/64x64 tiles, 512u, max
 720 tiles; deep-snow presets; sky map 2048x2048 R32F), object snow, puddles post-fx,
@@ -202,29 +329,32 @@ flashlight, smoke alpha (per-sample MSAA), kill wave. Insert before first transl
 
 ### M8 - Frost, exposure, post-fx extras
 
-`amphs`: `frost.cpp` (WorldRendererMgr vtable set/is frost), `exposure.cpp`
+`reference`: `frost.cpp` (WorldRendererMgr vtable set/is frost), `exposure.cpp`
 (P move/measure volume lock), motion blur / postfx depth pieces.
 
 ### M9 - Rain audio + extras
 
-`amphs`: `rain_audio.cpp`. Primitive P10: read CS2 loops from pak01, decode via Media
+`reference`: `rain_audio.cpp`. Primitive P10: read CS2 loops from pak01, decode via Media
 Foundation, own XAudio2 voice; thunder via engine `play_sound`. Manual-map safe.
 
 ### M10 - Final verification + docs
 
 Full offline regression across all modules; update `ARCHITECTURE.md`, `README.md`;
-remove the temporary `app` gags (forced-off world material); deploy final build.
+remove any temporary overrides confirmed to remain in `app`; deploy final build
+only after runtime acceptance. Documentation updates alone do not complete M10.
 
-## Appendix A - File-by-file port map (`amphs` -> `yandere-core`)
+## Appendix A - File-by-file port map (`reference` -> `yandere-core`)
 
 What to port **from where -> to where**. Roots used below (short forms):
 
-- **REF** = `C:\Users\dmitr\Downloads\AyuGram Desktop\amphs\amphs`
-- **OURS** = `C:\Users\dmitr\Downloads\AyuGram Desktop\yandere-core\yandere`
+- **REF** = `<local-path> Desktop\reference\reference`
+- **OURS** = `<local-path> Desktop\yandere-core\yandere`
 - **REF\p** = `REF\project` (patterns, systems, hooks, features live under `REF\project`).
 
-Status legend: **reuse** (exists, wiring only) - **extend** (existing file, add missing
-logic) - **NEW** (file to create; needs explicit approval per `AGENTS.md`).
+Status legend: **reuse** (exists; integration still needs verification) - **extend**
+(existing file, add missing logic) - **implemented / unverified** (source exists,
+runtime acceptance open) - **NEW** (file to create; needs explicit approval per
+`AGENTS.md`). These labels describe source work, not successful runtime tests.
 
 ### A.0 - Infrastructure, registry, menu (frozen where noted)
 
@@ -249,7 +379,7 @@ logic) - **NEW** (file to create; needs explicit approval per `AGENTS.md`).
 |---|---|---|
 | `features\movement\impl\bunnyhop.cpp` | `feature\src\movement\bhop.rs` | extend |
 | `features\movement\impl\airstrafe.cpp` | `feature\src\movement\impls.rs` (+ `forecast.rs`) | extend |
-| `features\movement\impl\airstrafe.cpp` (`avoid_collisions`, neverwin `0x1801F95C0`) | `feature\src\movement\impls.rs` (`avoid_collisions`, gated by `movement.obstacle_avoidance`) | done |
+| `features\movement\impl\airstrafe.cpp` (`avoid_collisions`, neverwin `0x1801F95C0`) | `feature\src\movement\impls.rs` (`avoid_collisions`, gated by `movement.obstacle_avoidance`) | implemented / unverified |
 | `features\movement\impl\jumpbug.cpp` | `feature\src\movement\jumpbug.rs` | extend |
 | `features\movement\impl\edgejump.cpp` | `feature\src\movement\impls.rs` (`run_edge_jump`) | extend |
 | `features\movement\impl\edgestop.cpp` | `feature\src\movement\impls.rs` (`run_edge_stop`) | extend |
@@ -258,8 +388,8 @@ logic) - **NEW** (file to create; needs explicit approval per `AGENTS.md`).
 | `features\movement\impl\fastladder.cpp` | `feature\src\movement\impls.rs` | extend |
 | `features\movement\impl\slidewalk.cpp` | `feature\src\movement\impls.rs` | NEW (optional) |
 | `features\movement\impl\pixel_surf.cpp`, `pixel_surf_spots.cpp`, `pixel_surf_*.hpp`, `pixel_*.hpp` | `feature\src\movement\pixelsurf.rs` | extend |
-| `features\movement\pixel_surf_entry.hpp` (`pixel_hold` heading) | `feature\src\movement\pixelsurf.rs` (`hold_heading`, gated by `movement.pixel_surf`) | done |
-| `features\movement\movement_wish_keys.hpp` (`encode_world_wish`/`encode_world_direction`/`encode_coast`, `encoding_control`) | `feature\src\movement\forecast.rs` (`WishEncoding`; edge-guide keyed steering, gated by `movement.edgebug`) | done |
+| `features\movement\pixel_surf_entry.hpp` (`pixel_hold` heading) | `feature\src\movement\pixelsurf.rs` (`hold_heading`, gated by `movement.pixel_surf`) | implemented / unverified |
+| `features\movement\movement_wish_keys.hpp` (`encode_world_wish`/`encode_world_direction`/`encode_coast`, `encoding_control`) | `feature\src\movement\forecast.rs` (`WishEncoding`; edge-guide keyed steering, gated by `movement.edgebug`) | implemented / unverified |
 | `features\movement\impl\mesh_spots.cpp`, `mesh_spots.hpp`, `mesh_spot_classify.hpp` | `feature\src\movement\pixelsurf.rs` | NEW |
 | `features\movement\impl\rn_mesh.cpp`, `rn_mesh.hpp` | `feature\src\movement\pixelsurf.rs` | NEW |
 | `features\movement\impl\head_surf.cpp` | `feature\src\movement\` | NEW (optional) |
@@ -286,7 +416,7 @@ logic) - **NEW** (file to create; needs explicit approval per `AGENTS.md`).
 | `features\world\sky_lightning.hpp` | `feature\src\world\lightning.rs` | extend |
 | `features\world\impl\scene.cpp` (shader params) | `feature\src\world\scene.rs`, `shader_calls.rs` | extend |
 | `tools\worldfx\content\particles\**` (embedded) | `resources\src\weather_particles.rs` | extend |
-| weather menu UI | `render\src\menu\weather.rs` | extend (UI only) |
+| weather menu UI | `render\src\menu\weather.rs` | existing-control settings/persistence only; visual surface frozen |
 
 ### A.3 - M3 Scene material override + World material + Snow cover / wet
 
@@ -362,10 +492,14 @@ Not ported (we keep our ESP): `features\esp\player\player.oof.cpp`, `player.soun
 
 ### A.10 - Not ported (out of scope)
 
-`features\changer\**` (skins/inventory - we have `feature\src\changer\*`),
 `features\combat\**` (we keep ours), `features\preview\**`, `features\esp\**` (ours),
 `features\misc\**` beyond what is listed, `sky_objects.cpp` particle layers (retired in
-`amphs`), Lua/Extensions (dropped).
+`reference`), Lua/Extensions (dropped).
+
+Exception to earlier changer exclusions: `reference/features/changer/**` is explicitly
+in scope for M1.5, extending our existing `feature/src/changer/*`. The 3D inspect
+preview comes only from `velocity-cs2`, as specified in M1.5. R1 repairs our own
+combat code and does not expand the combat port scope.
 
 ## Risks / notes
 
@@ -376,11 +510,16 @@ Not ported (we keep our ESP): `features\esp\player\player.oof.cpp`, `player.soun
 - GPU passes need the scene RTV/DSV handoff; verify MSAA sample awareness.
 - Ownership/lifetime of created materials and scene objects must be leak-guarded.
 
-## Checks (current)
+## Checks (2026-12-12 working tree)
 
 - `cargo fmt --all -- --check`: pass.
-- `cargo check --workspace`: pass (warnings only).
-- `cargo test --workspace`: pass.
-- `cargo clippy --workspace --all-targets`: no errors (warnings only).
+- `cargo check --workspace --offline`: pass (warnings only).
+- `cargo test --workspace --offline`: pass; three local-VPK resource tests ignored
+  by their existing annotations, not exercised by this run.
+- `cargo clippy --workspace --all-targets --offline`: no errors (warnings only).
+
+These checks include pre-existing uncommitted code changes. The loader check uses
+the existing release payload required by its build script; it does not prove that
+payload matches the currently checked source. No new release payload was built.
 
 Compilation is not runtime verification. A feature is "done" only when verified in game.

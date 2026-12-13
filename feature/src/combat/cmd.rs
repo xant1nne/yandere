@@ -47,12 +47,9 @@ fn publish_strafe(
 ) {
     let started = std::time::Instant::now();
     strafe.publish();
-    // amphs cheat.cpp:1289-1541: the final subtick stage runs once every
-    // producer has written, right before input::apply owns the CRC. It syncs
-    // the analog accumulator for button-only ticks and zeroes the base axes
-    // whenever move subticks exist, so the engine consumes the subtick chain
-    // instead of base forward/left move on top of it.
-    cmd.finalize_amphs_subtick(initial);
+    // cheat.cpp:1462-1541: sync and sort producer steps, then zero base axes
+    // when the list is nonempty. input::apply handles the empty-list case.
+    cmd.finalize_subtick_cmd(initial);
     let elapsed = started.elapsed().as_micros() as u64;
     PROFILE_STRAFE_US.fetch_add(elapsed, Ordering::Relaxed);
     PROFILE_STRAFE_MAX.fetch_max(elapsed, Ordering::Relaxed);
@@ -78,11 +75,13 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
     crate::movement::recorder::needs_commands()
         || misc.allow_writes
             && (misc.autostrafe
+                || misc.movement.movement_fix
                 || misc.movement.mini_jump
                 || misc.movement.edgejump
                 || misc.movement.jumpbug
                 || misc.movement.edgebug
                 || misc.movement.pixel_surf
+                || misc.movement.fast_ladder
                 || misc.movement.edgestop
                 || misc.movement.auto_peek
                 || misc.movement.slow_walk
@@ -100,6 +99,25 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
 #[cfg(test)]
 mod command_gate_tests {
     use super::*;
+
+    #[test]
+    fn movement_fix_requests_commands_without_autostrafe_or_jump() {
+        let mut settings = yandere_config::Settings::default();
+        settings.combat.ragebot.enabled = false;
+        settings.combat.antiaim.enabled = false;
+        settings.combat.legit.enabled = false;
+        settings.misc.bhop = false;
+        settings.misc.autostrafe = false;
+        settings.misc.allow_writes = true;
+        settings.misc.movement.strafe_assist = true;
+        settings.misc.movement.movement_fix = false;
+        assert!(!requires_command(&settings));
+        settings.misc.movement.movement_fix = true;
+        assert!(requires_command(&settings));
+        assert!(needs_command_data(&settings, 0));
+        settings.misc.allow_writes = false;
+        assert!(!requires_command(&settings));
+    }
 
     #[test]
     fn idle_command_path_stays_off_and_each_movement_feature_enables_it() {
@@ -182,7 +200,7 @@ pub fn on_create_move_with_movement(
 ) {
     PROFILE_COMMANDS.fetch_add(1, Ordering::Relaxed);
     // Same seed the native SetupMove uses for this command; the final subtick
-    // stage needs it to derive the analog sync delta (amphs `prestate.last_movement_impulses`).
+    // stage needs it to derive the analog sync delta (subtick `prestate.last_movement_impulses`).
     let initial = before.and_then(|tick| tick.impulses());
     let Some(settings) = state.try_settings() else {
         return;
@@ -194,6 +212,9 @@ pub fn on_create_move_with_movement(
     if cmd.base() == 0 {
         return;
     }
+    // Movement features set this when they own the base axes; drop it every tick
+    // so a stale owner can never suppress another command's finalize.
+    cmd.clear_base_movement_owner();
     if crate::movement::recorder::playback(cmd, state) {
         crate::movement::autopeek::reset();
         return;
@@ -217,6 +238,8 @@ pub fn on_create_move_with_movement(
         return;
     };
     super::lagcomp::capture_self(cmd, state);
+    crate::misc::nade_helper::apply_aim(cmd, state);
+    crate::misc::projectile::on_create_move(cmd, state);
 
     let move_started = std::time::Instant::now();
     let mut quantized_strafe =

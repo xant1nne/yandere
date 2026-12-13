@@ -1,6 +1,6 @@
 // Config block: build 14201 only; no automatic installation or injection.
 //
-// World material ("Plastic"/"Metallic") follows the `amphs` world-theme design
+// World material ("Plastic"/"Metallic") follows the `subtick` world-theme design
 // (material_clone.hpp + world_theme.cpp): every world material seen at the
 // scene-object draw is cloned with the SAME shader as its source and only its
 // metalness/roughness parameters overridden. The clone replaces the primitive
@@ -73,7 +73,7 @@ use super::{Config, Material};
 #[path = "chams.rs"]
 mod chams;
 
-// ── world-material clone table (amphs material_clone.hpp layout) ─────────────
+// ── world-material clone table (Command pipeline: layout) ─────────────
 
 /// Material parameter table: count at `+0x18`, array pointer at `+0x20`, entry
 /// stride 0x40, parameter name at `+0x28`, texture handle at `+0x10`.

@@ -554,6 +554,7 @@ name = "yandere_resources"
 version = "0.1.0"
 dependencies = [
  "image",
+ "serde",
  "serde_json",
  "yandere_config",
 ]

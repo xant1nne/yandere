@@ -56,7 +56,7 @@ fn compute_brake(
     )
 }
 
-// Flat-ground arithmetic from second payload 0x2d0840 / 0x2d1490.
+// Flat-ground arithmetic from movement 0x2d0840 / 0x2d1490.
 // The predictive candidate/rollback controller is not represented by this helper.
 fn compute_brake_with_budget(
     velocity: Vec3,
@@ -137,22 +137,41 @@ pub fn apply(cmd: UserCmd, chance: f32, required: f32, ground: bool, air: bool) 
     } else {
         REF_MAX_SPEED
     };
+    let accel = if on_ground {
+        read("sv_accelerate", DEFAULT_ACCELERATE)
+    } else {
+        read("sv_airaccelerate", DEFAULT_AIR_ACCELERATE)
+    };
+    let friction = if on_ground {
+        read("sv_friction", DEFAULT_FRICTION)
+    } else {
+        0.0
+    };
+    let stop_speed = read("sv_stopspeed", STOP_SPEED);
+    // Dump 0x2d0840: when doing a full ground stop within one tick's accel budget,
+    // emit a 1/64-quantized timed counter-strafe + zero subtick instead of only base axes.
+    if on_ground && target <= 0.0 {
+        if let Some(crate::movement::impls::StopPlan::TimedStop {
+            start_when,
+            stop_when,
+            forward,
+            left,
+        }) = crate::movement::impls::quick_stop_plan(
+            velocity, angles.yaw, accel, friction, wish_speed, stop_speed, 0.0,
+        ) {
+            let initial = crate::movement::capture_tick()
+                .and_then(|t| t.impulses())
+                .unwrap_or((0.0, 0.0));
+            let steps = [(start_when, forward, left), (stop_when, 0.0, 0.0)];
+            if cmd.timed_movement_trajectory(&steps, initial) {
+                let _ = cmd.set_forward_move(0.0);
+                let _ = cmd.set_side_move(0.0);
+                return cmd.sync_movement_buttons();
+            }
+        }
+    }
     let Some((forward, left)) = compute_brake_with_budget(
-        velocity,
-        angles.yaw,
-        target,
-        if on_ground {
-            read("sv_accelerate", DEFAULT_ACCELERATE)
-        } else {
-            read("sv_airaccelerate", DEFAULT_AIR_ACCELERATE)
-        },
-        if on_ground {
-            read("sv_friction", DEFAULT_FRICTION)
-        } else {
-            0.0
-        },
-        wish_speed,
-        read("sv_stopspeed", STOP_SPEED),
+        velocity, angles.yaw, target, accel, friction, wish_speed, stop_speed,
     ) else {
         return false;
     };

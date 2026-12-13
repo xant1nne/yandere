@@ -107,6 +107,10 @@ const BG_COLORREF: COLORREF = COLORREF((BG[2] as u32) << 16 | (BG[1] as u32) << 
 const EMBEDDED_DLL: &[u8] = include_bytes!(env!("YANDERE_PAYLOAD_PATH"));
 const STD_RUNTIME: &[u8] = include_bytes!(env!("YANDERE_STD_PATH"));
 const STD_NAME: &str = env!("YANDERE_STD_NAME");
+// Non-system dependencies of the embedded std DLL (e.g. the MSVC runtime),
+// resolved by the target through `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` because they
+// sit in the same directory as the std DLL.
+const EXTRA_DEPS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/runtime_deps.rs"));
 
 fn prepare_runtime() -> Result<std::path::PathBuf, String> {
     let dir = std::env::var_os("LOCALAPPDATA")
@@ -120,6 +124,13 @@ fn prepare_runtime() -> Result<std::path::PathBuf, String> {
     if std::fs::read(&path).ok().as_deref() != Some(STD_RUNTIME) {
         yandere_config::storage::atomic_write(&path, STD_RUNTIME)
             .map_err(|e| format!("extract Rust runtime: {e}"))?;
+    }
+    for (name, bytes) in EXTRA_DEPS {
+        let path = dir.join(name);
+        if std::fs::read(&path).ok().as_deref() != Some(*bytes) {
+            yandere_config::storage::atomic_write(&path, bytes)
+                .map_err(|e| format!("extract runtime dependency {name}: {e}"))?;
+        }
     }
     dir.canonicalize().map_err(|e| e.to_string())
 }

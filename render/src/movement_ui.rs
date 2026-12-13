@@ -43,3 +43,30 @@ pub fn info() -> Info {
         ..Info::default()
     })
 }
+
+/// Nade-helper bridge: the menu triggers a folder rescan and reads the load
+/// state without depending on the feature crate.
+type NadeStatus = fn() -> String;
+static NADE_RELOAD: Mutex<Option<NadeStatus>> = Mutex::new(None);
+static NADE_STATUS: Mutex<Option<NadeStatus>> = Mutex::new(None);
+
+pub fn register_nade(reload: NadeStatus, status: NadeStatus) {
+    *NADE_RELOAD.lock() = Some(reload);
+    *NADE_STATUS.lock() = Some(status);
+}
+
+/// Rescans the nades folder, returning a summary (or "Unavailable" before init).
+pub fn nade_reload() -> String {
+    NADE_RELOAD
+        .lock()
+        .map(|reload| reload())
+        .unwrap_or_else(|| "Unavailable".into())
+}
+
+/// Current nade-helper load state.
+pub fn nade_status() -> String {
+    NADE_STATUS
+        .lock()
+        .map(|status| status())
+        .unwrap_or_else(|| "Unavailable".into())
+}

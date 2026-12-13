@@ -11,7 +11,7 @@ pub use backend::{draw, dx11, font, hooks, pixel_font, postprocess, shaders, srv
 pub use draw::{Color, DrawList};
 pub(crate) use hooks::trace;
 pub use hooks::{set_frame_callback, set_overlay, set_trace};
-pub use inspect::{item_preview, native_preview, preview, skin_icons, skin_inspect};
+pub use inspect::{item_preview, native_preview, preview, skin_icons};
 pub use menu::is_menu_open;
 pub use widgets::{esp_draw, hud, music, tracers, ui};
 
@@ -21,7 +21,6 @@ pub unsafe fn init() -> Result<(), String> {
 
 pub unsafe fn shutdown() {
     music::shutdown();
-    skin_inspect::shutdown();
     hooks::shutdown();
 }
 

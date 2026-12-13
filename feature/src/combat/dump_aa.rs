@@ -1,4 +1,4 @@
-// Config: jitter arithmetic from second payload RVA 0x1a0af0 / 0x1a3c40.
+// Config: jitter arithmetic from movement RVA 0x1a0af0 / 0x1a3c40.
 // Offsets: none. Four-way weights read from image RVA 0x583278.
 // Adaptation: command number supplies a replay-stable phase/random seed;
 // foreign callback state and foreign pointers are not copied into our process.

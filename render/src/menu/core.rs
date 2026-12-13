@@ -6,13 +6,17 @@ use crate::draw::{Color, DrawList};
 use crate::preview::EspPreviewState;
 use crate::ui::{Style, Ui, ITEM_SPACING_X, POPUP_W, WIDGET_ROUNDING};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use yandere_config::constants::DEFAULT_PROFILE;
-use yandere_config::settings::{has_flag, EspPlayerSettings, MenuLayout};
+use yandere_config::settings::{
+    has_flag, AppliedSkin, EspPlayerSettings, MenuLayout, SkinSettings,
+};
+use yandere_config::skin_catalog::{self, ITEM_PAINTS};
 use yandere_config::storage::Storage;
 use yandere_config::ui_state::{
     ChamsCfg, ChamsLayer, ExtendedUiState, PlayerOverlayCfg, SkinItem, CATALOG_ITEMS,
 };
-use yandere_core::input::CursorController;
+use yandere_core::input::{CursorController, KeyCapture};
 use yandere_core::math::Vec2;
 use yandere_core::state::GameState;
 
@@ -42,33 +46,83 @@ fn local_clock() -> String {
 const GAP: f32 = 12.0;
 const SUBTAB_BAR_H: f32 = 44.0;
 const HEADER_H: f32 = 70.0;
-const MOVEMENT_BIND_KEYS: &[u16] = &[0, 0x20, 0x10, 0x11, 0x12, 0x05, 0x06, 0x56, 0x43, 0x46];
-const MOVEMENT_BIND_NAMES: &[&str] = &[
-    "None", "Space", "Shift", "Ctrl", "Alt", "Mouse4", "Mouse5", "V", "C", "F",
-];
+/// Which bind popup is currently capturing a key.
+static BIND_CAPTURE: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Shared edge detector for the active key capture.
+static BIND_KEYCAP: Mutex<KeyCapture> = Mutex::new(KeyCapture::new());
 
+/// Human-readable name for a Win32 virtual key code.
+fn key_label(vk: u16) -> String {
+    match vk {
+        0 => "None".to_owned(),
+        0x01 => "Mouse1".to_owned(),
+        0x02 => "Mouse2".to_owned(),
+        0x04 => "Mouse3".to_owned(),
+        0x05 => "Mouse4".to_owned(),
+        0x06 => "Mouse5".to_owned(),
+        0x08 => "Backspace".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x10 => "Shift".to_owned(),
+        0x11 => "Ctrl".to_owned(),
+        0x12 => "Alt".to_owned(),
+        0x14 => "Caps".to_owned(),
+        0x1B => "Esc".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x21 => "PgUp".to_owned(),
+        0x22 => "PgDn".to_owned(),
+        0x23 => "End".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x28 => "Down".to_owned(),
+        0x2D => "Insert".to_owned(),
+        0x2E => "Delete".to_owned(),
+        v @ 0x30..=0x39 => char::from(v as u8).to_string(),
+        v @ 0x41..=0x5A => char::from(v as u8).to_string(),
+        v @ 0x60..=0x69 => format!("Num{}", v - 0x60),
+        v @ 0x70..=0x87 => format!("F{}", v - 0x6F),
+        v => format!("VK_{v:02X}"),
+    }
+}
+
+/// Key + mode editor with a "press a key" capture chip (inline capture chip).
 fn movement_binding(
     ui: &mut Ui,
     dl: &mut DrawList,
+    id: &'static str,
     bind: &mut yandere_config::settings::MovementBind,
     s: &Style,
 ) {
-    let mut selected = MOVEMENT_BIND_KEYS
-        .iter()
-        .position(|&key| key == bind.key)
-        .unwrap_or(0);
-    if ui.combo(
-        dl,
-        "key##movement_bind",
-        &mut selected,
-        MOVEMENT_BIND_NAMES,
-        s,
-    ) {
-        bind.key = MOVEMENT_BIND_KEYS[selected.min(MOVEMENT_BIND_KEYS.len() - 1)];
+    let capturing = *BIND_CAPTURE.lock().unwrap() == Some(id);
+    let shown = if capturing {
+        "...".to_owned()
+    } else {
+        key_label(bind.key)
+    };
+    if ui.button(dl, &format!("{shown}##{id}"), 96.0, 24.0, s) {
+        let mut active = BIND_CAPTURE.lock().unwrap();
+        if capturing {
+            *active = None;
+        } else {
+            BIND_KEYCAP.lock().unwrap().reset();
+            *active = Some(id);
+        }
+    }
+    if capturing {
+        if let Some(vk) = BIND_KEYCAP.lock().unwrap().poll() {
+            match vk {
+                0x1B => {}                   // Escape cancels.
+                0x08 | 0x2E => bind.key = 0, // Backspace/Delete clears.
+                vk => bind.key = vk,
+            }
+            *BIND_CAPTURE.lock().unwrap() = None;
+        }
     }
     ui.combo(
         dl,
-        "mode##movement_bind",
+        &format!("mode##{id}"),
         &mut bind.mode,
         &["Always", "Hold", "Toggle"],
         s,
@@ -288,6 +342,54 @@ const WORLD_MATERIAL_TYPES: [&str; 2] = ["Plastic", "Metallic"];
 
 const RARITY_COLORS: [Color; 8] = [[138, 138, 138, 255]; 8];
 
+const SORT_MODES: [&str; 3] = ["Default", "Name", "Rarity"];
+
+/// Case-insensitive ASCII substring test for menu filtering, allocation-free.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let ned = needle.as_bytes();
+    if ned.len() > hay.len() {
+        return false;
+    }
+    (0..=hay.len() - ned.len()).any(|i| hay[i..i + ned.len()].eq_ignore_ascii_case(ned))
+}
+
+/// Every catalog paint compatible with an item definition (empty when none).
+fn paints_for(definition: i16) -> &'static [(i16, u32)] {
+    let start = ITEM_PAINTS.partition_point(|&(def, _)| def < definition);
+    let end = ITEM_PAINTS.partition_point(|&(def, _)| def <= definition);
+    &ITEM_PAINTS[start..end]
+}
+
+/// True when the item name or any of its finish names contains the search text,
+/// so a search for a finish name still surfaces the weapon that wears it.
+fn item_matches_search(item: &SkinItem, search: &str) -> bool {
+    if contains_ci(item.name, search) {
+        return true;
+    }
+    paints_for(item.def_index).iter().any(|&(_, paint)| {
+        skin_catalog::paint_kit(paint).is_some_and(|kit| contains_ci(kit.name, search))
+    })
+}
+
+/// The equipped skin for an item, if one is applied in the typed settings.
+fn applied_for(skins: &SkinSettings, definition: i16) -> Option<AppliedSkin> {
+    if skins.knife.def_index == definition && skins.knife.paint_kit_id > 0 {
+        return Some(skins.knife.clone());
+    }
+    if skins.gloves.def_index == definition && skins.gloves.paint_kit_id > 0 {
+        return Some(skins.gloves.clone());
+    }
+    skins
+        .applied
+        .iter()
+        .find(|entry| entry.def_index == definition)
+        .cloned()
+}
+
 const SUBTABS: [&[&str]; 6] = [
     &["aimbot"],
     &["enemies", "allies"],
@@ -355,7 +457,7 @@ fn typed_preset_to_ui(cfg: &yandere_config::settings::ChamsPreset) -> ChamsCfg {
     }
 }
 
-/// Copies the Celerity-style target config into the Players-tab control mirror.
+/// Copies the Per-target target config into the Players-tab control mirror.
 fn esp_target_to_overlay(cfg: &EspPlayerSettings, ov: &mut PlayerOverlayCfg) {
     use yandere_config::settings::esp_bits;
     ov.enabled = cfg.enabled;
@@ -403,7 +505,7 @@ fn esp_target_to_overlay(cfg: &EspPlayerSettings, ov: &mut PlayerOverlayCfg) {
     ov.flags_color = cfg.flags_color;
 }
 
-/// Writes the Players-tab controls back into the typed Celerity config.
+/// Writes the Players-tab controls back into the typed standard config.
 fn esp_target_from_overlay(ov: &PlayerOverlayCfg, cfg: &mut EspPlayerSettings) {
     use yandere_config::settings::esp_bits;
     cfg.enabled = ov.enabled;
@@ -522,7 +624,6 @@ impl Menu {
             self.hud_drag_owner = None;
             self.ext.skins_browsing = None;
             self.skin_dragging = false;
-            crate::skin_inspect::park();
             crate::item_preview::clear_request();
             self.ui.close_overlays();
         }
@@ -580,7 +681,7 @@ impl Menu {
             *slot = typed_preset_to_ui(preset);
         }
         // Legacy flat EspSettings still feeds the floating preview panel; the
-        // Celerity-style per-target configs below are the source of truth for
+        // Per-target per-target configs below are the source of truth for
         // the world overlay (enemies on subtab 0, teammates on subtab 1).
         let esp = &settings.esp;
         {
@@ -710,7 +811,6 @@ impl Menu {
         }
         self.cursor.sync(self.open);
         if !self.open || self.tab != 3 {
-            crate::skin_inspect::park();
             crate::item_preview::clear_request();
             self.skin_dragging = false;
         }
@@ -750,6 +850,8 @@ impl Menu {
         self.tab = tab.min(NEW_TABS.len() - 1);
         self.subtab = subtab.min(SUBTABS[self.tab].len().saturating_sub(1));
         self.load_ui_settings(state);
+        // Offline-only: let the harness pick an item through the persisted mirror.
+        self.ext.skins_browsing = state.settings().ui.skins_browsing;
         self.ui.set_synthetic_mouse(0.0, 0.0);
         self.draw_menu_internal(dl, state, screen_w, screen_h);
         dl.flush_top();
@@ -801,11 +903,30 @@ impl Menu {
             mw,
             mh,
         );
-        if self.tab == PREVIEW_TAB && screen_w >= mw + 356.0 {
-            let fits_right = mx + mw + 332.0 <= screen_w - 8.0;
-            let fits_left = mx >= 340.0;
-            if !fits_right && !fits_left {
-                mx = ((screen_w - mw - 332.0) * 0.5).max(8.0);
+        // The floating preview (player ESP or the Skins item panel) sits beside
+        // the menu; when it cannot fit on either side the menu shifts to make
+        // room. The skins panel narrows to the space the screen can spare.
+        let skin_preview_w = if self.tab == 3 && self.ext.skins_browsing.is_some() {
+            (screen_w - mw - 32.0).clamp(0.0, 340.0)
+        } else {
+            0.0
+        };
+        if self.tab == PREVIEW_TAB {
+            if screen_w >= mw + 356.0 {
+                let fits_right = mx + mw + 332.0 <= screen_w - 8.0;
+                let fits_left = mx >= 340.0;
+                if !fits_right && !fits_left {
+                    mx = ((screen_w - mw - 332.0) * 0.5).max(8.0);
+                }
+            }
+        } else if skin_preview_w > 0.0 {
+            let reserve = skin_preview_w + 12.0;
+            if screen_w >= mw + reserve + 8.0 {
+                let fits_right = mx + mw + reserve <= screen_w - 8.0;
+                let fits_left = mx >= reserve + 8.0;
+                if !fits_right && !fits_left {
+                    mx = ((screen_w - mw - reserve) * 0.5).max(8.0);
+                }
             }
         }
         {
@@ -866,6 +987,22 @@ impl Menu {
                 &style,
             );
         }
+        // Native item preview floats beside the menu on the Skins tab.
+        if self.tab == 3 && self.ext.skins_browsing.is_some() && skin_preview_w > 0.0 {
+            let pw = skin_preview_w;
+            let ph = mh.min(screen_h - 16.0).max(220.0);
+            let mut px = mx + mw + 12.0;
+            if px + pw > screen_w - 8.0 {
+                px = mx - pw - 12.0;
+            }
+            if px < 8.0 {
+                px = (screen_w - pw - 8.0).max(8.0);
+            }
+            let py = my.min((screen_h - ph - 8.0).max(8.0)).max(8.0);
+            self.draw_item_preview(dl, px, py, pw, ph, &style);
+        } else {
+            crate::item_preview::clear_request();
+        }
         self.commit_ui_settings(state);
     }
 
@@ -895,7 +1032,6 @@ impl Menu {
                 self.tab = idx;
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
-                crate::skin_inspect::park();
                 crate::item_preview::clear_request();
                 self.ui.close_overlays();
                 self.skin_dragging = false;
@@ -928,7 +1064,6 @@ impl Menu {
                 self.tab = idx;
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
-                crate::skin_inspect::park();
                 crate::item_preview::clear_request();
                 self.ui.close_overlays();
                 self.skin_dragging = false;
@@ -969,6 +1104,10 @@ impl Menu {
         }
         if self.tab == PREVIEW_TAB {
             self.draw_players(dl, state, x, content_y, w, content_h, s);
+            return;
+        }
+        if self.tab == 3 {
+            self.draw_skins(dl, state, x, content_y, w, content_h, s);
             return;
         }
         if self.tab == 2 {
@@ -1284,11 +1423,7 @@ impl Menu {
                 let key = if bind.key == 0 {
                     "on".to_owned()
                 } else {
-                    MOVEMENT_BIND_KEYS
-                        .iter()
-                        .position(|&key| key == bind.key)
-                        .map(|i| MOVEMENT_BIND_NAMES[i].to_owned())
-                        .unwrap_or_else(|| format!("VK {:02X}", bind.key))
+                    key_label(bind.key)
                 };
                 rows.push(crate::hud::BindRow {
                     name,
@@ -1869,6 +2004,409 @@ impl Menu {
             });
     }
 
+    /// Skins browser: category list on the left, paint grid and per-item editor on
+    /// the right. The 3D item preview is the game's native panel (see
+    /// `draw_item_preview`); every icon is decoded from the CS2 VPK at runtime.
+    fn draw_skins(
+        &mut self,
+        dl: &mut DrawList,
+        state: &GameState,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        s: &Style,
+    ) {
+        // Subtabs map 1:1 to catalog categories (0 gun, 1 knife, 2 glove, 3 agent).
+        let cat = self.subtab.min(3);
+        let search = self.ext.skins_search.clone();
+        let skins = { state.settings().skins.clone() };
+
+        // Browsing a new item loads its equipped skin into the working draft.
+        if let Some(def) = self.ext.skins_browsing {
+            if self.skin_draft.def_index != def {
+                self.skin_draft = applied_for(&skins, def).unwrap_or_else(|| AppliedSkin {
+                    def_index: def,
+                    ..AppliedSkin::default()
+                });
+            }
+        }
+
+        let left_w = (w * 0.36).clamp(200.0, 320.0);
+        let right_x = x + left_w + GAP;
+        let right_w = (w - left_w - GAP).max(160.0);
+        let header_h = 76.0;
+        let list_y = y + header_h + GAP;
+        let list_h = (h - header_h - GAP).max(80.0);
+
+        // Left: search + sort.
+        self.ui
+            .child(dl, x, y, left_w, header_h, true, s, |ui, dl| {
+                ui.text_input(
+                    dl,
+                    "##skins_search",
+                    &mut self.ext.skins_search,
+                    32,
+                    "Search items / skins",
+                    s,
+                );
+                ui.combo(dl, "Sort##skins_sort", &mut self.skin_sort, &SORT_MODES, s);
+            });
+
+        let mut items: Vec<&'static SkinItem> = CATALOG_ITEMS
+            .iter()
+            .filter(|item| item.category == cat && item_matches_search(item, &search))
+            .collect();
+        match self.skin_sort {
+            1 => items.sort_by(|a, b| a.name.cmp(b.name)),
+            2 => items.sort_by(|a, b| b.rarity.cmp(&a.rarity).then_with(|| a.name.cmp(b.name))),
+            _ => {}
+        }
+
+        // Left: scrollable item list with runtime VPK icons.
+        let row_h = 34.0;
+        let list_top = list_y + 1.0;
+        let list_bottom = list_y + list_h - 1.0;
+        let mut clicked: Option<i16> = None;
+        self.ui
+            .child(dl, x, list_y, left_w, list_h, true, s, |ui, dl| {
+                if items.is_empty() {
+                    ui.text(dl, "No items match the filter", s.text_dim, 0.9);
+                    return;
+                }
+                let row_w = ui.avail_w();
+                for item in &items {
+                    let p = ui.cursor();
+                    let selected = self.ext.skins_browsing == Some(item.def_index);
+                    let hover = ui.inside(p.x, p.y, row_w, row_h);
+                    if selected || hover {
+                        dl.rect_rounded(
+                            p.x,
+                            p.y,
+                            row_w,
+                            row_h,
+                            3.0,
+                            if selected { s.active } else { s.hovered },
+                        );
+                    }
+                    let rarity = s.rarity_color(item.rarity as u8);
+                    dl.rect(p.x, p.y + 4.0, 2.0, row_h - 8.0, rarity);
+                    let paint = applied_for(&skins, item.def_index)
+                        .map(|entry| entry.paint_kit_id)
+                        .unwrap_or(0);
+                    let icon = 26.0;
+                    let icon_y = p.y + (row_h - icon) * 0.5;
+                    // Icons are blitted in a second pass that ignores the child
+                    // clip, so only emit rows that sit fully inside the viewport.
+                    if icon_y >= list_top && icon_y + icon <= list_bottom {
+                        dl.inventory_icon(item.def_index, paint, (p.x + 10.0, icon_y, icon, icon));
+                    }
+                    dl.text(
+                        p.x + 44.0,
+                        p.y + (row_h - dl.text_height(1.0)) * 0.5,
+                        item.name,
+                        if selected { s.text } else { s.text_dim },
+                        1.0,
+                    );
+                    if hover && ui.mouse_clicked() {
+                        clicked = Some(item.def_index);
+                    }
+                    ui.advance(row_h + 2.0);
+                }
+            });
+        if let Some(def) = clicked {
+            self.ext.skins_browsing = Some(def);
+        }
+
+        // Right: selected item header, paint grid, and editor.
+        let selected = self.ext.skins_browsing;
+        let sel_item = selected.and_then(|def| CATALOG_ITEMS.iter().find(|i| i.def_index == def));
+        let ctrl_h = 168.0;
+        let paints_y = y + 30.0;
+        let paints_h = (h - 30.0 - ctrl_h - GAP).max(80.0);
+        let ctrl_y = paints_y + paints_h + GAP;
+        let paints_top = paints_y + 1.0;
+        let paints_bottom = paints_y + paints_h - 1.0;
+
+        {
+            let name = sel_item.map(|i| i.name).unwrap_or(match cat {
+                1 => "Select a knife",
+                2 => "Select gloves",
+                3 => "Select an agent",
+                _ => "Select a weapon",
+            });
+            dl.text(right_x, y + 6.0, name, s.text, 1.15);
+            if let Some(item) = sel_item {
+                let tag = SUBTABS[3][item.category.min(3)];
+                let tw = dl.text_width(name, 1.15);
+                dl.text(right_x + tw + 10.0, y + 8.0, tag, s.text_dim, 0.85);
+            }
+        }
+
+        // The finish grid shows every finish of the selected item; the search
+        // only narrows the item list (otherwise picking a weapon by name would
+        // hide all of its skins).
+        let paints: Vec<u32> = selected
+            .map(|def| paints_for(def).iter().map(|&(_, paint)| paint).collect())
+            .unwrap_or_default();
+
+        let agents = cat == 3;
+        let mut pick: Option<u32> = None;
+        let draft_def = self.skin_draft.def_index;
+        let draft_paint = self.skin_draft.paint_kit_id;
+        self.ui.child(
+            dl,
+            right_x,
+            paints_y,
+            right_w,
+            paints_h,
+            true,
+            s,
+            |ui, dl| {
+                let Some(def) = selected else {
+                    ui.text(
+                        dl,
+                        if agents {
+                            "Pick an agent on the left to equip it"
+                        } else {
+                            "Pick an item on the left to browse its skins"
+                        },
+                        s.text_dim,
+                        0.9,
+                    );
+                    return;
+                };
+                if agents {
+                    ui.text(
+                        dl,
+                        "Agents carry no paint kit — Apply equips the model.",
+                        s.text_dim,
+                        0.9,
+                    );
+                    return;
+                }
+                if paints.is_empty() {
+                    ui.text(dl, "No skins match the filter", s.text_dim, 0.9);
+                    return;
+                }
+                let cell = 84.0;
+                let step = cell + 6.0;
+                let cols = ((ui.avail_w() + 6.0) / step).floor().max(1.0) as usize;
+                let mut index = 0usize;
+                while index < paints.len() {
+                    let p = ui.cursor();
+                    for col in 0..cols {
+                        if index >= paints.len() {
+                            break;
+                        }
+                        let paint = paints[index];
+                        let cx = p.x + col as f32 * step;
+                        let hover = ui.inside(cx, p.y, cell, cell);
+                        let is_sel = draft_def == def && draft_paint == paint;
+                        dl.rect_rounded(
+                            cx,
+                            p.y,
+                            cell,
+                            cell,
+                            4.0,
+                            if is_sel {
+                                s.active
+                            } else if hover {
+                                s.hovered
+                            } else {
+                                s.elevated
+                            },
+                        );
+                        if is_sel {
+                            dl.outline_rounded(cx, p.y, cell, cell, 4.0, 1.0, s.accent);
+                        }
+                        let icon_y = p.y + 6.0;
+                        let icon_h = cell - 30.0;
+                        // Second-pass icons ignore the child clip: skip rows that
+                        // are not fully inside the grid viewport.
+                        if icon_y >= paints_top && icon_y + icon_h <= paints_bottom {
+                            dl.inventory_icon(def, paint, (cx + 8.0, icon_y, cell - 16.0, icon_h));
+                        }
+                        let kit = skin_catalog::paint_kit(paint)
+                            .map(|k| k.name)
+                            .unwrap_or("?");
+                        let label = dl.truncate(kit, cell - 8.0, 0.8);
+                        dl.text(
+                            cx + 4.0,
+                            p.y + cell - 16.0,
+                            &label,
+                            if is_sel { s.text } else { s.text_dim },
+                            0.8,
+                        );
+                        if hover && ui.mouse_clicked() {
+                            pick = Some(paint);
+                        }
+                        index += 1;
+                    }
+                    ui.advance(step);
+                }
+            },
+        );
+
+        let mut apply = false;
+        let mut remove = false;
+        self.ui
+            .child(dl, right_x, ctrl_y, right_w, ctrl_h, true, s, |ui, dl| {
+                let Some(def) = selected else {
+                    return;
+                };
+                let def = def as u32;
+                if !agents {
+                    ui.wear_slider(
+                        dl,
+                        &format!("Wear##skins_wear_{def}"),
+                        &mut self.skin_draft.wear,
+                        s,
+                    );
+                    ui.slider_i32(
+                        dl,
+                        &format!("Seed##skins_seed_{def}"),
+                        &mut self.skin_draft.seed,
+                        0,
+                        1000,
+                        "",
+                        s,
+                    );
+                    ui.checkbox(
+                        dl,
+                        &format!("StatTrak##skins_st_{def}"),
+                        &mut self.skin_draft.stattrak,
+                        s,
+                    );
+                }
+                let half = (ui.avail_w() - 8.0) * 0.5;
+                if ui.button(dl, "Apply", half, 30.0, s) {
+                    apply = true;
+                }
+                ui.same_line();
+                if ui.button(dl, "Remove", half, 30.0, s) {
+                    remove = true;
+                }
+            });
+
+        if let Some(paint) = pick {
+            if let Some(def) = selected {
+                self.skin_draft.def_index = def;
+                self.skin_draft.paint_kit_id = paint;
+                self.skin_draft.paint_index = paints.iter().position(|&p| p == paint).unwrap_or(0);
+            }
+        }
+        if apply || remove {
+            let mut settings = state.settings_mut();
+            let skins = &mut settings.skins;
+            if let Some(def) = selected {
+                if remove {
+                    match cat {
+                        1 => skins.knife = AppliedSkin::default(),
+                        2 => skins.gloves = AppliedSkin::default(),
+                        3 => {
+                            skins.agent_enabled = false;
+                            skins.agent_def_index = 0;
+                        }
+                        _ => skins.applied.retain(|entry| entry.def_index != def),
+                    }
+                } else {
+                    match cat {
+                        1 => skins.knife = self.skin_draft.clone(),
+                        2 => skins.gloves = self.skin_draft.clone(),
+                        3 => {
+                            skins.agent_enabled = true;
+                            skins.agent_def_index = def;
+                        }
+                        _ => {
+                            if let Some(entry) =
+                                skins.applied.iter_mut().find(|e| e.def_index == def)
+                            {
+                                *entry = self.skin_draft.clone();
+                            } else {
+                                skins.applied.push(self.skin_draft.clone());
+                            }
+                        }
+                    }
+                    skins.enabled = true;
+                }
+                skins.apply_revision = skins.apply_revision.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Floating native 3D item preview beside the menu. Only the frame and title
+    /// are drawn here; the interior is the game's own `MapItemPreviewPanel`.
+    fn draw_item_preview(&mut self, dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, s: &Style) {
+        let head_h = 30.0;
+        let selected = self.ext.skins_browsing;
+        dl.rect_rounded(x, y, w, h, 6.0, [10, 10, 12, 255]);
+        dl.outline_rounded(x, y, w, h, 6.0, 1.0, s.border);
+        dl.line(x, y + head_h, x + w, y + head_h, 1.0, s.border);
+
+        let title = selected
+            .and_then(|def| CATALOG_ITEMS.iter().find(|i| i.def_index == def))
+            .map(|item| item.name)
+            .unwrap_or("Preview");
+        let mut label = title.to_string();
+        if let Some(def) = selected {
+            if self.skin_draft.def_index == def {
+                let kit = skin_catalog::paint_kit(self.skin_draft.paint_kit_id)
+                    .map(|k| k.name)
+                    .unwrap_or("");
+                if !kit.is_empty() && kit != "-" {
+                    label = format!("{title} — {kit}");
+                }
+            }
+        }
+        let th = dl.text_height(1.0);
+        dl.text(
+            x + 12.0,
+            (y + (head_h - th) * 0.5).floor(),
+            &label,
+            s.text,
+            1.0,
+        );
+
+        let (screen_w, screen_h) = dl.size();
+        match selected {
+            Some(def) => {
+                let (paint, seed, wear) = if self.skin_draft.def_index == def {
+                    (
+                        self.skin_draft.paint_kit_id,
+                        self.skin_draft.seed,
+                        self.skin_draft.wear,
+                    )
+                } else {
+                    (0, 0, 0.01)
+                };
+                crate::item_preview::set_request(crate::item_preview::ItemRequest {
+                    x: x + 1.0,
+                    y: y + head_h + 1.0,
+                    w: (w - 2.0).max(1.0),
+                    h: (h - head_h - 2.0).max(1.0),
+                    screen_w,
+                    screen_h,
+                    def_index: def,
+                    paint_kit: paint,
+                    seed,
+                    wear,
+                });
+                if !crate::item_preview::available() {
+                    let msg = "Loading Panorama preview...";
+                    dl.text(
+                        x + (w - dl.text_width(msg, 0.85)) * 0.5,
+                        y + head_h + (h - head_h) * 0.5 - 8.0,
+                        msg,
+                        s.text_dim,
+                        0.85,
+                    );
+                }
+            }
+            None => crate::item_preview::clear_request(),
+        }
+    }
+
     fn draw_visuals(
         &mut self,
         dl: &mut DrawList,
@@ -1968,6 +2506,17 @@ impl Menu {
                         ui.checkbox(dl, "Grenade trajectory", &mut gr.trajectory, s);
                         if gr.trajectory {
                             ui.color_picker(dl, "Trajectory color", &mut gr.trajectory_color, s);
+                            ui.checkbox(dl, "Trajectory glow", &mut gr.trajectory_glow, s);
+                            ui.slider_f32(
+                                dl,
+                                "Trajectory width",
+                                &mut gr.trajectory_width,
+                                0.5,
+                                4.0,
+                                1,
+                                "px",
+                                s,
+                            );
                         }
                         ui.checkbox(dl, "Grenade warnings", &mut gr.warnings, s);
                         if gr.warnings {
@@ -1981,6 +2530,43 @@ impl Menu {
                                 "m",
                                 s,
                             );
+                        }
+                        ui.separator(dl, s);
+                        let nh = &mut settings.misc.nade_helper;
+                        ui.checkbox(dl, "Nade helper", &mut nh.enabled, s);
+                        if nh.enabled {
+                            ui.text(
+                                dl,
+                                &format!("Lineups: {}", crate::movement_ui::nade_status()),
+                                s.text_dim,
+                                1.0,
+                            );
+                            if ui.button(dl, "Reload nades", 130.0, 24.0, s) {
+                                crate::movement_ui::nade_reload();
+                            }
+                            ui.checkbox(dl, "Paths", &mut nh.paths, s);
+                            ui.checkbox(dl, "Stand markers", &mut nh.stand, s);
+                            ui.checkbox(dl, "Aim guides", &mut nh.aim, s);
+                            ui.checkbox(dl, "Labels", &mut nh.labels, s);
+                            ui.slider_f32(
+                                dl,
+                                "Max distance",
+                                &mut nh.max_distance,
+                                5.0,
+                                150.0,
+                                0,
+                                "m",
+                                s,
+                            );
+                            for (i, name) in ["HE", "Flash", "Smoke", "Molotov", "Decoy"]
+                                .iter()
+                                .enumerate()
+                            {
+                                ui.checkbox(dl, name, &mut nh.filters[i], s);
+                            }
+                            ui.popup(dl, "##nh_aim", POPUP_W, 90.0, s, |ui, dl| {
+                                movement_binding(ui, dl, "nh_aim", &mut nh.aim_bind, s);
+                            });
                         }
                     });
             }
@@ -2318,7 +2904,7 @@ impl Menu {
                         ui.heading(dl, "Core Movement", s);
                         ui.checkbox(dl, "Bunnyhop", &mut misc.bhop, s);
                         ui.popup(dl, "##bhop_bind", POPUP_W, 90.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.bhop_bind, s);
+                            movement_binding(ui, dl, "bhop", &mut misc.movement.bhop_bind, s);
                         });
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Auto strafe", &mut misc.autostrafe, s);
@@ -2366,14 +2952,29 @@ impl Menu {
                         ui.heading(dl, "Tech & Binds", s);
                         ui.checkbox(dl, "Jumpbug", &mut misc.movement.jumpbug, s);
                         ui.popup(dl, "##jb_bind", POPUP_W, 90.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.jumpbug_bind, s);
+                            movement_binding(ui, dl, "jumpbug", &mut misc.movement.jumpbug_bind, s);
                         });
                         ui.checkbox(dl, "Edgejump", &mut misc.movement.edgejump, s);
                         ui.popup(dl, "##ej_bind", POPUP_W, 90.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.edgejump_bind, s);
+                            movement_binding(
+                                ui,
+                                dl,
+                                "edgejump",
+                                &mut misc.movement.edgejump_bind,
+                                s,
+                            );
                         });
                         ui.checkbox(dl, "Edgestop", &mut misc.movement.edgestop, s);
                         ui.checkbox(dl, "Edgebug", &mut misc.movement.edgebug, s);
+                        ui.popup(dl, "##eb_bind", POPUP_W, 90.0, s, |ui, dl| {
+                            movement_binding(
+                                ui,
+                                dl,
+                                "edgebug",
+                                &mut misc.movement.edge_guide_bind,
+                                s,
+                            );
+                        });
                         if misc.movement.edgebug {
                             ui.slider_f32(
                                 dl,
@@ -2398,11 +2999,17 @@ impl Menu {
                             );
                         }
                         ui.popup(dl, "##ps_bind", POPUP_W, 90.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.surf_bind, s);
+                            movement_binding(ui, dl, "pixel_surf", &mut misc.movement.surf_bind, s);
                         });
                         ui.checkbox(dl, "Auto peek", &mut misc.movement.auto_peek, s);
                         ui.popup(dl, "##ap_bind", POPUP_W, 120.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.auto_peek_bind, s);
+                            movement_binding(
+                                ui,
+                                dl,
+                                "auto_peek",
+                                &mut misc.movement.auto_peek_bind,
+                                s,
+                            );
                             ui.combo(
                                 dl,
                                 "Mode##ap",
@@ -2425,7 +3032,13 @@ impl Menu {
                             );
                         }
                         ui.popup(dl, "##sw_bind", POPUP_W, 90.0, s, |ui, dl| {
-                            movement_binding(ui, dl, &mut misc.movement.slow_walk_bind, s);
+                            movement_binding(
+                                ui,
+                                dl,
+                                "slow_walk",
+                                &mut misc.movement.slow_walk_bind,
+                                s,
+                            );
                         });
                     });
             }

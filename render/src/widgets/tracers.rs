@@ -8,6 +8,13 @@ const HEARTS_PER_TRACE: usize = 8;
 const HEART_SPACING: f32 = 100.0;
 const HEART_RADIUS: f32 = 5.0;
 const NEAR_W: f32 = 0.01;
+pub const IMPACT_LIFETIME: f32 = 0.55;
+const IMPACT_FLASH_SECONDS: f32 = 0.075;
+const IMPACT_SPARKS: usize = 10;
+const IMPACT_DUST_PUFFS: usize = 4;
+const IMPACT_GRAVITY: f32 = 260.0;
+const IMPACT_SPARK_SPEED: f32 = 75.0;
+const IMPACT_TRAIL_SECONDS: f32 = 0.025;
 const HEART: [(f32, f32); 17] = [
     (0.0, 0.95),
     (-0.3, 0.65),
@@ -103,6 +110,92 @@ fn project_segment(
     )
 }
 
+/// Analytic world-space particles from a confirmed event, with no mutable pool.
+/// Uses the overlay projection; the glow does not illuminate scene geometry.
+pub fn draw_impact(
+    dl: &mut DrawList,
+    matrix: &[f32; 16],
+    viewport: (f32, f32),
+    point: Vec3,
+    age: f32,
+) {
+    if !age.is_finite() || !(0.0..IMPACT_LIFETIME).contains(&age) || !finite(point) {
+        return;
+    }
+    let fade = 1.0 - age / IMPACT_LIFETIME;
+    // Position-derived seed keeps every burst stable between render frames.
+    let seed = point.x.to_bits().wrapping_mul(31)
+        ^ point.y.to_bits().rotate_left(11)
+        ^ point.z.to_bits().rotate_left(19);
+    for i in 0..IMPACT_SPARKS {
+        let phase =
+            (seed.wrapping_add(i as u32 * 7919) % 65536) as f32 * (std::f32::consts::TAU / 65536.0);
+        let velocity = Vec3::new(
+            phase.cos() * IMPACT_SPARK_SPEED,
+            phase.sin() * IMPACT_SPARK_SPEED,
+            IMPACT_SPARK_SPEED * (0.4 + i as f32 / IMPACT_SPARKS as f32),
+        );
+        let position = |t: f32| {
+            point
+                .add(velocity.scale(t))
+                .sub(Vec3::new(0.0, 0.0, 0.5 * IMPACT_GRAVITY * t * t))
+        };
+        if let Some((a, b)) = project_segment(
+            matrix,
+            position((age - IMPACT_TRAIL_SECONDS).max(0.0)),
+            position(age),
+            viewport.0,
+            viewport.1,
+        ) {
+            dl.line(
+                a.x,
+                a.y,
+                b.x,
+                b.y,
+                1.0,
+                [255, 190, 90, (255.0 * fade * fade) as u8],
+            );
+        }
+    }
+    let sprite = |dl: &mut DrawList, p: Vec3, radius: f32, color: Color| {
+        let Some(screen) = w2s(matrix, p, viewport.0, viewport.1) else {
+            return;
+        };
+        let w = matrix[12] * p.x + matrix[13] * p.y + matrix[14] * p.z + matrix[15];
+        let scale = (matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2]).sqrt();
+        let radius = (radius * viewport.0 * 0.5 * scale / w).clamp(0.5, 24.0);
+        if screen.x.is_finite()
+            && screen.y.is_finite()
+            && radius.is_finite()
+            && screen.x >= -radius
+            && screen.x <= viewport.0 + radius
+            && screen.y >= -radius
+            && screen.y <= viewport.1 + radius
+        {
+            dl.circle_filled(screen.x, screen.y, radius, color);
+        }
+    };
+    for i in 0..IMPACT_DUST_PUFFS {
+        let phase = i as f32 * std::f32::consts::TAU / IMPACT_DUST_PUFFS as f32;
+        let p = point.add(Vec3::new(
+            phase.cos() * age * 10.0,
+            phase.sin() * age * 10.0,
+            age * 14.0,
+        ));
+        sprite(
+            dl,
+            p,
+            1.0 + age * 12.0,
+            [150, 137, 119, (32.0 * fade) as u8],
+        );
+    }
+    if age < IMPACT_FLASH_SECONDS {
+        let flash = 1.0 - age / IMPACT_FLASH_SECONDS;
+        sprite(dl, point, 7.0, [255, 180, 65, (65.0 * flash) as u8]);
+        sprite(dl, point, 2.0, [255, 244, 210, (230.0 * flash) as u8]);
+    }
+}
+
 pub fn draw_trace(
     dl: &mut DrawList,
     matrix: &[f32; 16],
@@ -166,6 +259,44 @@ pub fn draw_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn impact_expires_and_rejects_invalid_coordinates() {
+        let mut dl = DrawList::new();
+        dl.begin(800.0, 600.0);
+        let matrix = [
+            0.002, 0.0, 0.0, 0.0, 0.0, 0.002, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for age in [f32::NAN, -1.0, IMPACT_LIFETIME, 2.0] {
+            draw_impact(
+                &mut dl,
+                &matrix,
+                (800.0, 600.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                age,
+            );
+        }
+        draw_impact(
+            &mut dl,
+            &matrix,
+            (800.0, 600.0),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            0.01,
+        );
+        assert!(dl.vertices().is_empty());
+        draw_impact(
+            &mut dl,
+            &matrix,
+            (800.0, 600.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            0.01,
+        );
+        assert!(!dl.vertices().is_empty());
+        assert!(dl
+            .vertices()
+            .iter()
+            .all(|v| v.x.is_finite() && v.y.is_finite()));
+    }
+
     #[test]
     fn screen_clipping_keeps_crossing_segments_and_rejects_invisible_ones() {
         let (a, b) = clip_screen(

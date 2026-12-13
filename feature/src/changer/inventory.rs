@@ -1,6 +1,6 @@
 // Config: Build 14201 Inventory Changer (`CCSPlayerInventory` / `CEconItem`)
-// ported from CondomInvChanger with verified build 14201 patterns (`patterns.hpp`)
-// and `CEconItem` layout (`server_dll.hpp`). Runs only on the engine FrameStageNotify thread.
+// using verified build 14201 patterns (`patterns.rs`) and `CEconItem` layout.
+// Runs only on the engine FrameStageNotify thread.
 use parking_lot::Mutex;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,9 +13,9 @@ use yandere_config::offsets::{
 use yandere_config::settings::{AppliedSkin, SkinSettings};
 use yandere_config::signatures::{
     SIG_CREATE_BASE_TYPE_CACHE, SIG_CREATE_ECON_ITEM, SIG_EQUIP_ITEM_IN_LOADOUT, SIG_FIND_SO_CACHE,
-    SIG_GET_ATTR_DEF_INTERFACE, SIG_GET_CLIENT_SYSTEM, SIG_GET_ECON_ITEM_SYSTEM,
-    SIG_GET_ITEM_IN_LOADOUT, SIG_GET_ITEM_SCHEMA, SIG_INV_MANAGER_GET, SIG_REGENERATE_SKIN,
-    SIG_SET_DYNAMIC_ATTR_VALUE, SIG_SET_MESH_GROUP, SIG_SET_MODEL, SIG_UPDATE_SUBCLASS,
+    SIG_GET_ATTR_DEF_INTERFACE, SIG_GET_CLIENT_SYSTEM, SIG_GET_ITEM_IN_LOADOUT,
+    SIG_GET_ITEM_SCHEMA, SIG_INV_MANAGER_GET, SIG_REGENERATE_SKIN, SIG_SET_DYNAMIC_ATTR_VALUE,
+    SIG_SET_MESH_GROUP, SIG_SET_MODEL, SIG_UPDATE_SUBCLASS,
 };
 use yandere_config::skin_catalog;
 use yandere_core::entity::EntityList;
@@ -39,7 +39,7 @@ const ECON_ITEM_DEF_INDEX: usize = 0x30;
 const ECON_ITEM_PACKED_META: usize = 0x32;
 const ECON_ITEM_FLAGS: usize = 0x3C;
 
-// CondomInvChanger runtime offsets & vtable slots (validated against `client.dll` bounds before call).
+// Runtime offsets & vtable slots (validated against `client.dll` bounds before call).
 const GC_CLIENT_OFFSET: usize = 0xB8;
 const INV_OWNER_OFFSET: usize = 0x10;
 const INV_SO_CACHE_OFFSET: usize = 0x68;
@@ -57,7 +57,7 @@ const VFUNC_ECON_ITEM_DESTRUCT: usize = 1;
 const SO_CLASS_ID_ECON_ITEM: i32 = 1;
 const SO_CACHE_EVENT_INCREMENTAL: i32 = 4;
 
-// Dynamic attribute indices (CondomInvChanger `CEconItem.h`).
+// Dynamic attribute indices (`CEconItem`).
 const ATTR_PAINT_KIT: i32 = 6;
 const ATTR_PAINT_SEED: i32 = 7;
 const ATTR_PAINT_WEAR: i32 = 8;
@@ -95,7 +95,6 @@ struct Backend {
     create_econ_item: usize,
     find_so_cache: usize,
     get_client_system: usize,
-    _get_econ_item_system: usize,
     get_item_schema: usize,
     get_attr_def: usize,
     set_dynamic_attr: usize,
@@ -174,7 +173,6 @@ pub fn initialize() -> bool {
                 create_econ_item: scan(SIG_CREATE_ECON_ITEM)?,
                 find_so_cache: scan(SIG_FIND_SO_CACHE)?,
                 get_client_system: scan(SIG_GET_CLIENT_SYSTEM)?,
-                _get_econ_item_system: scan(SIG_GET_ECON_ITEM_SYSTEM)?,
                 get_item_schema: scan(SIG_GET_ITEM_SCHEMA)?,
                 get_attr_def: scan(SIG_GET_ATTR_DEF_INTERFACE)?,
                 set_dynamic_attr: scan(SIG_SET_DYNAMIC_ATTR_VALUE)?,

@@ -1,5 +1,9 @@
 // Config: embed the matching release payload and OS-loaded Rust std runtime.
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 #[allow(dead_code)]
 #[path = "src/image.rs"]
 mod image;
@@ -55,4 +59,190 @@ fn main() {
     println!("cargo:rerun-if-changed={}", runtime.display());
     println!("cargo:rustc-env=YANDERE_STD_PATH={}", runtime.display());
     println!("cargo:rustc-env=YANDERE_STD_NAME={}", names[0]);
+
+    // The std DLL is loaded by the target with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`,
+    // so dependencies placed next to it are resolved. Embed the runtime's
+    // non-system dependencies (the MSVC runtime family) so the produced loader
+    // stays self-contained and independent of which Rust toolchain built it.
+    let std_deps = dll_imports(&fs::read(&runtime).expect("read Rust runtime"));
+    let mut generated = String::from("&[\n");
+    for name in &std_deps {
+        if is_runtime_family(name) {
+            match locate_dependency(name, &dir) {
+                Some(path) => {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    generated.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
+                    println!("cargo:rerun-if-changed={path}");
+                }
+                None => println!(
+                    "cargo:warning=yandere: runtime dependency {name} not found to bundle; \
+                     the loader may fail on machines without it"
+                ),
+            }
+        } else if !is_system_module(name) {
+            println!(
+                "cargo:warning=yandere: unexpected non-system std dependency {name}; \
+                 not bundled, the loader may fail on machines without it"
+            );
+        }
+    }
+    generated.push(']');
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("runtime_deps.rs");
+    fs::write(&out, generated).expect("write runtime dependency list");
+}
+
+/// True for the MSVC runtime DLL family (the only realistically missing
+/// dependency of a prebuilt Rust std DLL on Windows 10+).
+fn is_runtime_family(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["vcruntime", "msvcp", "concrt", "vccorlib"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// True for OS-provided modules that must never be bundled next to the runtime.
+fn is_system_module(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("api-ms-win-") || name.starts_with("ext-ms-win-") {
+        return true;
+    }
+    const CORE: &[&str] = &[
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "userenv.dll",
+        "ws2_32.dll",
+        "wsock32.dll",
+        "bcryptprimitives.dll",
+        "bcrypt.dll",
+        "advapi32.dll",
+        "sechost.dll",
+        "crypt32.dll",
+        "wintrust.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "uuid.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "gdi32full.dll",
+        "comdlg32.dll",
+        "comctl32.dll",
+        "rpcrt4.dll",
+        "mswsock.dll",
+        "dnsapi.dll",
+        "iphlpapi.dll",
+        "nsi.dll",
+        "psapi.dll",
+        "version.dll",
+        "cfgmgr32.dll",
+        "powrprof.dll",
+        "profapi.dll",
+        "winmm.dll",
+        "imm32.dll",
+        "dwmapi.dll",
+        "uxtheme.dll",
+        "msimg32.dll",
+        "opengl32.dll",
+        "dxgi.dll",
+        "d3d11.dll",
+        "setupapi.dll",
+        "win32u.dll",
+        "msvcrt.dll",
+        "ucrtbase.dll",
+    ];
+    CORE.contains(&name.as_str())
+}
+
+/// Find a dependency DLL on the build machine: the OS directory first, then the
+/// toolchain, then the target lib directory.
+fn locate_dependency(name: &str, lib_dir: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(root) = env::var_os("SystemRoot") {
+        dirs.push(PathBuf::from(root).join("System32"));
+    }
+    if let Some(rustc) = env::var_os("RUSTC") {
+        if let Some(bin) = PathBuf::from(rustc).parent() {
+            dirs.push(bin.to_path_buf());
+        }
+    }
+    dirs.push(lib_dir.to_path_buf());
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Minimal PE import-table reader: returns the imported module names (no imports
+/// parsed for the icons, only the descriptors we need to classify dependencies).
+fn dll_imports(bytes: &[u8]) -> Vec<String> {
+    fn u16_at(b: &[u8], p: usize) -> Option<u16> {
+        b.get(p..p + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32_at(b: &[u8], p: usize) -> Option<u32> {
+        b.get(p..p + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    fn cstr(b: &[u8], p: usize) -> Option<String> {
+        let rest = b.get(p..)?;
+        let end = rest.iter().position(|&c| c == 0)?;
+        String::from_utf8(rest[..end].to_vec()).ok()
+    }
+    if bytes.get(..2) != Some(b"MZ") {
+        return Vec::new();
+    }
+    let Some(pe) = u32_at(bytes, 0x3c).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let (Some(sections), Some(opt_size)) = (u16_at(bytes, pe + 6), u16_at(bytes, pe + 20)) else {
+        return Vec::new();
+    };
+    let opt = pe + 24;
+    if u16_at(bytes, opt) != Some(0x20b) {
+        return Vec::new();
+    }
+    let (Some(import), _) = (u32_at(bytes, opt + 120), u32_at(bytes, opt + 124)) else {
+        return Vec::new();
+    };
+    let table = opt + opt_size as usize;
+    let mut secs = Vec::new();
+    for i in 0..sections as usize {
+        let s = table + i * 40;
+        let (Some(va), Some(vsize), Some(raw), Some(raw_size)) = (
+            u32_at(bytes, s + 12),
+            u32_at(bytes, s + 8),
+            u32_at(bytes, s + 20),
+            u32_at(bytes, s + 16),
+        ) else {
+            return Vec::new();
+        };
+        secs.push((va as usize, vsize.max(raw_size) as usize, raw as usize));
+    }
+    let rva = |r: usize| -> Option<usize> {
+        secs.iter()
+            .find(|(va, size, _)| r >= *va && r < *va + *size)
+            .map(|(va, _, raw)| raw + (r - *va))
+    };
+    if import == 0 {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut cursor = import as usize;
+    for _ in 0..4096 {
+        let Some(off) = rva(cursor) else { break };
+        let Some(name_rva) = u32_at(bytes, off + 12) else {
+            break;
+        };
+        if name_rva == 0 {
+            break;
+        }
+        if let Some(name) = rva(name_rva as usize).and_then(|at| cstr(bytes, at)) {
+            result.push(name);
+        }
+        cursor += 20;
+    }
+    result
 }

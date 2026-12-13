@@ -1,6 +1,6 @@
-// Config block: 5x5 pixel font, 1:1 port of Celerity
+// Config block: 5x5 pixel font, compact pixel renderer
 // `src/features/visuals/pixel_font.hpp` (`pixel_font_5x5::glyphs`). Used for
-// ESP flags, ammo text and the health value — the same elements Celerity
+// ESP flags, ammo text and the health value — the same elements standard
 // renders with it.
 use crate::draw::DrawList;
 
@@ -25,7 +25,7 @@ const fn glyph(width: u8, height: u8, rows: [u8; 6]) -> Glyph {
     }
 }
 
-/// Char spacing from Celerity: `char_spacing = 1.0f`, `pixel_size = 1.0f`.
+/// Char spacing from standard: `char_spacing = 1.0f`, `pixel_size = 1.0f`.
 const PIXEL_SIZE: f32 = 1.0;
 const CHAR_SPACING: f32 = 1.0;
 /// Fallback advance for characters the table does not contain.
@@ -33,7 +33,7 @@ const MISSING_ADVANCE: f32 = 4.0 + CHAR_SPACING;
 
 pub const HEIGHT: f32 = 5.0;
 
-/// Celerity's table is indexed by lowercase ASCII (uppercase is folded before
+/// The table is indexed by lowercase ASCII (uppercase is folded before
 /// lookup), which is why only lowercase letters exist here.
 const GLYPHS: [Glyph; 128] = build_table();
 
@@ -103,7 +103,7 @@ fn pixel(glyph: &Glyph, x: usize, y: usize) -> bool {
     (glyph.rows[y] >> (glyph.width - 1 - x as u8)) & 1 != 0
 }
 
-/// Advance width of `text` in pixels (Celerity `calc_pixel_text_size` x).
+/// Advance width of `text` in pixels (Overlay/input layout: x).
 pub fn text_width(text: &str) -> f32 {
     let mut width = 0.0;
     for c in text.chars() {
@@ -133,7 +133,7 @@ fn glyph_pass(dl: &mut DrawList, glyph: &Glyph, x: f32, y: f32, color: [u8; 4]) 
 }
 
 /// Draws `text` at `(x, y)` with a 1px black outline, 1:1 in shape with
-/// Celerity `draw_pixel_text`. The outline is produced by four 1px-offset
+/// Overlay/input layout:. The outline is produced by four 1px-offset
 /// passes instead of a per-pixel 3x3 scan: identical silhouette, 5x fewer
 /// quads (the 3x3 scan re-emitted the same outline quad for every neighbour).
 pub fn draw(dl: &mut DrawList, x: f32, y: f32, color: [u8; 4], text: &str) {
@@ -159,7 +159,7 @@ mod tests {
     use super::{text_width, HEIGHT};
 
     #[test]
-    fn glyph_table_matches_celerity_entries() {
+    fn glyph_table_matches_expected_entries() {
         assert_eq!(GLYPHS[b'0' as usize].width, 3);
         assert_eq!(GLYPHS[b'a' as usize].rows, [6, 6, 9, 15, 9, 0]);
         assert_eq!(GLYPHS[b'$' as usize].height, 6);
@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(HEIGHT, 5.0);
         // '0' is 3px wide plus 1px spacing, twice.
         assert_eq!(text_width("00"), 8.0);
-        // Missing glyphs advance like Celerity's fallback.
+        // Missing glyphs advance like The fallback.
         assert_eq!(text_width("\u{4e2d}"), 5.0);
     }
 }

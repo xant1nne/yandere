@@ -35,7 +35,7 @@ pub mod ids {
     pub const SPINE_3: usize = 23;
 }
 
-/// Skeleton segments, 1:1 with Celerity `draw_skeleton` bone pairs.
+/// Skeleton segments, 1:1 with Overlay/input layout: bone pairs.
 pub const SKELETON_PAIRS: [(usize, usize); 18] = [
     (ids::HEAD, ids::NECK),
     (ids::NECK, ids::SPINE_3),

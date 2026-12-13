@@ -7,13 +7,13 @@
 //! name tables and a default configuration JSON. Everything is `const` or generated
 //! at runtime from `const` data, so nothing has to be loaded from disk.
 
+pub mod nade_lineups;
 pub mod skin_icons;
 pub mod vpk;
 pub mod vtex;
 pub mod weapon_finishes;
-pub mod weapon_models;
 pub mod weather_particles;
-/// Tracer resource from the supplied Neverlose particle reference, used for
+/// Tracer resource for particle rendering, used for
 /// bounded, short-lived lightning segments in the native particle manager.
 pub const LIGHTNING_TRACER_VPCF: &[u8] = include_bytes!("particles/lightning_tracer.vpcf_c");
 

@@ -24,10 +24,17 @@ struct Trace {
     at: Instant,
     fire_at: Instant,
 }
+#[derive(Clone, Copy)]
+struct Impact {
+    point: Vec3,
+    at: Instant,
+}
 struct Pool {
     local: usize,
     fire: Option<Fire>,
     traces: VecDeque<Trace>,
+    impacts: [Option<Impact>; MAX_TRACES],
+    next_impact: usize,
 }
 impl Pool {
     const fn new() -> Self {
@@ -35,6 +42,8 @@ impl Pool {
             local: 0,
             fire: None,
             traces: VecDeque::new(),
+            impacts: [None; MAX_TRACES],
+            next_impact: 0,
         }
     }
     fn local(&mut self, local: usize) {
@@ -54,6 +63,12 @@ impl Pool {
             return;
         }
         self.local(local);
+        // The confirmed event remains usable even when no muzzle/eye is available.
+        self.impacts[self.next_impact] = Some(Impact {
+            point: end,
+            at: now,
+        });
+        self.next_impact = (self.next_impact + 1) % MAX_TRACES;
         let fire = self
             .fire
             .filter(|fire| {
@@ -101,6 +116,17 @@ impl Pool {
             at: now,
             fire_at: fire.at,
         });
+    }
+
+    fn expire_impacts(&mut self, now: Instant) {
+        for impact in &mut self.impacts {
+            if impact.is_some_and(|impact| {
+                now.checked_duration_since(impact.at)
+                    .is_none_or(|age| age.as_secs_f32() >= yandere_render::tracers::IMPACT_LIFETIME)
+            }) {
+                *impact = None;
+            }
+        }
     }
 }
 fn finite(v: Vec3) -> bool {
@@ -163,8 +189,11 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
     };
     let now = Instant::now();
     let mut traces = [None; MAX_TRACES];
+    let mut impacts = [None; MAX_TRACES];
     if let Some(mut pool) = POOL.try_lock() {
         pool.local(local);
+        pool.expire_impacts(now);
+        impacts = pool.impacts;
         pool.traces.retain(|trace| {
             now.checked_duration_since(trace.at)
                 .is_some_and(|age| age.as_secs_f32() < lifetime)
@@ -199,11 +228,40 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
             &mut hearts,
         );
     }
+    for impact in impacts.into_iter().flatten() {
+        let age = now.saturating_duration_since(impact.at).as_secs_f32();
+        yandere_render::tracers::draw_impact(dl, &matrix, viewport, impact.point, age);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn impacts_are_bounded_expire_independently_and_reset_with_local() {
+        let mut pool = Pool::new();
+        let now = Instant::now();
+        pool.impact(1, None, Vec3::new(f32::NAN, 0.0, 0.0), now);
+        pool.impact(0, None, Vec3::new(1.0, 0.0, 0.0), now);
+        assert!(pool.impacts.iter().all(Option::is_none));
+        for i in 0..MAX_TRACES + 1 {
+            pool.impact(1, None, Vec3::new(i as f32, 0.0, 0.0), now);
+        }
+        assert!(pool.traces.is_empty());
+        assert_eq!(pool.impacts.iter().flatten().count(), MAX_TRACES);
+        assert_eq!(pool.impacts[0].unwrap().point.x, MAX_TRACES as f32);
+        pool.expire_impacts(now + Duration::from_millis(100));
+        assert_eq!(pool.impacts.iter().flatten().count(), MAX_TRACES);
+        pool.expire_impacts(
+            now + Duration::from_secs_f32(yandere_render::tracers::IMPACT_LIFETIME),
+        );
+        assert!(pool.impacts.iter().all(Option::is_none));
+        pool.impact(1, None, Vec3::new(10.0, 0.0, 0.0), now);
+        pool.local(2);
+        assert!(pool.impacts.iter().all(Option::is_none));
+        assert_eq!(pool.next_impact, 0);
+    }
+
     #[test]
     fn only_recent_confirmed_local_shots_create_bounded_tracers() {
         let mut pool = Pool::new();

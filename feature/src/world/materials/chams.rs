@@ -18,11 +18,11 @@ const DRAW_ORDER: usize = 0x58;
 const DRAW_FLAGS: usize = 0x62;
 const DRAW_LAST: u16 = 8;
 const CHAMS_COUNT: usize = 20;
-/// Ignorez (XQZ) twin for each visible material, mirroring amphs
+/// Ignorez (XQZ) twin for each visible material, mirroring subtick
 /// `cham_ids::to_occluded_cham` (`settings.hpp:909-949`): the dedicated
 /// ignorez bodies already live at indices 11..=18 of `SOURCES`, and the three
 /// materials without a twin (metallic, electric, pearl) fall back to `flat`'s
-/// ignorez body (index 13), exactly like amphs's `default:` case.
+/// ignorez body (index 13), exactly like the `default:` case.
 const OCCLUDED_SOURCE: [usize; CHAMS_COUNT] = [
     11, 13, 13, 13, 14, 15, 16, 13, 17, 18, 13, 11, 12, 13, 14, 15, 16, 17, 18, 19,
 ];

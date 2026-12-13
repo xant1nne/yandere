@@ -75,12 +75,13 @@ pub fn apply_with_tick(
     let Some(target) = desired(cmd, state, false) else {
         return;
     };
+    let movement_fix = state
+        .try_settings()
+        .is_some_and(|s| s.misc.movement.movement_fix);
     crate::misc::camera::request_silent_view();
     // The pose uses real input/config and command phase, never callback count.
-    // Rotate the entire movement timeline from the command's actual current frame:
-    // base axes, analog/button subticks and held direction words together.
-    // Replaying the same target has zero yaw delta and cannot rotate movement twice.
-    if cmd.set_antiaim_angles(target) {
+    // Rotate movement only when the Movement fix toggle is enabled.
+    if cmd.set_antiaim_angles_with_fix(target, movement_fix) {
         POSES.fetch_add(1, Ordering::Relaxed);
     }
 }

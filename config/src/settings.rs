@@ -9,7 +9,7 @@ use crate::ui_state::ExtendedUiState;
 /// Weapon groups в ragebot: rifle, smg, pistol, shotgun, sniper, lmg.
 pub const WEAPON_GROUP_COUNT: usize = 6;
 
-/// Built-in CS2 `pak01` skyboxes ported 1:1 from `amphs/project/core/features/world/impl/scene.cpp`.
+/// Built-in CS2 `pak01` skyboxes native Source 2 loader.
 pub const SKYBOX_NAMES: [&str; 20] = [
     "Map default",
     "Vertigo",
@@ -119,6 +119,10 @@ pub struct GrenadeSettings {
     /// Preview the flight path, bounces and landing point before release.
     pub trajectory: bool,
     pub trajectory_color: Rgba,
+    /// Soft glow behind the predicted path (Line style only).
+    pub trajectory_glow: bool,
+    /// Path line thickness in pixels.
+    pub trajectory_width: f32,
     /// Warn about dangerous grenades near the local player.
     pub warnings: bool,
     pub warning_radius: f32,
@@ -129,6 +133,8 @@ impl Default for GrenadeSettings {
         Self {
             trajectory: false,
             trajectory_color: [255, 196, 92, 220],
+            trajectory_glow: true,
+            trajectory_width: 1.5,
             warnings: false,
             warning_radius: 6.0,
         }
@@ -319,16 +325,16 @@ pub struct ViewmodelSettings {
     pub thirdperson: bool,
     pub tp_dist: f32,
     pub tp_hull: f32,
-    /// Celerity `fov_override`/`fov_value`: world FOV override (not while scoped).
+    /// Overlay/input layout:/`fov_value`: world FOV override (not while scoped).
     pub fov_override: bool,
     pub fov_value: f32,
     /// Scoped FOV override.
     pub scoped_fov_override: bool,
     pub scoped_fov: f32,
-    /// Celerity `aspect_ratio_enabled`/`aspect_ratio_value`.
+    /// Overlay/input layout:/`aspect_ratio_value`.
     pub aspect_enabled: bool,
     pub aspect_value: f32,
-    /// Celerity `position_enabled`/`enabled`: viewmodel adjust master.
+    /// Overlay/input layout:/`enabled`: viewmodel adjust master.
     pub adjust: bool,
     pub custom_scope: bool,
     /// Hide native sniper mask. Custom scope also requests this removal.
@@ -573,7 +579,7 @@ impl Default for SkinSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MovementBind {
-    /// Zero is the Celerity empty binding (always active).
+    /// Zero is the standard empty binding (always active).
     pub key: u16,
     /// 0 always, 1 hold, 2 toggle.
     pub mode: usize,
@@ -597,11 +603,12 @@ pub struct MovementSettings {
     pub turn_boost: f32,
     pub obstacle_avoidance: bool,
     pub jumpbug: bool,
-    /// Celerity `bhop.mini_jump`: crouch on the jump tick for lower jumps.
+    /// Overlay/input layout: crouch on the jump tick for lower jumps.
     pub mini_jump: bool,
     pub edgejump: bool,
     pub edgestop: bool,
     pub edgebug: bool,
+    /// Key-directed air strafe; works independently of the view-directed Auto strafe toggle.
     pub strafe_assist: bool,
     pub last_input_priority: bool,
     pub fast_ladder: bool,
@@ -614,8 +621,8 @@ pub struct MovementSettings {
     pub slow_walk_bind: MovementBind,
     /// Analog movement scale during slow walk (0.10..=0.80).
     pub slow_walk_speed: f32,
-    /// Second-dump `0x2cff40`: rotate the view and press 8-way buttons instead
-    /// of writing analog subticks. Off by default; experimental.
+    /// Preserve native world-space movement after an otherwise uncorrected command yaw edit.
+    /// Does not rotate the camera or replace movement owned by another controller.
     pub movement_fix: bool,
 }
 
@@ -670,6 +677,42 @@ impl Default for GrenadeAutoSettings {
             he_min_damage: 40,
             molotov_release: false,
             molotov_max_distance: 8.0,
+        }
+    }
+}
+
+/// Nade helper: draws stored lineups loaded from `<configs>/nades/*.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NadeHelperSettings {
+    pub enabled: bool,
+    /// Draw the stored flight path of nearby lineups.
+    pub paths: bool,
+    /// Draw the "stand here" marker.
+    pub stand: bool,
+    /// Draw the "aim here" guide line.
+    pub aim: bool,
+    /// Draw the lineup label next to the stand marker.
+    pub labels: bool,
+    /// Per-family filter: he, flash, smoke, molotov, decoy.
+    pub filters: [bool; 5],
+    /// Maximum distance (metres) at which lineups are drawn.
+    pub max_distance: f32,
+    /// Hold to snap the view angles to the nearest lineup's throw angles.
+    pub aim_bind: MovementBind,
+}
+
+impl Default for NadeHelperSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            paths: true,
+            stand: true,
+            aim: true,
+            labels: true,
+            filters: [true; 5],
+            max_distance: 40.0,
+            aim_bind: MovementBind { key: 0, mode: 1 },
         }
     }
 }
@@ -1408,7 +1451,7 @@ impl Default for CombatSettings {
     }
 }
 
-/// ESP option bit masks, 1:1 with Celerity `esp_bits` (`src/config.hpp`).
+/// ESP option bit masks, 1:1 with Overlay/input layout:.
 pub mod esp_bits {
     // health/ammo element types (shared mask layout)
     pub const TEXT: usize = 1 << 0;
@@ -1432,7 +1475,7 @@ pub const fn has_flag(mask: usize, flag: usize) -> bool {
     mask & flag != 0
 }
 
-/// One ESP target config, 1:1 with Celerity `esp_player_cfg`.
+/// One ESP target config, 1:1 with Overlay/input layout:.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EspPlayerSettings {
@@ -1469,7 +1512,7 @@ pub struct EspPlayerSettings {
 impl Default for EspPlayerSettings {
     fn default() -> Self {
         Self {
-            // Same defaults as Celerity, except that nothing draws until the
+            // Same defaults as standard, except that nothing draws until the
             // user enables the target class explicitly.
             enabled: false,
             r#box: false,
@@ -1502,7 +1545,7 @@ impl Default for EspPlayerSettings {
 #[serde(default)]
 pub struct EspSettings {
     pub enabled: bool,
-    /// Celerity-style per-target configs driving the world overlay.
+    /// Per-target per-target configs driving the world overlay.
     pub enemies: EspPlayerSettings,
     pub teammates: EspPlayerSettings,
     /// Serialized as the JSON key `box` (`box` is a Rust keyword).
@@ -1645,6 +1688,7 @@ pub struct MiscSettings {
     pub language: usize,
     pub movement: MovementSettings,
     pub grenade_auto: GrenadeAutoSettings,
+    pub nade_helper: NadeHelperSettings,
     pub autobuy: AutobuySettings,
     pub audio: AudioSettings,
 }
@@ -1665,6 +1709,7 @@ impl Default for MiscSettings {
             language: 0,
             movement: MovementSettings::default(),
             grenade_auto: GrenadeAutoSettings::default(),
+            nade_helper: NadeHelperSettings::default(),
             autobuy: AutobuySettings::default(),
             audio: AudioSettings::default(),
         }

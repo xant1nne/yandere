@@ -117,6 +117,99 @@ pub fn key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Latching state for a `key` + `mode` bind: `0` always, `1` hold, `2` toggle.
+///
+/// Binds are evaluated once per tick on the game thread; the latch keeps the
+/// toggle state and the previous physical state between evaluations. A zero key
+/// with hold/toggle mode is the empty binding and never activates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BindLatch {
+    toggled: bool,
+    was_down: bool,
+}
+
+impl BindLatch {
+    pub const fn new() -> Self {
+        Self {
+            toggled: false,
+            was_down: false,
+        }
+    }
+
+    /// Forgets the toggle state (e.g. when the feature is switched off).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Evaluates the bind against the current physical key state.
+    pub fn active(&mut self, key: u16, mode: usize) -> bool {
+        if mode == 0 {
+            return true;
+        }
+        let down = key != 0 && key <= 0xFF && key_down(key);
+        if mode == 2 && down && !self.was_down {
+            self.toggled = !self.toggled;
+        }
+        self.was_down = down;
+        if mode == 2 {
+            self.toggled
+        } else {
+            down
+        }
+    }
+}
+
+/// Edge detector that captures the next key the user presses, for the menu's
+/// "press a key" bind editor. It first waits until every key is released, so the
+/// click that opened the editor cannot be captured by mistake.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyCapture {
+    armed: bool,
+    previous: [bool; 256],
+}
+
+impl Default for KeyCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyCapture {
+    pub const fn new() -> Self {
+        Self {
+            armed: false,
+            previous: [false; 256],
+        }
+    }
+
+    /// Begins a fresh capture, discarding any edge seen so far.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns the newly pressed virtual key, or `None` while still waiting.
+    pub fn poll(&mut self) -> Option<u16> {
+        if !self.armed {
+            if (1u16..=0xFF).any(key_down) {
+                return None;
+            }
+            self.armed = true;
+            self.previous = [false; 256];
+            return None;
+        }
+        for vk in 1..=0xFFu16 {
+            let down = key_down(vk);
+            let index = vk as usize;
+            if down && !self.previous[index] {
+                *self = Self::new();
+                return Some(vk);
+            }
+            self.previous[index] = down;
+        }
+        None
+    }
+}
+
 #[inline]
 pub fn cursor_position() -> Option<Point> {
     let mut p = Point::default();

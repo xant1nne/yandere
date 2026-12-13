@@ -509,9 +509,9 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                 menu.frame(list, &state, w, h);
                 MENU_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                let preview_rect =
-                    crate::native_preview::last_rect().or_else(crate::item_preview::last_rect);
-                let inspect_req = crate::skin_inspect::request();
+                let native_rect = crate::native_preview::last_rect();
+                let item_rect = crate::item_preview::last_rect();
+                let preview_rect = native_rect.or(item_rect);
                 let model_request = crate::preview::model_request();
                 let settings = state.settings();
                 let pp_cfg = settings.postprocess;
@@ -519,7 +519,6 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                 drop(settings);
 
                 let needs_dx11 = preview_rect.is_some()
-                    || inspect_req.is_some()
                     || model_request.active
                     || pp_active
                     || !list.vertices().is_empty()
@@ -536,16 +535,12 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                     };
                     if let Some(rect) = preview_rect {
                         let ok = renderer.capture_preview(sc, rect);
-                        crate::native_preview::report_capture(ok);
+                        if native_rect.is_some() {
+                            crate::native_preview::report_capture(ok);
+                        } else {
+                            crate::item_preview::report_capture(ok);
+                        }
                     }
-                    // Request is produced by this frame's menu. Closing the menu
-                    // clears it before any preview draw, without an engine heartbeat.
-                    let inspect = inspect_req.and_then(|request| {
-                        renderer
-                            .render_weapon(&request)
-                            .map(|srv| (request.rect, srv))
-                    });
-                    crate::skin_inspect::report_capture(inspect.is_some());
                     let t = std::time::Instant::now();
                     let model_srv = if model_request.active {
                         renderer.render_model(
@@ -563,9 +558,6 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                     }
                     renderer.draw(list.vertices());
                     renderer.draw_music_art();
-                    if let Some((rect, srv)) = inspect.as_ref() {
-                        renderer.draw_weapon_preview((rect[0], rect[1], rect[2], rect[3]), srv);
-                    }
                     renderer.draw_inventory_icons(list.inventory_icons());
                     let t = std::time::Instant::now();
                     if let Some(srv) = model_srv.as_ref() {
@@ -580,14 +572,13 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                         crate::preview::draw_esp_overlay(overlay, model_request.rect);
                         renderer.draw(overlay.vertices());
                     }
-                    if !list.inventory_icons().is_empty() || inspect.is_some() {
+                    if !list.inventory_icons().is_empty() {
                         renderer.draw(list.flushed_top_vertices());
                     }
                     renderer.restore_game_state(&game_context_state);
                     PREVIEW_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 } else {
                     renderer.release_backbuffer();
-                    crate::skin_inspect::report_capture(false);
                 }
                 HOOK_US.fetch_add(hook_start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 STAT_FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -616,9 +607,8 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                     let model = MODEL_US.swap(0, Ordering::Relaxed) / n;
                     let preview = PREVIEW_US.swap(0, Ordering::Relaxed) / n;
                     let profile = yandere_core::state::profile_summary();
-                    let (inspect_avg, inspect_max) = crate::skin_inspect::take_profile();
                     crate::trace(&format!(
-                        "timing: fps={fps:.1} frames={n} hook={hook}us refresh={refresh}us esp={esp}us menu={menu}us model={model}us preview={preview}us inspect_dx11={inspect_avg}us inspect_max={inspect_max}us | {profile}"
+                        "timing: fps={fps:.1} frames={n} hook={hook}us refresh={refresh}us esp={esp}us menu={menu}us model={model}us preview={preview}us | {profile}"
                     ));
                 }
             }

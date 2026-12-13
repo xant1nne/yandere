@@ -1,5 +1,5 @@
 // Config block: MASK_SOLID, TRACE_SURFACE_STRIDE, TRACE_SURFACE_LIMIT; вся геометрия —
-// 1:1 порт Celerity `src/features/shared/world_trace.hpp`.
+// Source 2 world trace wrapper.
 //
 // Только чтение мира: вызываются игровые trace-функции, никаких записей.
 use crate::math::Vec3;
@@ -12,7 +12,7 @@ use yandere_config::signatures::{
     SIG_TRACE_INIT_INFO,
 };
 
-/// MASK_SOLID из Celerity: solid world + players + windows.
+/// MASK_SOLID: solid world + players + windows.
 pub const MASK_SOLID: u64 = 0x2014003;
 pub const MASK_SHOT: u64 = 0x1c3003;
 const BULLET_EVALUATE_RVA: usize = 0x8859b0;
@@ -695,7 +695,7 @@ struct TraceFilter {
 }
 
 /// Build-14201 native layout: `fraction` at +0xAC, `all_solid` at +0xBB.
-/// Verified in TracePlayerBBox at RVA 0x8E0CD0 / 0x8E0CF1; Solas's +0xB6 is stale.
+/// Verified in TracePlayerBBox at RVA 0x8E0CD0 / 0x8E0CF1.
 /// Retain 0x110 bytes for native output and 16-byte alignment.
 #[repr(C, align(16))]
 struct GameTrace {

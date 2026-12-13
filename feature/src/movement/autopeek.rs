@@ -156,7 +156,7 @@ pub fn on_create_move(cmd: UserCmd, state: &GameState, confirmed_rage_shot: bool
         reset();
         return false;
     };
-    let velocity = pawn.abs_velocity().unwrap_or(Vec3::default());
+    let velocity = pawn.velocity().unwrap_or(Vec3::default());
     let shots = read_shots_fired(pawn.address).unwrap_or(0);
     let wasd = physical_wasd_held();
 

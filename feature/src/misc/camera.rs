@@ -345,7 +345,7 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
             *snapshot = model;
         }
     }
-    // Solas `CameraHold::BeforeViewSetup` (camera_hold.cpp:248-282):
+    // engine `CameraHold::BeforeViewSetup` (camera_hold.cpp:248-282):
     // In first-person, temporarily align `pawn->m_angEyeAngles` with the mouse view
     // so `OverrideView` renders the camera from mouse angles while the model keeps AA angles.
     let mut saved_eye: Option<(usize, QAngle)> = None;

@@ -99,7 +99,7 @@ pub const SIG_PANORAMA_RUN_SCRIPT: &str =
 /// локальном client.dll: одно совпадение.
 pub const SIG_GET_BONE_POSITION_BY_NAME: &str =
     "40 53 48 83 EC ? 48 8B 89 ? ? ? ? 48 8B DA 48 8B 01 FF 50 ? 48 8B C8";
-/// client.dll: trace API (Celerity `world_trace.hpp`). Все пять паттернов
+/// client.dll: trace API (Overlay/input layout:). Все пять паттернов
 /// проверены tools/sigscan на установленном client.dll — по одному совпадению.
 pub const SIG_TRACE_INIT_DATA: &str =
     "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8D 79 ? 33 F6 C7 47";
@@ -197,7 +197,7 @@ pub const SIG_SUBTICK_ALLOC_SITE: &str =
     "48 8B 0F E8 ? ? ? ? 48 8B D0 48 8B CF E8 ? ? ? ? 48 8B D0 48 8B 0B 8B 42 10";
 pub const SIG_REPEATED_PUSH: &str =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 48 8B FA 48 8B 49 10 48 85 C9";
-/// Build 14201: legacy Celerity label ApplyEconCustomization is OnDataChanged.
+/// Build 14201: legacy standard label ApplyEconCustomization is OnDataChanged.
 pub const SIG_ECON_DATA_CHANGED: &str =
     "48 89 5C 24 08 57 48 83 EC 20 8B FA 48 8B D9 E8 ? ? ? ? 48 8B CB E8 ? ? ? ? 48 85 C0 74";
 /// Native rebuild path, shared by C_EconEntity and HUD model global refresh.
@@ -217,10 +217,10 @@ pub const SIG_CREATE_BASE_TYPE_CACHE: &str = "40 57 48 83 EC 20 4C 8B 49 18 44 8
 pub const SIG_CREATE_ECON_ITEM: &str = "48 83 EC 28 B9 48 00 00 00 E8 ? ? ? ? 48 85";
 pub const SIG_FIND_SO_CACHE: &str = "48 89 5C 24 08 57 48 83 EC 30 4C 8B 52 08 48 8B";
 pub const SIG_GET_CLIENT_SYSTEM: &str = "48 8D 05 ? ? ? ? C3 CC CC CC CC CC CC CC CC 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B FA 48 8B F1 45 84 C0";
-pub const SIG_GET_ECON_ITEM_SYSTEM: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 9F 0A B8";
-pub const SIG_GET_ITEM_SCHEMA: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 AF DD B8";
+pub const SIG_GET_ECON_ITEM_SYSTEM: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 AF 09 B8";
+pub const SIG_GET_ITEM_SCHEMA: &str = "48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 30 B9 10 00 00 00 48 89 7C 24 20 E8 ? ? ? ? 33 FF 48 8B D8 48 85 C0 74 4F 48 8D 05 BF DC B8";
 pub const SIG_GET_ATTR_DEF_INTERFACE: &str = "85 D2 78 17 3B 91 50 01 00 00 7D 0F 48 8B 81 58";
-pub const SIG_SET_DYNAMIC_ATTR_VALUE: &str = "48 89 6C 24 20 57 41 56 41 57 48 81 EC A0 00 00 00 48 8B FA C7 44 24 20 00 00 00 00 4D 8B F8 4C 8D 0D ? ? ? ? 48 8B E9 ? ? ? ? 6D 21 01";
+pub const SIG_SET_DYNAMIC_ATTR_VALUE: &str = "48 89 6C 24 20 57 41 56 41 57 48 81 EC A0 00 00 00 48 8B FA C7 44 24 20 00 00 00 00 4D 8B F8 4C 8D 0D ? ? ? ? 48 8B E9 ? ? ? ? 6C 21 01";
 pub const SIG_EQUIP_ITEM_IN_LOADOUT: &str = "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 70";
 pub const SIG_GET_ITEM_IN_LOADOUT: &str = "40 55 48 83 EC 30 49 63 E8 ? ? ? ? 87 94 01";
 /// Build 14201 (`patterns/patterns.hpp:126`): DrawScopeOverlay.
@@ -237,7 +237,7 @@ pub const SIG_RS_GET_RESOURCE_VIEW: &str =
     "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 48 89 4C 24 ? 55 41 54 41 55 41 56 41 57 48 8D 6C 24 ? 48 81 EC ? ? ? ? 33 ? 4D 0F BE F8 89 7D 50 45 0F B6 E1 4C 8B 2D";
 
 /// engine2.dll, build 14201, UNIQUE (verified offline 2026-12-05, count=1):
-/// Solas `NetworkGameClientWrapper` (RVA 0x62EE0, .rdata vtable slot RVA 0x5D09F8)
+/// NetworkGameClientWrapper (RVA 0x62EE0, .rdata vtable slot RVA 0x5D09F8)
 /// and `ClientSidePrediction` (RVA 0x642A0).
 pub const SIG_NETWORK_GAME_CLIENT_WRAPPER: &str =
     "40 53 48 83 EC ? 48 8B D9 48 8B 0D ? ? ? ? 48 8B 01 FF 50";

@@ -1,5 +1,5 @@
 // Config: build 14201; include/engine/{cbaseusercmdpb,cinbuttonstatepb,cmsgqangle}.h.
-// SerializeMoveCrc RVA 0x1234090 disassembly: (ArenaStringPtr*, const string*, arena*).
+// Copy overload RVA 0x1234180: (ArenaStringPtr*, const MSVC string*, arena*).
 // The helper COPIES its source. A borrowed MSVC string avoids a temporary native allocation.
 use super::{
     read_command, read_command_ptr, set_bits, UserCmd, BASE_BITS_BUTTON_PB, BASE_BITS_VIEW_ANGLES,
@@ -23,6 +23,7 @@ type AssignFn = unsafe extern "system" fn(usize, *const BorrowedString, usize);
 static ASSIGN: OnceLock<AssignFn> = OnceLock::new();
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct BorrowedString {
     data: *const u8,
     padding: usize,
@@ -62,31 +63,41 @@ pub fn initialize() -> bool {
     true
 }
 
+#[inline]
+fn write_varint(bytes: &mut [u8], pos: &mut usize, mut value: u64) {
+    while value >= 0x80 {
+        bytes[*pos] = (value as u8) | 0x80;
+        *pos += 1;
+        value >>= 7;
+    }
+    bytes[*pos] = value as u8;
+    *pos += 1;
+}
+
+/// Encodes `CBaseUserCmdPB::move_crc` matching CS2's native serializer :
+/// - field 3 (`0x1a`, CInButtonStatePB): varint tags `0x08`, `0x10`, `0x18` for all 3 button words
+/// - field 4 (`0x22`, len `0x0f`, CMsgQAngle): fixed32 tags `0x0d`, `0x15`, `0x1d` for all 3 angles
 fn encode(buttons: [u64; 3], angles: [f32; 3]) -> Option<([u8; PAYLOAD_CAPACITY], usize)> {
     if angles.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut bytes = [0u8; PAYLOAD_CAPACITY];
-    let mut count = 0;
-    let button_size = buttons.iter().filter(|&&v| v != 0).count() * 9;
-    if button_size != 0 {
-        bytes[..2].copy_from_slice(&[0x1a, button_size as u8]);
-        count = 2;
-        for (i, value) in buttons.iter().enumerate().filter(|(_, v)| **v != 0) {
-            bytes[count] = [0x09, 0x11, 0x19][i];
-            bytes[count + 1..count + 9].copy_from_slice(&value.to_le_bytes());
-            count += 9;
-        }
+    bytes[0] = 0x1a;
+    let mut count = 2usize;
+    for (tag, value) in [0x08u8, 0x10, 0x18].into_iter().zip(buttons) {
+        bytes[count] = tag;
+        count += 1;
+        write_varint(&mut bytes, &mut count, value);
     }
-    let angle_size = angles.iter().filter(|&&v| v != 0.0).count() * 5;
-    if angle_size != 0 {
-        bytes[count..count + 2].copy_from_slice(&[0x22, angle_size as u8]);
-        count += 2;
-        for (i, value) in angles.iter().enumerate().filter(|(_, v)| **v != 0.0) {
-            bytes[count] = [0x0d, 0x15, 0x1d][i];
-            bytes[count + 1..count + 5].copy_from_slice(&value.to_le_bytes());
-            count += 5;
-        }
+    bytes[1] = (count - 2) as u8;
+
+    bytes[count] = 0x22;
+    bytes[count + 1] = 0x0f;
+    count += 2;
+    for (tag, value) in [0x0du8, 0x15, 0x1d].into_iter().zip(angles) {
+        bytes[count] = tag;
+        bytes[count + 1..count + 5].copy_from_slice(&value.to_le_bytes());
+        count += 5;
     }
     Some((bytes, count))
 }
@@ -239,13 +250,100 @@ pub fn finalize(cmd: UserCmd) -> bool {
         };
         assign(base + BASE_MOVE_CRC, &borrowed, arena);
         read_command::<u32>(base + BASE_HAS_BITS).is_some_and(|bits| bits & 1 != 0)
-            && read_command::<usize>(base + BASE_MOVE_CRC).is_some_and(|ptr| ptr & !3usize != 0)
+            && stored_payload(cmd)
+                .is_some_and(|(stored, size)| size == length && stored[..size] == payload[..length])
     }
+}
+
+// Decode the ArenaStringPtr assigned by the verified native copy overload.
+// This is the move-CRC input string, not the complete outgoing usercmd packet.
+fn stored_payload(cmd: UserCmd) -> Option<([u8; PAYLOAD_CAPACITY], usize)> {
+    unsafe {
+        let tagged = read_command::<usize>(cmd.base().checked_add(BASE_MOVE_CRC)?)?;
+        let string = tagged & !3usize;
+        if !memory::is_plausible_ptr(string) {
+            return None;
+        }
+        let header = memory::read::<BorrowedString>(string)?;
+        let (length, capacity) = (header.length, header.capacity);
+        if length > PAYLOAD_CAPACITY || capacity < 15 || length > capacity {
+            return None;
+        }
+        let data = if capacity < 16 {
+            string
+        } else {
+            header.data as usize
+        };
+        if !memory::is_plausible_ptr(data) {
+            return None;
+        }
+        let mut bytes = [0u8; PAYLOAD_CAPACITY];
+        for (i, byte) in bytes[..length].iter_mut().enumerate() {
+            *byte = read_command::<u8>(data.checked_add(i)?)?;
+        }
+        Some((bytes, length))
+    }
+}
+
+pub(super) fn stored_state(cmd: UserCmd) -> Option<(usize, u64)> {
+    let (bytes, length) = stored_payload(cmd)?;
+    let hash = bytes[..length]
+        .iter()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ *byte as u64).wrapping_mul(0x100000001b3)
+        });
+    Some((length, hash))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stored_crc_reads_inline_and_heap_strings_and_rejects_invalid_lengths() {
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        let (bytes, length) = encode([2, 0, 0], [0.0; 3]).unwrap();
+        let mut heap = BorrowedString {
+            data: bytes.as_ptr(),
+            padding: 0,
+            length,
+            capacity: 63,
+        };
+        unsafe {
+            memory::write(address + yandere_config::offsets::CMD_BASE_CMD, b);
+            memory::write(
+                b + BASE_MOVE_CRC,
+                (&mut heap as *mut BorrowedString as usize) | 3,
+            );
+        }
+        let cmd = unsafe { UserCmd::from_raw(address).unwrap() };
+        assert_eq!(stored_payload(cmd), Some((bytes, length)));
+        let old = stored_state(cmd).unwrap();
+        heap.length = PAYLOAD_CAPACITY + 1;
+        assert!(stored_state(cmd).is_none());
+        heap.length = length;
+        assert_eq!(stored_state(cmd), Some(old));
+        let mut inline = [0u64; 4];
+        let string = inline.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(string, [1u8, 2, 3]);
+            memory::write(
+                string + std::mem::offset_of!(BorrowedString, length),
+                3usize,
+            );
+            memory::write(
+                string + std::mem::offset_of!(BorrowedString, capacity),
+                15usize,
+            );
+            memory::write(b + BASE_MOVE_CRC, string | 2);
+        }
+        let (stored, size) = stored_payload(cmd).unwrap();
+        assert_eq!(size, 3);
+        assert_eq!(&stored[..size], &[1, 2, 3]);
+        assert_ne!(stored_state(cmd), Some(old));
+    }
     #[test]
     fn missing_optional_messages_are_created_once_with_parent_arena_and_live_values() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
@@ -322,20 +420,25 @@ mod tests {
         }
     }
     #[test]
-    fn crc_wire_payload_has_fixed64_buttons_and_float_angles() {
+    fn crc_wire_payload_has_varint_buttons_and_float_angles() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let (bytes, length) = encode([1, 0, 4], [0.0, 90.0, -0.0]).unwrap();
-        let mut expected = vec![0x1a, 18, 0x09];
-        expected.extend_from_slice(&1u64.to_le_bytes());
-        expected.push(0x19);
-        expected.extend_from_slice(&4u64.to_le_bytes());
-        expected.extend_from_slice(&[0x22, 5, 0x15]);
-        expected.extend_from_slice(&90f32.to_le_bytes());
+        let (bytes, length) = encode([10, 0, 0], [0.0, 90.0, -0.0]).unwrap();
+        let mut expected = vec![0x1a, 6, 0x08, 10, 0x10, 0, 0x18, 0, 0x22, 15, 0x0d];
+        expected.extend_from_slice(&0.0f32.to_le_bytes());
+        expected.push(0x15);
+        expected.extend_from_slice(&90.0f32.to_le_bytes());
+        expected.push(0x1d);
+        expected.extend_from_slice(&(-0.0f32).to_le_bytes());
+        assert_eq!(length, 25);
         assert_eq!(&bytes[..length], expected);
-        assert_eq!(encode([0; 3], [0.0; 3]).unwrap().1, 0);
-        assert_eq!(encode([u64::MAX; 3], [1.0; 3]).unwrap().1, 46);
+        // 520 = 0x208 -> 2-byte varint [0x88, 0x04] => total 26 bytes (matches live engine crc_before)
+        let (b520, l520) = encode([520, 0, 0], [1.0, 2.0, 0.0]).unwrap();
+        assert_eq!(l520, 26);
+        assert_eq!(&b520[..5], &[0x1a, 7, 0x08, 0x88, 0x04]);
+        assert_eq!(encode([0; 3], [0.0; 3]).unwrap().1, 25);
+        assert_eq!(encode([u64::MAX; 3], [1.0; 3]).unwrap().1, 52);
         assert!(encode([0; 3], [f32::NAN, 0.0, 0.0]).is_none());
         assert!(encode([0; 3], [f32::INFINITY, 0.0, 0.0]).is_none());
     }

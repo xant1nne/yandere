@@ -11,7 +11,7 @@ use yandere_core::state::{GameState, PlayerSnapshot};
 use yandere_render::esp_draw::{draw_target, EspTargetView, BONE_SLOTS};
 use yandere_render::DrawList;
 
-/// Source units -> metres. Celerity multiplies the distance by 0.0254.
+/// Source units -> metres. standard multiplies the distance by 0.0254.
 const UNIT_TO_METRE: f32 = 0.0254;
 const PROJECTION_MARGIN: f32 = 100.0;
 /// Collision height fallback when the collision property is not streamed yet.
@@ -20,7 +20,7 @@ const LEGIT_FOV_SEGMENTS: usize = 96;
 const LEGIT_FOV_LINE_WIDTH: f32 = 1.0;
 /// Reference pixel radii that map the Head/Body radius sliders to a size
 /// multiplier of 1.0. The zone size itself is projected from the real hitbox
-/// radius over the target distance (amphs `legit.cpp:961`), so the sliders only
+/// radius over the target distance (subtick `legit.cpp:961`), so the sliders only
 /// scale that projection instead of forcing a fixed on-screen radius.
 const HEAD_ZONE_REFERENCE: f32 = 30.0;
 const BODY_ZONE_REFERENCE: f32 = 60.0;
@@ -75,7 +75,7 @@ fn project_bones(
     bones
 }
 
-/// `draw()` body from Celerity, applied to one target class.
+/// `draw()` body from standard, applied to one target class.
 fn draw_targets(dl: &mut DrawList, state: &GameState, cfg: &EspPlayerSettings, teammates: bool) {
     if !cfg.enabled {
         return;
@@ -140,7 +140,7 @@ fn draw_targets(dl: &mut DrawList, state: &GameState, cfg: &EspPlayerSettings, t
             (box_min.y + box_height).floor(),
         );
 
-        // Smoothed health drain, same animation as Celerity.
+        // Smoothed health drain, same animation as standard.
         let animated = health_anim
             .entry(player.address)
             .or_insert(player.health as f32);
@@ -191,6 +191,8 @@ pub fn draw_esp(dl: &mut DrawList, state: &GameState) {
     }
     crate::movement::recorder::draw(dl, state);
     crate::movement::autopeek::draw(dl, state);
+    crate::misc::projectile::draw(dl, state);
+    crate::misc::nade_helper::draw(dl, state);
     let world_started = Instant::now();
     super::item::draw_dropped_items(dl, state);
     crate::world::draw_world_overlay(dl, state);

@@ -2,6 +2,7 @@
 // Native sweeps use the verified TraceShape Ray kind-2 box layout.
 use parking_lot::Mutex;
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicU64, Ordering};
 use yandere_core::math::{QAngle, Vec3};
 
 use yandere_core::mutation::MutationGuard;
@@ -11,12 +12,13 @@ use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELE
 
 const RAD_TO_DEG: f32 = 180.0 / PI;
 const DEG_TO_RAD: f32 = PI / 180.0;
-const SCAN_STEP: f32 = 1.0;
+const SCAN_STEP: f32 = 4.0;
 const MAX_SURFACE_NORMAL_Z: f32 = 0.7;
 
 const GROUND_TRACE_LENGTH: f32 = 2048.0;
 const GROUND_OFFSET: f32 = 8.0;
-const RETRY_OFFSET: f32 = 32.0;
+const FORECAST_TICKS: usize = 3;
+const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const TRACE_MASK: u64 = 0x1c3003;
 
 const SLIP_MIN_Z: f32 = -8.293333;
@@ -35,6 +37,118 @@ const NOTIFY_SURF_TICKS: i32 = 2;
 const MOVETYPE_NOCLIP: u8 = 7;
 const MOVETYPE_OBSERVER: u8 = 8;
 const MOVETYPE_LADDER: u8 = 9;
+
+#[inline]
+fn blocked_move_type(move_type: Option<u8>) -> bool {
+    matches!(
+        move_type,
+        Some(MOVETYPE_LADDER) | Some(MOVETYPE_NOCLIP) | Some(MOVETYPE_OBSERVER)
+    )
+}
+
+#[inline]
+fn finite_vec3(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SurfaceHit {
+    point: Vec3,
+    normal: Vec3,
+    distance: f32,
+}
+
+/// Keep geometry policy independent from the native trace ABI. A contact is a
+/// surfable wall only when its normal is finite, mostly horizontal and the
+/// sweep actually hit something. The caller can feed this from a real trace or
+/// from an offline fixture.
+fn classify_surface_hit(
+    origin: Vec3,
+    point: Vec3,
+    normal: Vec3,
+    fraction: f32,
+    all_solid: bool,
+) -> Option<SurfaceHit> {
+    if all_solid
+        || !finite_vec3(origin)
+        || !finite_vec3(point)
+        || !finite_vec3(normal)
+        || !fraction.is_finite()
+        || !(0.0..1.0).contains(&fraction)
+        || normal.x.hypot(normal.y) < 0.1
+        || normal.z.abs() >= MAX_SURFACE_NORMAL_Z
+    {
+        return None;
+    }
+    let distance = point.sub(origin).length();
+    distance.is_finite().then_some(SurfaceHit {
+        point,
+        normal,
+        distance,
+    })
+}
+
+fn choose_surface_hit(hits: &[SurfaceHit]) -> Option<SurfaceHit> {
+    hits.iter().copied().min_by(|a, b| {
+        a.distance.total_cmp(&b.distance).then_with(|| {
+            b.normal
+                .x
+                .hypot(b.normal.y)
+                .total_cmp(&a.normal.x.hypot(a.normal.y))
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ForecastPoint {
+    origin: Vec3,
+    velocity: Vec3,
+    plane_distance: f32,
+}
+
+/// Bounded, deterministic kinematic forecast used by the geometry tests. It
+/// deliberately models only gravity and a fixed contact plane; acceleration,
+/// clipping and command encoding belong to later layers.
+fn forecast_contact(
+    origin: Vec3,
+    velocity: Vec3,
+    gravity: f32,
+    normal: Vec3,
+    plane_point: Vec3,
+    dt: f32,
+    ticks: usize,
+    tolerance: f32,
+) -> Option<ForecastPoint> {
+    if ticks == 0
+        || !finite_vec3(origin)
+        || !finite_vec3(velocity)
+        || !finite_vec3(normal)
+        || !finite_vec3(plane_point)
+        || !gravity.is_finite()
+        || !dt.is_finite()
+        || dt <= 0.0
+        || !tolerance.is_finite()
+        || tolerance < 0.0
+    {
+        return None;
+    }
+    let unit = normal.normalized();
+    if unit.length_sqr() < 0.99 {
+        return None;
+    }
+    let t = dt * ticks as f32;
+    let predicted = origin
+        .add(velocity.scale(t))
+        .add(Vec3::new(0.0, 0.0, -0.5 * gravity * t * t));
+    let predicted_velocity = velocity.add(Vec3::new(0.0, 0.0, -gravity * t));
+    let plane_distance = predicted.sub(plane_point).dot(unit).abs();
+    (plane_distance <= tolerance && finite_vec3(predicted) && finite_vec3(predicted_velocity))
+        .then_some(ForecastPoint {
+            origin: predicted,
+            velocity: predicted_velocity,
+            plane_distance,
+        })
+}
 
 #[derive(Clone, Copy, Debug)]
 struct SurfaceCandidate {
@@ -98,6 +212,14 @@ static STATE: Mutex<PixelSurfState> = Mutex::new(PixelSurfState {
     },
 });
 
+/// Live pixelsurf counters so a surf test is measurable: how many bound ticks
+/// ran, how many found a wall, how many wrote angles, and how many were refused.
+static PS_TICKS: AtomicU64 = AtomicU64::new(0);
+static PS_FOUND: AtomicU64 = AtomicU64::new(0);
+static PS_WRITES: AtomicU64 = AtomicU64::new(0);
+static PS_FAILS: AtomicU64 = AtomicU64::new(0);
+static PS_SILENT: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
 pub fn normalize_angle(mut angle: f32) -> f32 {
     while angle > 180.0 {
@@ -124,6 +246,17 @@ pub fn reset_detection() {
 
 pub fn active_this_tick() -> bool {
     STATE.lock().active_this_tick
+}
+
+pub(super) fn diagnostics() -> String {
+    format!(
+        "pixel_surf=[ticks:{} found:{} wrote:{} fail:{} silent:{}]",
+        PS_TICKS.swap(0, Ordering::Relaxed),
+        PS_FOUND.swap(0, Ordering::Relaxed),
+        PS_WRITES.swap(0, Ordering::Relaxed),
+        PS_FAILS.swap(0, Ordering::Relaxed),
+        PS_SILENT.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// `pixel_surf_entry.hpp::pixel_hold` heading (steering half only; the W/A/S/D
@@ -193,7 +326,8 @@ fn scan_surfaces(
     turn_angle: f32,
     previous: Option<HoldLock>,
 ) -> SurfaceCandidate {
-    const DIRECTIONS: [Vec3; 4] = [
+    const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const DIRECTIONS: [Vec3; 8] = [
         Vec3 {
             x: 1.0,
             y: 0.0,
@@ -214,6 +348,26 @@ fn scan_surfaces(
             y: -1.0,
             z: 0.0,
         },
+        Vec3 {
+            x: DIAG,
+            y: DIAG,
+            z: 0.0,
+        },
+        Vec3 {
+            x: -DIAG,
+            y: DIAG,
+            z: 0.0,
+        },
+        Vec3 {
+            x: -DIAG,
+            y: -DIAG,
+            z: 0.0,
+        },
+        Vec3 {
+            x: DIAG,
+            y: -DIAG,
+            z: 0.0,
+        },
     ];
 
     let mut best = SurfaceCandidate::default();
@@ -222,33 +376,44 @@ fn scan_surfaces(
     };
     let (mins, maxs) = super::bhop::engine_hull_bounds(pawn_address, raw_bounds);
     let mask = super::bhop::pawn_interact_mask(pawn_address);
-    let mut best_normal = Vec3::new(0.0, 0.0, 0.0);
-    for direction in DIRECTIONS {
+    let mut nearest: Option<SurfaceHit> = None;
+    let mut probe_dir = |direction: Vec3| {
         let delta = Vec3::new(direction.x * SCAN_STEP, direction.y * SCAN_STEP, 0.0);
         let Some(hit) =
             trace::player_bbox_trace_with_mask(scan_origin, delta, mins, maxs, pawn_address, mask)
         else {
-            continue;
+            return;
         };
-        if hit.fraction >= 1.0 || hit.all_solid || hit.normal.z.abs() >= MAX_SURFACE_NORMAL_Z {
-            continue;
-        }
-
         let end_pos = scan_origin.add(delta.scale(hit.fraction));
-        let dx = end_pos.x - scan_origin.x;
-        let dy = end_pos.y - scan_origin.y;
-        let distance = (dx * dx + dy * dy).sqrt();
-        if distance >= best.distance {
-            continue;
+        if let Some(candidate) = classify_surface_hit(
+            scan_origin,
+            end_pos,
+            hit.normal,
+            hit.fraction,
+            hit.all_solid,
+        ) {
+            nearest = match nearest {
+                Some(current) => choose_surface_hit(&[current, candidate]),
+                None => Some(candidate),
+            };
         }
-
-        best_normal = hit.normal;
-        best.distance = distance;
-        best.found = true;
+    };
+    // Probe into the previously locked wall first so angled walls stay sticky.
+    if let Some(prev) = previous.filter(|p| p.valid) {
+        let len = prev.normal.x.hypot(prev.normal.y);
+        if len > 0.1 {
+            probe_dir(Vec3::new(-prev.normal.x / len, -prev.normal.y / len, 0.0));
+        }
     }
-    if !best.found {
+    for direction in DIRECTIONS {
+        probe_dir(direction);
+    }
+    let Some(nearest) = nearest else {
         return best;
-    }
+    };
+    let best_normal = nearest.normal;
+    best.distance = nearest.distance;
+    best.found = true;
     match hold_heading(
         best_normal,
         velocity,
@@ -279,6 +444,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
             return false;
         }
     }
+    PS_TICKS.fetch_add(1, Ordering::Relaxed);
 
     let Some(pawn) = (unsafe { Pawn::local() }) else {
         reset_detection();
@@ -286,31 +452,41 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     };
     let health = pawn.health().unwrap_or(0);
     let flags = pawn.flags().unwrap_or(0);
-    if health <= 0 || flags & FL_ONGROUND != 0 {
+    let grounded = super::bhop::pre_original_grounded().unwrap_or(flags & FL_ONGROUND != 0);
+    if health <= 0 || grounded {
         reset_detection();
         return false;
     }
-    if matches!(
-        pawn.move_type(),
-        Some(MOVETYPE_LADDER | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER)
-    ) {
+    if blocked_move_type(pawn.move_type()) {
         reset_detection();
         return false;
     }
 
     let Some(origin) = pawn.origin() else {
+        reset_detection();
         return false;
     };
-    let Some(velocity) = pawn.abs_velocity() else {
+    let Some(velocity) = pawn.velocity() else {
+        reset_detection();
         return false;
     };
+    if !finite_vec3(origin) || !finite_vec3(velocity) {
+        reset_detection();
+        return false;
+    }
     let Some(angles) = crate::misc::camera::real_view()
         .map(|(_, a)| a)
         .or_else(|| cmd.view_angles())
     else {
+        reset_detection();
         return false;
     };
+    if !angles.pitch.is_finite() || !angles.yaw.is_finite() || !angles.roll.is_finite() {
+        reset_detection();
+        return false;
+    }
     if !trace::available() {
+        reset_detection();
         return false;
     }
 
@@ -335,19 +511,47 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     );
 
     if !best.found {
+        // Multi-tick kinematic lookahead along the player's actual airborne arc so
+        // pixel surf locks onto an upcoming wall/ledge right before arrival.
+        let gravity = super::impls::strafe_physics(pawn).gravity;
+        for tick in 1..=FORECAST_TICKS {
+            let t = TICK_INTERVAL * tick as f32;
+            let predicted_origin = Vec3::new(
+                origin.x + velocity.x * t,
+                origin.y + velocity.y * t,
+                origin.z + velocity.z * t - 0.5 * gravity * t * t,
+            );
+            let predicted_vel = Vec3::new(velocity.x, velocity.y, velocity.z - gravity * t);
+            let candidate = scan_surfaces(
+                predicted_origin,
+                pawn.address,
+                current_yaw,
+                predicted_vel,
+                slipping,
+                turn_angle,
+                previous,
+            );
+            if candidate.found {
+                best = candidate;
+                break;
+            }
+        }
+    }
+
+    if !best.found {
         let ground_delta = Vec3::new(0.0, 0.0, -GROUND_TRACE_LENGTH);
         if let Some(ground_trace) =
             trace::trace_checked(origin, ground_delta, pawn.address, TRACE_MASK)
         {
             if ground_trace.fraction < 1.0 && !ground_trace.all_solid {
                 let ground_distance = GROUND_TRACE_LENGTH * ground_trace.fraction;
-                let offset_origin = Vec3::new(
-                    origin.x - RETRY_OFFSET,
-                    origin.y - RETRY_OFFSET,
-                    origin.z - RETRY_OFFSET,
+                let grounded_origin = Vec3::new(
+                    origin.x,
+                    origin.y,
+                    origin.z - ground_distance + GROUND_OFFSET,
                 );
                 best = scan_surfaces(
-                    offset_origin,
+                    grounded_origin,
                     pawn.address,
                     current_yaw,
                     velocity,
@@ -355,22 +559,6 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
                     turn_angle,
                     previous,
                 );
-                if !best.found {
-                    let grounded_origin = Vec3::new(
-                        origin.x,
-                        origin.y,
-                        origin.z - ground_distance + GROUND_OFFSET,
-                    );
-                    best = scan_surfaces(
-                        grounded_origin,
-                        pawn.address,
-                        current_yaw,
-                        velocity,
-                        slipping,
-                        turn_angle,
-                        previous,
-                    );
-                }
             }
         }
     }
@@ -408,10 +596,16 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     }
 
     let target_angles = QAngle::new(current_pitch, best.target_yaw, 0.0);
-    // Keep pixelsurf strictly silent on the camera so the crosshair never jerks.
-    let _ = silent;
-    crate::misc::camera::request_silent_view();
+    if silent {
+        crate::misc::camera::request_silent_view();
+        PS_SILENT.fetch_add(1, Ordering::Relaxed);
+    }
+    PS_FOUND.fetch_add(1, Ordering::Relaxed);
     if !cmd.write_base_view_angles_only(target_angles) {
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
+        let mut state = STATE.lock();
+        state.active_this_tick = false;
+        state.hold = HoldLock::default();
         return false;
     }
     cmd.clear_analog_movement_events();
@@ -429,7 +623,11 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         },
         true,
     );
+    // The base axes are the whole steer. Keep the Command pipeline: finalize from
+    // zeroing them or swapping in the native analog stream this tick.
+    cmd.mark_base_movement_owner();
 
+    PS_WRITES.fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -443,6 +641,111 @@ mod tests {
         assert!((normalize_angle(-190.0) - 170.0).abs() < 1e-4);
         assert!((normalize_angle(540.0) - 180.0).abs() < 1e-4);
         assert!((normalize_angle(0.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn blocked_move_types_are_alternatives_not_a_bitwise_mask() {
+        assert!(blocked_move_type(Some(MOVETYPE_LADDER)));
+        assert!(blocked_move_type(Some(MOVETYPE_NOCLIP)));
+        assert!(blocked_move_type(Some(MOVETYPE_OBSERVER)));
+        assert!(!blocked_move_type(Some(0)));
+        assert!(!blocked_move_type(Some(15)));
+        assert!(!blocked_move_type(None));
+    }
+
+    #[test]
+    fn finite_vec3_rejects_partial_nan_and_infinity() {
+        assert!(finite_vec3(Vec3::new(1.0, -2.0, 3.0)));
+        assert!(!finite_vec3(Vec3::new(f32::NAN, 0.0, 0.0)));
+        assert!(!finite_vec3(Vec3::new(0.0, f32::INFINITY, 0.0)));
+    }
+
+    #[test]
+    fn surface_policy_rejects_floor_solid_and_invalid_hits() {
+        let origin = Vec3::new(0.0, 0.0, 10.0);
+        assert!(classify_surface_hit(
+            origin,
+            Vec3::new(1.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            0.5,
+            false
+        )
+        .is_some());
+        assert!(classify_surface_hit(
+            origin,
+            Vec3::new(1.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            0.5,
+            false
+        )
+        .is_none());
+        assert!(classify_surface_hit(
+            origin,
+            Vec3::new(1.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            0.5,
+            true
+        )
+        .is_none());
+        assert!(classify_surface_hit(
+            origin,
+            Vec3::new(1.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            f32::NAN,
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn surface_choice_is_nearest_with_horizontal_tie_break() {
+        let near = classify_surface_hit(
+            Vec3::default(),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            0.5,
+            false,
+        )
+        .unwrap();
+        let far = classify_surface_hit(
+            Vec3::default(),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            0.5,
+            false,
+        )
+        .unwrap();
+        assert_eq!(choose_surface_hit(&[far, near]), Some(near));
+    }
+
+    #[test]
+    fn forecast_keeps_tangent_contact_and_rejects_a_large_gap() {
+        let contact = forecast_contact(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            800.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            1.0 / 64.0,
+            2,
+            0.01,
+        )
+        .expect("tangent contact");
+        assert!(contact.origin.y > 3.0);
+        assert!(contact.velocity.z < 0.0);
+        assert!(contact.plane_distance <= 0.01);
+
+        assert!(forecast_contact(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            800.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            1.0 / 64.0,
+            2,
+            0.01,
+        )
+        .is_none());
     }
 
     #[test]

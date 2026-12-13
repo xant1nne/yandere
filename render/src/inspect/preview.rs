@@ -483,22 +483,19 @@ impl EspPreviewState {
         let (screen_w, screen_h) = dl.size();
         let overlay = self.overlay_config();
 
-        // The preview must show the REAL ESP. That is only possible on the owned
-        // skinned model, whose bones are projected in Rust so the shared
-        // `esp_draw` code paints the exact in-game overlay. The Panorama panel
-        // cannot hand bones back, so its request is disposed (which also drops
-        // the per-frame GPU readback that was costing frames). The native
-        // composition-layer SRV path is scaffolded in `srv_capture` but shelved.
+        // Drive the native CS2 Panorama `MapPlayerPreviewPanel` with live bone-projected ESP.
+        // Fall back to the local skinned model only while Panorama is warming up or unavailable.
         crate::native_preview::set_request(
-            false,
-            (0.0, 0.0, 0.0, 0.0),
+            true,
+            (vx, vy, vw, vh),
             (screen_w, screen_h),
             self.native_config(state),
         );
+        let panorama_ready = crate::native_preview::available();
         set_model_request(
             ModelRequest {
                 show_esp: true,
-                active: true,
+                active: !panorama_ready && agent_model::available(),
                 rect: (vx, vy, vw, vh),
                 clock: self.clock,
                 enemy: self.enemy,
@@ -506,14 +503,14 @@ impl EspPreviewState {
             },
             overlay,
         );
-        if !agent_model::available() {
+        if !panorama_ready && !agent_model::available() {
             dl.rect_rounded(vx, vy, vw, vh, 4.0, [20, 20, 20, 255]);
-            let text = "Model assets unavailable";
+            let text = "Loading Panorama preview...";
             dl.text(
                 vx + (vw - dl.text_width(text, 0.85)) * 0.5,
                 vy + vh * 0.5 - 8.0,
                 text,
-                [220, 120, 110, 255],
+                [180, 185, 195, 255],
                 0.85,
             );
         }

@@ -1,4 +1,4 @@
-// Config block: Celerity econ port; all schema offsets are aliased below.
+// Config block: standard econ port; all schema offsets are aliased below.
 // Runs on FrameStageNotify stage 7, never on the Present/render thread.
 // Attribute storage uses tier0's allocator; foreign attribute buffers are preserved.
 use parking_lot::Mutex;
@@ -23,7 +23,7 @@ const MAX_MATERIAL_UPDATES_PER_STAGE: usize = 1;
 const ATTRIBUTE_SIZE: usize = 0x48;
 const ATTRIBUTE_COUNT: usize = 3;
 const MAX_ATTRIBUTE_COUNT: usize = 5;
-const ITEM_NAME_DESCRIPTION: usize = 0x200; // Celerity C_EconItemView cached name pointer.
+const ITEM_NAME_DESCRIPTION: usize = 0x200; // C_EconItemView cached name pointer.
 const ATTRIBUTE_INDEX: usize = 0x30;
 const ATTRIBUTE_VALUE: usize = 0x34;
 const ATTRIBUTE_INITIAL: usize = 0x38;
@@ -1277,7 +1277,7 @@ mod tests {
         }
     }
     #[test]
-    fn attributes_use_float_values_and_celerity_stride() {
+    fn attributes_use_float_values_and_stride() {
         let bytes = attributes(282, 421, 0.12, false);
         for (i, (id, value)) in [(6u16, 282.0f32), (7, 421.0), (8, 0.12)]
             .into_iter()

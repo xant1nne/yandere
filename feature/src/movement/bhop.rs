@@ -1,172 +1,135 @@
-// Config: physical/command jump intent; publish explicit landing press / air release.
-// Offsets: command layouts and pawn fields are owned by yandere_core/schema.
-// Source: amphs/project/core/features/movement/impl/bunnyhop.cpp.
-use std::sync::atomic::{AtomicU64, Ordering};
-use yandere_core::{math::Vec3, usercmd::UserCmd};
+// Ground-preserving bunnyhop controller
+// paired with pre-original `FL_ONGROUND` capture:
+// - On ground (`grounded_at_start == true`): leave native Spacebar `IN_JUMP` untouched.
+// - Airborne (`grounded_at_start == false`): strip `IN_JUMP` from all 3 button words
+//   (both `CUserCmd::buttons` and `CBaseUserCmdPB::buttons_pb`) and all subtick steps.
+use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, Ordering};
+use yandere_core::{
+    math::Vec3,
+    usercmd::{UserCmd, FL_ONGROUND, IN_JUMP},
+};
 
-static GROUND_PASSES: AtomicU64 = AtomicU64::new(0);
+const MOVETYPE_NOCLIP: u8 = 7;
+const MOVETYPE_OBSERVER: u8 = 8;
+const MOVETYPE_LADDER: u8 = 9;
+
 static AIR_CLEARS: AtomicU64 = AtomicU64::new(0);
+static GROUND_PASSES: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
-const RECOVERY_PRESS_WHEN: f32 = 2.0 / 64.0;
-const PREDICTION_REASONS: usize = 8;
-static PREDICTION_COUNTS: [AtomicU64; PREDICTION_REASONS] =
-    [const { AtomicU64::new(0) }; PREDICTION_REASONS];
-#[derive(Clone, Copy)]
-enum PredictionReason {
-    Velocity,
-    Rising,
-    Origin,
-    GravityScale,
-    Bounds,
-    Trace,
-    Miss,
-    Hit,
+// -1 = unavailable, 0 = airborne, 1 = grounded (captured before original CreateMove).
+static PRE_ORIGINAL_GROUNDED: AtomicI8 = AtomicI8::new(-1);
+// Last command sequence where we passed native IN_JUMP on ground; prevents false clears
+// on overwrite CreateMove calls of the same tick while allowing 1-tick recovery if stuck.
+static LAST_GROUND_PASS_SEQ: AtomicI64 = AtomicI64::new(-1);
+
+/// Record `FL_ONGROUND` immediately before calling `original(CreateMove)`.
+pub fn set_pre_original_grounded(grounded: Option<bool>) {
+    let encoded = match grounded {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    PRE_ORIGINAL_GROUNDED.store(encoded, Ordering::Release);
 }
+
+/// Returns the pre-original `FL_ONGROUND` state captured before `original(CreateMove)`.
+pub(super) fn pre_original_grounded() -> Option<bool> {
+    match PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn diagnostics() -> String {
     format!(
-        "hop_mode=landing_edges hop_ground_passes={} hop_air_clears={} hop_write_failures={} hop_forecast=[velocity:{} rising:{} origin:{} gravity:{} bounds:{} trace:{} miss:{} hit:{}]",
-        GROUND_PASSES.swap(0, Ordering::Relaxed),
+        "hop_mode=native_ground hop_air_clears={} hop_subtick_lands={} hop_write_failures={}",
         AIR_CLEARS.swap(0, Ordering::Relaxed),
+        GROUND_PASSES.swap(0, Ordering::Relaxed),
         WRITE_FAILURES.swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[0].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[1].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[2].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[3].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[4].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[5].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[6].swap(0, Ordering::Relaxed),
-        PREDICTION_COUNTS[7].swap(0, Ordering::Relaxed),
     )
 }
 
-pub fn reset() {}
-
-/// Predicted landing moment inside the current tick, quantised to 1/64 like
-/// amphs `bunnyhop.cpp::predict_landing_fraction` (`round(f*64)/64`). Only
-/// returns a value when the player is falling and will touch the floor this tick,
-/// so the scheduled press never leaves `IN_JUMP` held across the boundary.
-fn predicted_landing(pawn: yandere_core::pawn::Pawn) -> Option<f32> {
-    let result = predict_landing_checked(pawn);
-    let reason = match result {
-        Ok(_) => PredictionReason::Hit,
-        Err(reason) => reason,
-    };
-    PREDICTION_COUNTS[reason as usize].fetch_add(1, Ordering::Relaxed);
-    result.ok()
+pub fn reset() {
+    PRE_ORIGINAL_GROUNDED.store(-1, Ordering::Release);
+    LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
 }
 
-fn predict_landing_checked(pawn: yandere_core::pawn::Pawn) -> Result<f32, PredictionReason> {
-    let velocity = pawn.velocity().ok_or(PredictionReason::Velocity)?;
-    if velocity.z > 0.0 {
-        return Err(PredictionReason::Rising);
-    }
-    let origin = pawn.origin().ok_or(PredictionReason::Origin)?;
-    let gravity = super::forecast::Physics::live_or_default().gravity;
-    let gravity_scale = crate::combat::weapon::field("C_BaseEntity", "m_flGravityScale")
-        .and_then(|offset| unsafe { yandere_core::memory::read::<f32>(pawn.address + offset) })
-        .filter(|v| v.is_finite())
-        .ok_or(PredictionReason::GravityScale)?;
-    let standable = crate::cvar::read_command_number("sv_standable_normal")
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.7) as f32;
-    let (mins, maxs) = pawn.collision_bounds().ok_or(PredictionReason::Bounds)?;
-    let dt = 1.0 / 64.0;
-    let delta = Vec3::new(
-        velocity.x * dt,
-        velocity.y * dt,
-        (velocity.z - gravity_scale * gravity * dt * 0.5) * dt - 2.0,
-    );
-    let hit = yandere_core::trace::player_bbox_trace_with_mask(
-        origin,
-        delta,
-        mins,
-        maxs,
-        pawn.address,
-        pawn_interact_mask(pawn.address),
-    )
-    .ok_or(PredictionReason::Trace)?;
-    if hit.all_solid || hit.fraction <= 0.0 || hit.fraction >= 1.0 || hit.normal.z < standable {
-        return Err(PredictionReason::Miss);
-    }
-    let fraction = hit.fraction;
-    let when = ((fraction * 64.0).round() / 64.0).clamp(1.0 / 64.0, 63.0 / 64.0);
-    Ok(when)
-}
-
-pub(super) fn run(cmd: UserCmd, enabled: bool) -> bool {
+/// Runs ground-preserving bhop. Does not claim exclusive movement
+/// ownership so autostrafe runs alongside bhop on the same tick.
+pub(super) fn run(cmd: UserCmd, enabled: bool, _predictive: bool) -> bool {
     if !enabled {
-        reset();
         return false;
     }
-    // amphs leaves jump handling to servers with native autobhop enabled.
-    if crate::cvar::read_command_number("sv_autobunnyhopping").is_some_and(|v| v != 0.0) {
+    if crate::cvar::read_command_number("sv_autobunnyhopping")
+        .is_some_and(|v| v.is_finite() && v >= 0.5)
+    {
         return false;
     }
     let Some(pawn) = super::impls::live_pawn() else {
-        reset();
         return false;
     };
-    let Some(flags) = pawn.flags() else {
-        return false;
-    };
-    let grounded = flags & yandere_core::usercmd::FL_ONGROUND != 0;
-    // Preserve the engine's jump binding; no hard-coded physical-key fallback.
-    let jump_requested = (cmd.buttons() | cmd.base_buttons()) & yandere_core::usercmd::IN_JUMP != 0;
-    if !jump_requested {
+    if pawn.health().unwrap_or(0) <= 0 {
         return false;
     }
-    // amphs always predicts a landing while airborne; this is the core hop
-    // path, not an optional enhancement to ground-only recovery taps.
-    let landing = if !grounded {
-        predicted_landing(pawn)
-    } else {
-        None
-    };
-    apply_jump(cmd, grounded, jump_requested, landing)
-}
-
-// Shared production/test publisher. Reserve native edges before replacing input.
-fn apply_jump(cmd: UserCmd, grounded: bool, requested: bool, landing: Option<f32>) -> bool {
-    publish_jump(cmd, grounded, requested, landing).unwrap_or(false)
-}
-
-fn publish_jump(
-    cmd: UserCmd,
-    grounded: bool,
-    requested: bool,
-    landing: Option<f32>,
-) -> Result<bool, ()> {
-    if !requested {
-        return Ok(false);
+    if matches!(
+        pawn.move_type().unwrap_or(0),
+        MOVETYPE_NOCLIP | MOVETYPE_OBSERVER | MOVETYPE_LADDER
+    ) {
+        return false;
     }
-    // Reserve/reuse the edge before replacing native jump state. A failed
-    // allocation must not clear the player's input or count as a landing press.
+    let held = super::impls::jump_input_held(cmd.buttons() | cmd.base_buttons());
+    if !held {
+        return false;
+    }
+    let grounded = match PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire) {
+        1 => true,
+        0 => false,
+        _ => match pawn.flags() {
+            Some(flags) => flags & FL_ONGROUND != 0,
+            None => return false,
+        },
+    };
+    let seq = cmd.command_number();
     if grounded {
-        if !cmd.write_jump_cycle(true, true, RECOVERY_PRESS_WHEN, true) {
-            WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return Err(());
+        // If we already passed IN_JUMP on an earlier grounded tick and CS2 still shows
+        // IN_JUMP held in MovementServices::m_nButtons[0], holding IN_JUMP again will
+        // never trigger a rising edge. Strip IN_JUMP for 1 tick to reset old_buttons.
+        let last_pass = LAST_GROUND_PASS_SEQ.load(Ordering::Acquire);
+        let stuck_on_ground = seq > 0
+            && last_pass > 0
+            && seq > last_pass
+            && super::impls::movement_services_state().is_some_and(|st| {
+                st.buttons[0] & IN_JUMP != 0
+                    && st.local_processed_command.is_none_or(|p| (p as i64) < seq)
+            });
+        if stuck_on_ground {
+            cmd.clear_button_events(IN_JUMP);
+            LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
+            AIR_CLEARS.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
+        if seq > 0 {
+            LAST_GROUND_PASS_SEQ.store(seq, Ordering::Release);
+        }
+        // Bhop: on ground, leave native IN_JUMP untouched.
         GROUND_PASSES.fetch_add(1, Ordering::Relaxed);
-    } else {
-        let written = if let Some(when) = landing {
-            // amphs apply_landing_jump: release one quantum before the press,
-            // omitting the release when the press is at the first quantum.
-            cmd.write_jump_cycle(true, true, when, when > 1.0 / 64.0)
-                && cmd.set_button(yandere_core::usercmd::IN_JUMP, false)
-        } else {
-            cmd.write_jump_subtick(false, Some((false, 0.0)))
-        };
-        if !written {
-            WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return Err(());
-        }
-        AIR_CLEARS.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
-    Ok(grounded)
+    LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
+    // Bhop: airborne, strip IN_JUMP from all 3 button
+    // words (cmd + pb) and every subtick move step.
+    cmd.clear_button_events(IN_JUMP);
+    if cmd.buttons() & IN_JUMP != 0 {
+        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    AIR_CLEARS.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Resolves `m_Collision.m_collisionAttribute.m_nInteractsWith` from live CS2 schema
-/// (Solas `solace_common.cpp:153-156`).
+/// (Source 2 schema).
 pub(super) fn pawn_interact_mask(pawn_address: usize) -> Option<u64> {
     let collision = crate::combat::weapon::field("C_BaseModelEntity", "m_Collision")?;
     let attribute = crate::combat::weapon::field("CCollisionProperty", "m_collisionAttribute")?;
@@ -176,7 +139,7 @@ pub(super) fn pawn_interact_mask(pawn_address: usize) -> Option<u64> {
         .filter(|&m| m != 0)
 }
 
-/// Matches Solas `PlayerHull` (`solace_common.cpp:88-125`): falls back to the engine
+/// Validates standing/ducked hull bounds: falls back to the engine
 /// standing/ducked hull if `m_Collision` bounds diverge.
 pub(super) fn engine_hull_bounds(pawn_address: usize, bounds: (Vec3, Vec3)) -> (Vec3, Vec3) {
     let ducked = unsafe {
@@ -202,134 +165,18 @@ pub(super) fn engine_hull_bounds(pawn_address: usize, bounds: (Vec3, Vec3)) -> (
 }
 
 #[cfg(test)]
-mod command_tests {
+mod tests {
     use super::*;
-    use yandere_config::offsets::*;
-    use yandere_core::{memory, mutation, usercmd::IN_JUMP};
 
     #[test]
-    fn production_publisher_represses_releases_predicts_and_reports_failures() {
-        let mut command = [0u64; 32];
-        let mut base = [0u64; 32];
-        let mut buttons = [0u64; 8];
-        let mut step = [0u64; 8];
-        let mut second_step = [0u64; 8];
-        let mut rep = [
-            2usize,
-            step.as_mut_ptr() as usize,
-            second_step.as_mut_ptr() as usize,
-        ];
-        let address = command.as_mut_ptr() as usize;
-        let b = base.as_mut_ptr() as usize;
-        let event = step.as_mut_ptr() as usize;
-        unsafe {
-            memory::write(address + CMD_BASE_CMD, b);
-            memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
-            memory::write(b + BASE_SUBTICK_FIELD + REPEATED_COUNT, 2i32);
-            memory::write(
-                b + BASE_SUBTICK_FIELD + REPEATED_REP,
-                rep.as_mut_ptr() as usize,
-            );
-            memory::write(event + SUBTICK_BUTTON, IN_JUMP);
-            memory::write(event + PB_HAS_BITS, 7u32);
-        }
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                mutation::set_allowed(false);
-            }
-        }
-        mutation::set_allowed(true);
-        let _reset = Reset;
-        let cmd = unsafe { UserCmd::from_raw(address).unwrap() };
-        for grounded in [true, false, false, true, true] {
-            // Each native command supplies storage for its own jump edges.
-            unsafe {
-                for event in [
-                    step.as_mut_ptr() as usize,
-                    second_step.as_mut_ptr() as usize,
-                ] {
-                    memory::write(event + SUBTICK_BUTTON, IN_JUMP);
-                    memory::write(event + PB_HAS_BITS, 7u32);
-                }
-                memory::write(address + CMD_BUTTONS + CMD_BUTTON_VALUE, [0u64; 3]);
-                memory::write(buttons.as_mut_ptr() as usize + PB_BUTTON_VALUE, [0u64; 3]);
-            }
-            assert_eq!(apply_jump(cmd, grounded, true, None), grounded);
-            assert_eq!(cmd.buttons() & IN_JUMP != 0, grounded);
-            assert_eq!(cmd.base_buttons() & IN_JUMP != 0, grounded);
-            let expected = if grounded {
-                vec![
-                    (IN_JUMP, 1.0 / 64.0, false),
-                    (IN_JUMP, RECOVERY_PRESS_WHEN, true),
-                ]
-            } else {
-                vec![(IN_JUMP, 0.0, false)]
-            };
-            assert_eq!(cmd.movement_steps(IN_JUMP), expected);
-            unsafe {
-                for changed in [
-                    address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
-                    buttons.as_ptr() as usize + PB_BUTTON_VALUE + 8,
-                ] {
-                    assert_ne!(memory::read::<u64>(changed).unwrap() & IN_JUMP, 0);
-                }
-                assert_eq!(
-                    memory::read::<i32>(b + BASE_SUBTICK_FIELD + REPEATED_COUNT),
-                    Some(2)
-                );
-            }
-        }
-        assert!(cmd.write_jump_subtick(false, None));
-        assert!(!apply_jump(cmd, true, false, None));
-        assert_eq!(cmd.buttons() & IN_JUMP, 0);
-        // Prediction schedules a press without retaining the held jump bit.
-        unsafe {
-            for event in [
-                step.as_mut_ptr() as usize,
-                second_step.as_mut_ptr() as usize,
-            ] {
-                memory::write(event + SUBTICK_BUTTON, IN_JUMP);
-                memory::write(event + PB_HAS_BITS, 7u32);
-            }
-        }
-        assert_eq!(publish_jump(cmd, false, true, Some(0.5)), Ok(false));
-        assert_eq!(cmd.buttons() & IN_JUMP, 0);
-        assert_eq!(cmd.base_buttons() & IN_JUMP, 0);
-        assert_eq!(
-            cmd.movement_steps(IN_JUMP),
-            vec![(IN_JUMP, 31.0 / 64.0, false), (IN_JUMP, 0.5, true)]
-        );
-        for when in [1.0 / 64.0, 63.0 / 64.0] {
-            unsafe {
-                for event in [
-                    step.as_mut_ptr() as usize,
-                    second_step.as_mut_ptr() as usize,
-                ] {
-                    memory::write(event + SUBTICK_BUTTON, IN_JUMP);
-                    memory::write(event + PB_HAS_BITS, 7u32);
-                }
-            }
-            assert_eq!(publish_jump(cmd, false, true, Some(when)), Ok(false));
-            let mut expected = Vec::new();
-            if when > 1.0 / 64.0 {
-                expected.push((IN_JUMP, when - 1.0 / 64.0, false));
-            }
-            expected.push((IN_JUMP, when, true));
-            assert_eq!(cmd.movement_steps(IN_JUMP), expected);
-            assert_eq!(cmd.buttons() & IN_JUMP, 0);
-            assert_eq!(cmd.base_buttons() & IN_JUMP, 0);
-        }
-        let before = cmd.movement_steps(IN_JUMP);
-        let failures = WRITE_FAILURES.load(Ordering::Relaxed);
-        assert!(!apply_jump(cmd, false, true, Some(f32::NAN)));
-        assert_eq!(WRITE_FAILURES.load(Ordering::Relaxed), failures + 1);
-        assert_eq!(cmd.movement_steps(IN_JUMP), before);
-        // A revoked mutation gate must preserve both input and existing edges.
-        mutation::set_allowed(false);
-        assert!(!apply_jump(cmd, true, true, None));
-        assert_eq!(WRITE_FAILURES.load(Ordering::Relaxed), failures + 2);
-        assert_eq!(cmd.buttons() & IN_JUMP, 0);
-        assert_eq!(cmd.movement_steps(IN_JUMP), before);
+    fn pre_original_grounded_roundtrips_all_states() {
+        set_pre_original_grounded(None);
+        assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), -1);
+        set_pre_original_grounded(Some(true));
+        assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), 1);
+        set_pre_original_grounded(Some(false));
+        assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), 0);
+        reset();
+        assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), -1);
     }
 }

@@ -1,4 +1,4 @@
-// Config block: офсеты из C:\Users\dmitr\Downloads\output (cs2-dumper, build 14201, 2026-11-24).
+// Config block: офсеты из local schema dump (cs2-dumper, build 14201, 2026-11-24).
 // Единственный не-schema офсет — MODEL_STATE_BONE_ARRAY (IDA, client.dll).
 
 /// Адрес client.dll получаем через GetModuleHandleA в рантайме.
@@ -17,7 +17,7 @@ pub const DW_VIEW_MATRIX: usize = 0x25643D0;
 pub const DW_VIEW_ANGLES: usize = 0x2574BE8;
 pub const DW_CSGO_INPUT: usize = 0x2574560;
 // i_csgo_input: in_thirdperson 0x229, movement fields 0x258..0x26C, view_angles 0x2D0
-// (Celerity i_csgo_input.hpp).
+// (Source 2 layout).
 pub const CSGO_INPUT_IN_THIRDPERSON: usize = 0x229;
 /// ConCommand_thirdperson RVA 0xB5E930: pitch/yaw/distance at +0x230..0x238.
 pub const CSGO_INPUT_CAMERA_OFFSET: usize = 0x230;
@@ -27,7 +27,7 @@ pub const CSGO_INPUT_MOUSE_DELTA_X: usize = 0x264;
 pub const CSGO_INPUT_VIEW_ANGLES: usize = 0x2D0;
 /// SDK persistent mouse view; independent of the active command buffer.
 pub const CSGO_INPUT_LIVE_VIEW_ANGLES: usize = 0x688;
-// CViewSetup (Celerity c_view_setup.hpp): world/viewmodel fov, origin, angles,
+// CViewSetup (Source 2 layout): world/viewmodel fov, origin, angles,
 // explicit-aspect flag.
 pub const VIEW_SETUP_WORLD_FOV: usize = 0x498;
 pub const VIEW_SETUP_VIEWMODEL_FOV: usize = 0x49C;
@@ -35,7 +35,7 @@ pub const VIEW_SETUP_ORIGIN: usize = 0x4A0;
 pub const VIEW_SETUP_VIEW_ANGLE: usize = 0x4B8;
 pub const VIEW_SETUP_ASPECT_RATIO: usize = 0x4D4;
 pub const VIEW_SETUP_FLAGS: usize = 0x551;
-/// CViewSetup::m_view_flags explicit-aspect bit (Celerity aspect_ratio).
+/// CViewSetup::m_view_flags explicit-aspect bit (Source 2 layout).
 pub const VIEW_FLAG_EXPLICIT_ASPECT: u8 = 1 << 1;
 pub const DW_GLOBAL_VARS: usize = 0x222AAD0;
 /// `pGameTraceManager` (cs2-sdk build 14201, `offsets/offsets.hpp`).
@@ -183,7 +183,7 @@ pub const CMD_BASE_CMD: usize = 0x40;
 pub const CMD_COMMAND_NUMBER: usize = 0x08;
 /// CUserCmd::m_nCommandType (client.dll). CS2 reads it as
 /// `cmp dword ptr [cmd+0x94], 2` at CreateMove RVA 0xB606B1 and only advances the
-/// command sequence on the non-overwrite path; `amphs input::is_subtick_overwrite`
+/// command sequence on the non-overwrite path; Command system:
 /// mirrors the same `== 2` test.
 pub const CMD_COMMAND_TYPE: usize = 0x94;
 /// CUserCmd::nButtons (CInButtonState) — vtable в +0x0.
