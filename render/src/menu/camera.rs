@@ -98,6 +98,42 @@ pub(super) fn draw(
         if vm.aspect_enabled {
             ui.slider_f32(dl, "Aspect ratio", &mut vm.aspect_value, 1.0, 2.5, 2, "", s);
         }
+        ui.separator(dl, s);
+        ui.heading(dl, "Local cosmetics", s);
+        ui.checkbox(dl, "China hat", &mut vm.china_hat, s);
+        if vm.china_hat {
+            ui.checkbox(dl, "Rainbow##hat", &mut vm.china_hat_rainbow, s);
+            if !vm.china_hat_rainbow {
+                ui.color_picker(dl, "Hat color", &mut vm.china_hat_color, s);
+            }
+            ui.slider_f32(
+                dl,
+                "Hat radius",
+                &mut vm.china_hat_radius,
+                10.0,
+                30.0,
+                1,
+                " u",
+                s,
+            );
+        }
+        ui.checkbox(dl, "Angel wings", &mut vm.angel_wings, s);
+        if vm.angel_wings {
+            ui.checkbox(dl, "Rainbow##wings", &mut vm.angel_wings_rainbow, s);
+            if !vm.angel_wings_rainbow {
+                ui.color_picker(dl, "Wings color", &mut vm.angel_wings_color, s);
+            }
+            ui.slider_f32(
+                dl,
+                "Wings scale",
+                &mut vm.angel_wings_scale,
+                0.6,
+                1.8,
+                2,
+                "x",
+                s,
+            );
+        }
     });
     let chams = &mut visual.chams;
     ui.child(dl, x + col + GAP, y, col, h, true, s, |ui, dl| {

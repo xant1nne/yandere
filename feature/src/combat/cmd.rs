@@ -267,9 +267,8 @@ pub fn on_create_move_with_movement(
         if crate::movement::autopeek::on_create_move(cmd, state, false) {
             quantized_strafe.cancel();
         }
-        if !exclusive_movement {
-            super::antiaim::apply_with_tick(cmd, state, before);
-        }
+        // Anti-aim controls are hidden from the menu; never apply stale AA flags from old profiles.
+        let _ = (exclusive_movement, before);
         publish_strafe(quantized_strafe, cmd, state, initial);
         return;
     }
@@ -285,8 +284,6 @@ pub fn on_create_move_with_movement(
     if crate::movement::autopeek::on_create_move(cmd, state, rage_fired) {
         quantized_strafe.cancel();
     }
-    if !rage_fired && !exclusive_movement {
-        super::antiaim::apply_with_tick(cmd, state, before);
-    }
+    let _ = (rage_fired, exclusive_movement, before);
     publish_strafe(quantized_strafe, cmd, state, initial);
 }

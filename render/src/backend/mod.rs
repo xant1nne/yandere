@@ -1,4 +1,5 @@
 // Rendering backend (D3D11, draw list, fonts, shaders, postprocess, Present hooks).
+pub mod deep_snow;
 pub mod draw;
 pub mod dx11;
 pub mod font;

@@ -99,6 +99,7 @@ impl Dx11 {
         crate::trace("dx11: new got device");
         let context = device.GetImmediateContext().ok()?;
         crate::trace("dx11: new got context");
+        crate::deep_snow::install_hook(&context);
         let context1 = context.cast::<ID3D11DeviceContext1>().ok()?;
         let device1 = device.cast::<ID3D11Device1>().ok()?;
         let mut overlay_state = None;

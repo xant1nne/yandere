@@ -237,6 +237,7 @@ impl Mat4 {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct Primitive {
     index_offset: u32,

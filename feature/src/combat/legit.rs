@@ -14,7 +14,7 @@ const DEFAULT_COMMAND_DT: f32 = 1.0 / 64.0;
 const MAX_TRIGGER_DELAY_MS: i32 = 1000;
 const MAX_HUMANIZED_ACCEL: f32 = 0.5;
 const MAX_COMMAND_GAP: Duration = Duration::from_millis(100);
-const MOUSE_ACK_TIMEOUT: Duration = Duration::from_millis(32);
+const MOUSE_ACK_TIMEOUT: Duration = Duration::from_millis(10);
 const MOUSE_VIEW_EPSILON: f32 = 0.0001;
 const HISTORY_EYE_MAX_DISTANCE: f32 = 16.0;
 const MAX_TRIGGER_TARGETS: usize = 64;
@@ -157,6 +157,7 @@ static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
 });
 pub fn reset() {
     *RUNTIME.lock() = Runtime::default();
+    super::silent::reset_subpixel();
 }
 pub fn active(group: &LegitGroup) -> bool {
     group.aimbot || group.triggerbot || group.give_me_your_seed || group.rcs || group.standalone_rcs
@@ -193,12 +194,15 @@ fn recoil_step(
     ]
 }
 fn aim_step(error: [f32; 2], smooth: i32, dt: f32) -> [f32; 2] {
-    let smooth = smooth.clamp(0, 100) as f32 / 100.0;
+    let smooth_f = smooth.clamp(0, 100) as f32;
     let dt = dt.clamp(0.001, 1.0 / 32.0);
-    let gain = 1.0 - (-dt / (0.06 + 0.71 * smooth * smooth)).exp();
+    // Responsive exponential smoothing: smooth=0 is fast (~41%/tick), smooth=8 is crisp legit (~22%/tick),
+    // smooth=40+ is slow & soft, bounded to 180 deg/s so it never snaps unnaturally.
+    let rate = 34.0 / (1.0 + smooth_f * 0.14);
+    let gain = 1.0 - (-dt * rate).exp();
     let step = error.map(|e| e * gain);
     let length = step[0].hypot(step[1]);
-    let limit = (180.0 - 120.0 * smooth) * dt;
+    let limit = 180.0 * dt;
     let scale = if length > limit { limit / length } else { 1.0 };
     step.map(|e| e * scale)
 }
@@ -378,24 +382,38 @@ pub fn run(cmd: UserCmd, state: &GameState, strafe: &mut crate::movement::Quanti
     if !replay {
         runtime.last_step = step;
     }
-    let awaiting_mouse = runtime.awaiting_mouse(view, now);
-    if !replay && !awaiting_mouse && step[0].abs() + step[1].abs() > 0.0001 {
-        let Some((dx, dy)) = super::silent::apply_delta(step[0], step[1]) else {
-            runtime.trigger.ready(0, now, Duration::ZERO);
-            super::report(super::Reason::WriteFailed);
-            return;
-        };
-        if dx != 0 || dy != 0 {
-            runtime.mouse_view = Some(view);
-            runtime.mouse_sent = Some(now);
+    let mut effective_view = view;
+    if !replay && step[0].abs() + step[1].abs() > 0.0001 {
+        if group.direct_aim {
+            let next_view = QAngle::new(
+                (view.pitch + step[0]).clamp(-89.0, 89.0),
+                view.yaw + step[1],
+                0.0,
+            )
+            .normalized();
+            if crate::misc::camera::write_real_view(next_view) && cmd.set_view_angles(next_view) {
+                effective_view = next_view;
+            } else {
+                runtime.trigger.ready(0, now, Duration::ZERO);
+                super::report(super::Reason::WriteFailed);
+                return;
+            }
+        } else if !runtime.awaiting_mouse(view, now) {
+            let Some((dx, dy)) = super::silent::apply_delta(step[0], step[1]) else {
+                runtime.trigger.ready(0, now, Duration::ZERO);
+                super::report(super::Reason::WriteFailed);
+                return;
+            };
+            if dx != 0 || dy != 0 {
+                runtime.mouse_view = Some(view);
+                runtime.mouse_sent = Some(now);
+            }
         }
-        // Trigger below evaluates this command's existing view, before the
-        // synthetic mouse correction arrives; it never fires at a future pose.
     }
     run_trigger(
         cmd,
         &snapshot,
-        view,
+        effective_view,
         recoil.map(|(_, _, p)| p),
         &group,
         &mut runtime.trigger,
@@ -479,6 +497,48 @@ fn trigger_candidate<'a>(
         nearest = Some((player, capsules, capsule));
     }
     let Some((player, capsules, capsule)) = nearest else {
+        if direct {
+            // Source 2's own TraceShape already confirmed a direct crosshair hit on this enemy.
+            // If reconstructed capsules missed slightly (e.g. crouched/moving model), accept
+            // the confirmed hit as long as any body hitbox is enabled or the hit point is near head height.
+            if let Some(target_player) = snapshot.players.iter().find(|p| {
+                p.address == hit.hit_entity
+                    && super::target::is_enemy(p, snapshot.local_address, ffa)
+            }) {
+                let dist = (hit.fraction * weapon.ballistics.range).max(1.0);
+                let hit_pt = eye.add(direction.scale(dist));
+                let rel_z = hit_pt.z - target_player.origin.z;
+                let any_body = group.hitboxes[1]
+                    || group.hitboxes[2]
+                    || group.hitboxes[3]
+                    || group.hitboxes[4];
+                let hit_head = rel_z >= 52.0;
+                let allowed = if hit_head {
+                    group.hitboxes[0] || any_body
+                } else {
+                    any_body || !group.hitboxes.iter().any(|&h| h)
+                };
+                if allowed {
+                    let hit_group = if hit_head {
+                        super::math::HitGroup::Head
+                    } else {
+                        super::math::HitGroup::Chest
+                    };
+                    let damage = weapon.ballistics.damage(
+                        dist,
+                        hit_group,
+                        target_player.armor as f32,
+                        target_player.helmet,
+                    )?;
+                    return Some(TriggerCandidate {
+                        player: target_player,
+                        capsules: Vec::new(),
+                        damage,
+                        penetrated: false,
+                    });
+                }
+            }
+        }
         if geometry_found {
             TriggerStage::CapsuleMiss.record();
         } else {
@@ -536,12 +596,8 @@ fn run_trigger(
         return;
     }
     TriggerStage::Checked.record();
-    let Some(ballistic) = punch.and_then(|p| super::weapon::ballistic_view(view, p)) else {
-        TriggerStage::WeaponWait.record();
-        clock.ready(0, now, Duration::ZERO);
-        super::report(super::Reason::AccuracyUnknown);
-        return;
-    };
+    let punch_angles = punch.unwrap_or_default();
+    let ballistic = super::weapon::ballistic_view(view, punch_angles).unwrap_or(view);
     let needs_accuracy = group.give_me_your_seed || group.trigger_hitchance > 0;
     let Some(weapon) = super::weapon::Weapon::read_for_scan(cmd.client_tick(), needs_accuracy)
     else {
@@ -617,7 +673,7 @@ fn run_trigger(
         super::report(super::Reason::LowDamage);
         return;
     }
-    if !group.give_me_your_seed && group.trigger_hitchance > 0 {
+    if !group.give_me_your_seed && group.trigger_hitchance > 0 && !candidate.capsules.is_empty() {
         let chance = super::math::entity_hitchance(
             ballistic,
             |sample| weapon.offset(sample),

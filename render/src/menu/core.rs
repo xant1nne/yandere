@@ -1,10 +1,11 @@
+#![allow(dead_code)]
 // Config block: 1:1 визуальный порт C++ меню (core, ragebot, legitbot, player+ESP preview, world, skins, misc, config).
 use super::config_io::{
     Completion as ConfigCompletion, Request as ConfigRequest, Task as ConfigTask,
 };
 use crate::draw::{Color, DrawList};
 use crate::preview::EspPreviewState;
-use crate::ui::{Style, Ui, ITEM_SPACING_X, POPUP_W, WIDGET_ROUNDING};
+use crate::ui::{Style, Ui, POPUP_W};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use yandere_config::constants::DEFAULT_PROFILE;
@@ -1719,6 +1720,7 @@ impl Menu {
                     }
                 }
                 ui.slider_i32(dl, "Smooth##legit", &mut group.smooth, 0, 100, "", s);
+                ui.checkbox(dl, "Direct aim##legit", &mut group.direct_aim, s);
                 if group.aim_type != 1 {
                     ui.multicombo(
                         dl,
@@ -2462,11 +2464,40 @@ impl Menu {
                             );
                             ui.color_picker(dl, "Tracer color", &mut tr.tracer_color, s);
                         }
+                        ui.checkbox(dl, "Bullet impacts", &mut tr.bullet_impacts, s);
+                        if tr.bullet_impacts {
+                            ui.combo(
+                                dl,
+                                "Impact style",
+                                &mut tr.bullet_impact_type,
+                                &["Sparks", "3D Box", "3D Cross"],
+                                s,
+                            );
+                            ui.slider_f32(
+                                dl,
+                                "Impact time",
+                                &mut tr.bullet_impact_lifetime,
+                                0.5,
+                                8.0,
+                                1,
+                                "s",
+                                s,
+                            );
+                            ui.color_picker(dl, "Impact color", &mut tr.bullet_impact_color, s);
+                        }
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Hit marker", &mut tr.hit_marker, s);
                         if tr.hit_marker {
+                            ui.combo(
+                                dl,
+                                "Marker mode",
+                                &mut tr.hit_marker_type,
+                                &["Screen", "World 3D", "Both"],
+                                s,
+                            );
                             ui.color_picker(dl, "Hit color", &mut tr.hit_color, s);
                         }
+                        ui.checkbox(dl, "Fortnite damage", &mut tr.fortnite_damage, s);
                         ui.checkbox(dl, "Hit effect", &mut tr.hit_effect, s);
                         let audio = &mut settings.misc.audio;
                         ui.checkbox(dl, "Hit sound", &mut audio.hit_sound, s);
@@ -2482,6 +2513,26 @@ impl Menu {
                                 dl,
                                 "Volume##hit",
                                 &mut audio.hit_sound_volume,
+                                0.0,
+                                100.0,
+                                0,
+                                "%",
+                                s,
+                            );
+                        }
+                        ui.checkbox(dl, "Death sound", &mut audio.death_sound, s);
+                        if audio.death_sound {
+                            ui.combo(
+                                dl,
+                                "Sound##death",
+                                &mut audio.death_sound_type,
+                                &["Metallic", "Skeet", "Bell", "Bubble", "Custom"],
+                                s,
+                            );
+                            ui.slider_f32(
+                                dl,
+                                "Volume##death",
+                                &mut audio.death_sound_volume,
                                 0.0,
                                 100.0,
                                 0,

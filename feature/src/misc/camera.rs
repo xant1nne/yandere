@@ -120,6 +120,33 @@ pub fn real_view() -> Option<(usize, QAngle)> {
     native_mouse_view()
 }
 
+/// Writes validated local view angles directly into `CCSGOInput::m_vecViewAngles`
+/// (and syncs the cached mouse view) for smooth 64Hz direct legit aim.
+pub fn write_real_view(angles: QAngle) -> bool {
+    if !yandere_core::mutation::is_allowed() || modules::build_supported() != Some(true) {
+        return false;
+    }
+    if ![angles.pitch, angles.yaw, angles.roll]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return false;
+    }
+    let Some(input) = modules::csgo_input() else {
+        return false;
+    };
+    let clamped = QAngle::new(angles.pitch.clamp(-89.0, 89.0), angles.yaw, 0.0).normalized();
+    let Some(address) = input.checked_add(yandere_config::offsets::CSGO_INPUT_LIVE_VIEW_ANGLES)
+    else {
+        return false;
+    };
+    let ok = unsafe { memory::write(address, [clamped.pitch, clamped.yaw, 0.0f32]) };
+    if ok {
+        MOUSE_VIEW.lock().capture(input, clamped);
+    }
+    ok
+}
+
 /// Capture mouse input independently of the feature-modified command frame.
 pub fn capture_input_view() {
     if PRESERVE_REQUESTED.load(Ordering::Acquire) {

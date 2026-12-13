@@ -7,7 +7,9 @@ pub mod model;
 pub mod widgets;
 
 // Backwards-compatible crate-root re-exports.
-pub use backend::{draw, dx11, font, hooks, pixel_font, postprocess, shaders, srv_capture};
+pub use backend::{
+    deep_snow, draw, dx11, font, hooks, pixel_font, postprocess, shaders, srv_capture,
+};
 pub use draw::{Color, DrawList};
 pub(crate) use hooks::trace;
 pub use hooks::{set_frame_callback, set_overlay, set_trace};

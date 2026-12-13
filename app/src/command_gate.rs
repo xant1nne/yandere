@@ -73,6 +73,7 @@ pub(crate) struct CommandPhase {
     before: (usize, i32),
     claimed: bool,
 }
+#[allow(dead_code)]
 impl CommandPhase {
     pub(crate) fn new(before: (usize, i32)) -> Self {
         Self {

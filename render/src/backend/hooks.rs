@@ -516,7 +516,36 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                 let settings = state.settings();
                 let pp_cfg = settings.postprocess;
                 let pp_active = pp_cfg.enabled || pp_cfg.motion_blur;
+                let snow_on = settings.visual.ambience.deep_snow;
+                let snow_color = settings.visual.ambience.deep_snow_color;
+                let snow_sparkle = settings.visual.ambience.deep_snow_sparkle;
+                let snow_dist = settings.visual.ambience.deep_snow_distance;
+                let night_factor = if pp_cfg.enabled {
+                    pp_cfg.nightmode
+                } else {
+                    0.0
+                };
                 drop(settings);
+
+                {
+                    let snap = state.snapshot();
+                    let eye = [
+                        snap.local_origin.x,
+                        snap.local_origin.y,
+                        snap.local_origin.z + 64.0,
+                    ];
+                    crate::deep_snow::sync_frame(
+                        snow_on && snap.valid,
+                        renderer.width,
+                        renderer.height,
+                        snap.view_matrix,
+                        eye,
+                        snow_color,
+                        snow_sparkle,
+                        snow_dist,
+                        night_factor,
+                    );
+                }
 
                 let needs_dx11 = preview_rect.is_some()
                     || model_request.active
@@ -659,6 +688,7 @@ pub unsafe fn install() -> Result<(), String> {
 
 pub unsafe fn shutdown() {
     STOPPING.store(true, Ordering::Release);
+    crate::deep_snow::shutdown();
     if let Some(hook) = PRESENT_HOOK.lock().take() {
         hook.restore();
     }

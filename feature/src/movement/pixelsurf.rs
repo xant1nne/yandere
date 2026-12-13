@@ -99,6 +99,7 @@ fn choose_surface_hit(hits: &[SurfaceHit]) -> Option<SurfaceHit> {
     })
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ForecastPoint {
     origin: Vec3,

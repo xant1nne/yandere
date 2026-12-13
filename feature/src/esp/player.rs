@@ -181,6 +181,7 @@ fn draw_targets(dl: &mut DrawList, state: &GameState, cfg: &EspPlayerSettings, t
 pub fn draw_esp(dl: &mut DrawList, state: &GameState) {
     let started = Instant::now();
     draw_legit_fov(dl, state);
+    draw_local_cosmetics(dl, state);
     crate::misc::bullet_tracers::draw(dl, state);
     crate::misc::surface_crosshair::draw_all(dl, state);
     if let Some(esp) = state.try_settings().map(|s| s.esp.clone()) {
@@ -202,6 +203,83 @@ pub fn draw_esp(dl: &mut DrawList, state: &GameState) {
     );
     PROF_TOTAL_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     PROF_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+static COSMETIC_CLOCK: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+fn draw_local_cosmetics(dl: &mut DrawList, state: &GameState) {
+    let Some(settings) = state.try_settings() else {
+        return;
+    };
+    let vm = &settings.visual.viewmodel;
+    let hat_on = vm.china_hat;
+    let wings_on = vm.angel_wings;
+    if !hat_on && !wings_on {
+        return;
+    }
+    let hat_color = vm.china_hat_color;
+    let hat_rainbow = vm.china_hat_rainbow;
+    let hat_radius = vm.china_hat_radius;
+    let wings_color = vm.angel_wings_color;
+    let wings_rainbow = vm.angel_wings_rainbow;
+    let wings_scale = vm.angel_wings_scale;
+    drop(settings);
+
+    let Some(snapshot) = state.try_snapshot() else {
+        return;
+    };
+    if !snapshot.valid || !snapshot.local_alive || snapshot.local_address == 0 {
+        return;
+    }
+    let (matrix, viewport) = (snapshot.view_matrix, (snapshot.screen_w, snapshot.screen_h));
+    let local_addr = snapshot.local_address;
+    let origin = snapshot.local_origin;
+    drop(snapshot);
+
+    let (head_pos, spine_pos) = unsafe {
+        if let Some(bones) = BoneArray::from_pawn(local_addr) {
+            let pos = bones.read_positions::<8>();
+            let head = pos[6].unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 64.0));
+            let spine = pos[4].unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 46.0));
+            (head, spine)
+        } else {
+            (
+                Vec3::new(origin.x, origin.y, origin.z + 64.0),
+                Vec3::new(origin.x, origin.y, origin.z + 46.0),
+            )
+        }
+    };
+
+    let time_sec = COSMETIC_CLOCK.elapsed().as_secs_f32();
+    if wings_on {
+        // Derive horizontal facing from view_matrix row 3 (camera forward) or eye angles.
+        let yaw_deg = crate::misc::camera::real_view()
+            .map(|(_, ang)| ang.yaw)
+            .unwrap_or_else(|| matrix[13].atan2(matrix[12]).to_degrees());
+        yandere_render::tracers::draw_angel_wings(
+            dl,
+            &matrix,
+            viewport,
+            spine_pos,
+            yaw_deg,
+            wings_scale,
+            wings_color,
+            wings_rainbow,
+            time_sec,
+        );
+    }
+    if hat_on {
+        yandere_render::tracers::draw_china_hat(
+            dl,
+            &matrix,
+            viewport,
+            head_pos,
+            hat_radius,
+            hat_color,
+            hat_rainbow,
+            time_sec,
+        );
+    }
 }
 
 fn draw_legit_fov(dl: &mut DrawList, state: &GameState) {

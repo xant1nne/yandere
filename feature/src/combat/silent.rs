@@ -1,7 +1,29 @@
 // Config: visible angular correction uses synthetic relative mouse pixels.
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 use yandere_core::math::{angle_diff, QAngle};
 const MAX_MOUSE_DELTA: f64 = 2048.0;
 const MIN_AXIS_SCALE: f64 = 1e-6;
+const SUBPIXEL_RESET_GAP: Duration = Duration::from_millis(120);
+
+struct SubpixelState {
+    rem_x: f32,
+    rem_y: f32,
+    last: Option<Instant>,
+}
+
+static SUBPIXEL: Mutex<SubpixelState> = Mutex::new(SubpixelState {
+    rem_x: 0.0,
+    rem_y: 0.0,
+    last: None,
+});
+
+pub fn reset_subpixel() {
+    let mut st = SUBPIXEL.lock();
+    st.rem_x = 0.0;
+    st.rem_y = 0.0;
+    st.last = None;
+}
 
 fn pixels(
     current: QAngle,
@@ -73,7 +95,35 @@ pub fn apply_delta(pitch_delta: f32, yaw_delta: f32) -> Option<(i32, i32)> {
         yaw,
         pitch,
     )?;
-    yandere_core::input::try_send_mouse_delta(dx, dy)
+    let now = Instant::now();
+    let (send_x, send_y) = {
+        let mut st = SUBPIXEL.lock();
+        if st
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) > SUBPIXEL_RESET_GAP)
+        {
+            st.rem_x = 0.0;
+            st.rem_y = 0.0;
+        }
+        if dx != 0.0 && st.rem_x != 0.0 && dx.signum() != st.rem_x.signum() {
+            st.rem_x = 0.0;
+        }
+        if dy != 0.0 && st.rem_y != 0.0 && dy.signum() != st.rem_y.signum() {
+            st.rem_y = 0.0;
+        }
+        let total_x = dx + st.rem_x;
+        let total_y = dy + st.rem_y;
+        let ix = total_x.trunc();
+        let iy = total_y.trunc();
+        st.rem_x = (total_x - ix).clamp(-0.99, 0.99);
+        st.rem_y = (total_y - iy).clamp(-0.99, 0.99);
+        st.last = Some(now);
+        (ix, iy)
+    };
+    if send_x == 0.0 && send_y == 0.0 {
+        return Some((0, 0));
+    }
+    yandere_core::input::try_send_mouse_delta(send_x, send_y)
 }
 
 #[cfg(test)]

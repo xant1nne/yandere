@@ -2132,7 +2132,9 @@ pub fn on_create_move_with_tick(
     let _ = super::bhop::run(cmd, bhop_on, extra.prediction_bhop);
     let _ = run_mini_jump(cmd, extra.mini_jump);
     let _ = run_edge_jump(cmd, edgejump_on);
-    let _ = super::jumpbug::run(cmd, jumpbug_on);
+    let jumpbug_ready = jumpbug_on
+        && (extra.jumpbug_bind.key != 0 || jump_input_held(cmd.buttons() | cmd.base_buttons()));
+    let _ = super::jumpbug::run(cmd, jumpbug_ready);
 
     yandere_core::state::set_movement_activity(bhop_on || autostrafe_cfg, edge_guide, surf_guide);
     false

@@ -244,14 +244,18 @@ unsafe fn reveal(event: usize) {
     };
     let vote_on = settings.misc.vote_revealer;
     let hit_on = settings.misc.hit_log;
-    let hit_sound = settings.misc.audio.hit_sound;
-    let combat_logs = hit_on || settings.misc.miss_log || hit_sound;
-    let tracers_on = settings.visual.tracers.bullet_tracers;
+    let miss_on = settings.misc.miss_log;
+    let audio = settings.misc.audio.clone();
+    let tr = &settings.visual.tracers;
+    let hit_visuals = tr.hit_marker || tr.hit_effect || tr.fortnite_damage;
+    let combat_logs = hit_on || miss_on || audio.hit_sound || audio.death_sound || hit_visuals;
+    let tracers_on = tr.bullet_tracers;
+    let impacts_on = tr.bullet_impacts || tracers_on;
     let trigger_observer = settings.combat.legit.enabled;
     drop(settings);
     match name.as_str() {
         "weapon_fire" | "player_hurt" | "bullet_impact"
-            if combat_logs || tracers_on || (trigger_observer && name == "weapon_fire") =>
+            if combat_logs || impacts_on || (trigger_observer && name == "weapon_fire") =>
         {
             if memory::read_ptr(table + CONTROLLER_SLOT * 8) != Some(base + GET_CONTROLLER_RVA) {
                 return;
@@ -267,7 +271,7 @@ unsafe fn reveal(event: usize) {
             if name == "weapon_fire" {
                 if controller(event, &token(b"userid\0")) == local_controller {
                     crate::combat::legit::observe_local_fire();
-                    if combat_logs {
+                    if hit_on || miss_on {
                         super::event_feed::observe_fire(local_pawn.address);
                     }
                     if tracers_on {
@@ -277,7 +281,7 @@ unsafe fn reveal(event: usize) {
                         );
                     }
                 }
-            } else if name == "bullet_impact" && tracers_on {
+            } else if name == "bullet_impact" && impacts_on {
                 if controller(event, &token(b"userid\0")) != local_controller
                     || memory::read_ptr(table + FLOAT_SLOT * 8) != Some(base + GET_FLOAT_RVA)
                 {
@@ -303,15 +307,44 @@ unsafe fn reveal(event: usize) {
                 if victim == 0 || victim == local_controller {
                     return;
                 }
-                if hit_sound {
-                    #[link(name = "winmm")]
-                    extern "system" {
-                        fn PlaySoundA(name: *const u8, module: usize, flags: u32) -> i32;
-                    }
-                    // SND_ALIAS (0x10000) | SND_ASYNC (0x1) | SND_NODEFAULT (0x2)
-                    let _ = PlaySoundA(b"SystemAsterisk\0".as_ptr(), 0, 0x0001_0003);
+                let hitgroup = get(event, &token(b"hitgroup\0"), -1);
+                let dmg_health = get(event, &token(b"dmg_health\0"), 0);
+                let dmg_armor = get(event, &token(b"dmg_armor\0"), 0);
+                let rem_health = get(event, &token(b"health\0"), -1);
+                let headshot = hitgroup == 1;
+                let killed = rem_health == 0;
+
+                if killed && audio.death_sound {
+                    super::hit_audio::play_hit(
+                        audio.death_sound_type,
+                        audio.death_sound_volume,
+                        &audio.custom_death_sound,
+                        headshot,
+                        true,
+                    );
+                } else if audio.hit_sound {
+                    super::hit_audio::play_hit(
+                        audio.hit_sound_type,
+                        audio.hit_sound_volume,
+                        &audio.custom_hit_sound,
+                        headshot,
+                        killed,
+                    );
                 }
-                if !(hit_on || state.try_settings().is_some_and(|s| s.misc.miss_log)) {
+
+                if hit_visuals {
+                    let world_pos = resolve_victim_hit_pos(victim, hitgroup);
+                    super::bullet_tracers::observe_hit(
+                        local_pawn.address,
+                        world_pos,
+                        dmg_health,
+                        dmg_armor > 0,
+                        headshot,
+                        killed,
+                    );
+                }
+
+                if !(hit_on || miss_on) {
                     return;
                 }
                 let target_name = Pawn::player_name(victim).unwrap_or_else(|| "target".into());
@@ -319,9 +352,9 @@ unsafe fn reveal(event: usize) {
                     local_pawn.address,
                     victim,
                     &target_name,
-                    get(event, &token(b"hitgroup\0"), -1),
-                    get(event, &token(b"dmg_health\0"), -1),
-                    get(event, &token(b"health\0"), -1),
+                    hitgroup,
+                    dmg_health,
+                    rem_health,
                     hit_on,
                 );
             }
@@ -343,4 +376,35 @@ unsafe fn reveal(event: usize) {
         "vote_started" if vote_on => yandere_core::event_log::push_vote_started(),
         _ => {}
     }
+}
+
+unsafe fn resolve_victim_hit_pos(
+    victim_controller: usize,
+    hitgroup: i32,
+) -> Option<yandere_core::math::Vec3> {
+    let handle =
+        memory::read::<u32>(victim_controller + yandere_config::offsets::CONTROLLER_PLAYER_PAWN)?;
+    let pawn_addr = EntityList::slot((handle & 0x7FFF) as usize)?;
+    // Prefer exact bone world position matching the hitgroup (head=6, chest=4, pelvis=0).
+    let bone_idx = match hitgroup {
+        1 => 6,
+        2 | 4 | 5 => 4,
+        3 | 6 | 7 => 0,
+        _ => 4,
+    };
+    if let Some(bones) = yandere_core::bone::BoneArray::from_pawn(pawn_addr) {
+        let positions = bones.read_positions::<8>();
+        if let Some(Some(pos)) = positions.get(bone_idx) {
+            if [pos.x, pos.y, pos.z].iter().all(|v| v.is_finite()) {
+                return Some(*pos);
+            }
+        }
+    }
+    let origin = Pawn { address: pawn_addr }.origin()?;
+    let z_off = if hitgroup == 1 { 62.0 } else { 44.0 };
+    Some(yandere_core::math::Vec3::new(
+        origin.x,
+        origin.y,
+        origin.z + z_off,
+    ))
 }

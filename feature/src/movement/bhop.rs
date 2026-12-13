@@ -80,6 +80,7 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, _predictive: bool) -> bool {
     }
     let held = super::impls::jump_input_held(cmd.buttons() | cmd.base_buttons());
     if !held {
+        LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
         return false;
     }
     let grounded = match PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire) {

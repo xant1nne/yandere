@@ -173,6 +173,7 @@ unsafe extern "system" fn hk_frame_stage_notify(this: *mut c_void, stage: i32) {
     if stage == FRAME_STAGE_NET_UPDATE_END {
         yandere_feature::visuals::reveal_radar_game_thread(&state);
         yandere_feature::world::weather::on_frame(&state);
+        yandere_feature::world::deep_snow::on_frame(&state);
         yandere_feature::world::lightning::on_frame(&state);
         yandere_feature::world::sync_skybox_game_thread(&state);
         yandere_feature::world_material::sync_settings(&state);

@@ -220,6 +220,40 @@ pub struct AmbienceSettings {
     pub dof_far_blurry: f32,
     /// Reduces smoke rendering through the confirmed smoke cvars.
     pub smoke_removal: bool,
+    /// 3D volumetric ground snow drifts lying on world geometry.
+    #[serde(default)]
+    pub deep_snow: bool,
+    #[serde(default = "default_deep_snow_depth")]
+    pub deep_snow_depth: f32,
+    #[serde(default = "default_deep_snow_ground")]
+    pub deep_snow_ground: f32,
+    #[serde(default = "default_deep_snow_drifts")]
+    pub deep_snow_drifts: f32,
+    #[serde(default = "default_deep_snow_distance")]
+    pub deep_snow_distance: f32,
+    #[serde(default = "default_deep_snow_color")]
+    pub deep_snow_color: Rgba,
+    #[serde(default = "default_deep_snow_sparkle")]
+    pub deep_snow_sparkle: f32,
+}
+
+fn default_deep_snow_depth() -> f32 {
+    7.0
+}
+fn default_deep_snow_ground() -> f32 {
+    2.2
+}
+fn default_deep_snow_drifts() -> f32 {
+    0.65
+}
+fn default_deep_snow_distance() -> f32 {
+    2560.0
+}
+fn default_deep_snow_color() -> Rgba {
+    [232, 240, 252, 255]
+}
+fn default_deep_snow_sparkle() -> f32 {
+    0.65
 }
 
 fn default_wet_density() -> f32 {
@@ -311,6 +345,13 @@ impl Default for AmbienceSettings {
             dof_near_blurry: 10.0,
             dof_far_blurry: 40.0,
             smoke_removal: false,
+            deep_snow: false,
+            deep_snow_depth: default_deep_snow_depth(),
+            deep_snow_ground: default_deep_snow_ground(),
+            deep_snow_drifts: default_deep_snow_drifts(),
+            deep_snow_distance: default_deep_snow_distance(),
+            deep_snow_color: default_deep_snow_color(),
+            deep_snow_sparkle: default_deep_snow_sparkle(),
         }
     }
 }
@@ -349,6 +390,35 @@ pub struct ViewmodelSettings {
     pub custom_scope_gap: f32,
     pub custom_scope_length: f32,
     pub custom_scope_color: Rgba,
+    #[serde(default)]
+    pub china_hat: bool,
+    #[serde(default = "default_china_hat_color")]
+    pub china_hat_color: Rgba,
+    #[serde(default)]
+    pub china_hat_rainbow: bool,
+    #[serde(default = "default_china_hat_radius")]
+    pub china_hat_radius: f32,
+    #[serde(default)]
+    pub angel_wings: bool,
+    #[serde(default = "default_angel_wings_color")]
+    pub angel_wings_color: Rgba,
+    #[serde(default)]
+    pub angel_wings_rainbow: bool,
+    #[serde(default = "default_angel_wings_scale")]
+    pub angel_wings_scale: f32,
+}
+
+fn default_china_hat_color() -> Rgba {
+    [224, 104, 154, 165]
+}
+fn default_china_hat_radius() -> f32 {
+    18.0
+}
+fn default_angel_wings_color() -> Rgba {
+    [245, 248, 255, 210]
+}
+fn default_angel_wings_scale() -> f32 {
+    1.0
 }
 
 impl Default for ViewmodelSettings {
@@ -375,6 +445,14 @@ impl Default for ViewmodelSettings {
             custom_scope_gap: 10.0,
             custom_scope_length: 160.0,
             custom_scope_color: [255, 190, 225, 220],
+            china_hat: false,
+            china_hat_color: default_china_hat_color(),
+            china_hat_rainbow: false,
+            china_hat_radius: default_china_hat_radius(),
+            angel_wings: false,
+            angel_wings_color: default_angel_wings_color(),
+            angel_wings_rainbow: false,
+            angel_wings_scale: default_angel_wings_scale(),
         }
     }
 }
@@ -390,9 +468,30 @@ pub struct TracerSettings {
     pub tracer_color: Rgba,
     pub tracer_length: f32,
     pub hit_marker: bool,
+    /// 0 = Screen, 1 = World 3D, 2 = Both.
     pub hit_marker_type: usize,
     pub hit_color: Rgba,
     pub hit_effect: bool,
+    /// Popping world-space damage numbers styled after Fortnite.
+    #[serde(default)]
+    pub fortnite_damage: bool,
+    /// Standalone bullet impact markers (independent of bullet tracers).
+    #[serde(default)]
+    pub bullet_impacts: bool,
+    /// 0 = Sparks, 1 = 3D Box, 2 = 3D Cross.
+    #[serde(default)]
+    pub bullet_impact_type: usize,
+    #[serde(default = "default_bullet_impact_color")]
+    pub bullet_impact_color: Rgba,
+    #[serde(default = "default_bullet_impact_lifetime")]
+    pub bullet_impact_lifetime: f32,
+}
+
+fn default_bullet_impact_color() -> Rgba {
+    [130, 195, 255, 220]
+}
+fn default_bullet_impact_lifetime() -> f32 {
+    3.0
 }
 
 impl Default for TracerSettings {
@@ -408,6 +507,11 @@ impl Default for TracerSettings {
             hit_marker_type: 0,
             hit_color: [255, 236, 160, 255],
             hit_effect: false,
+            fortnite_damage: false,
+            bullet_impacts: false,
+            bullet_impact_type: 1,
+            bullet_impact_color: default_bullet_impact_color(),
+            bullet_impact_lifetime: default_bullet_impact_lifetime(),
         }
     }
 }
@@ -1306,6 +1410,9 @@ pub struct LegitGroup {
     pub give_me_your_seed: bool,
     pub autowall: bool,
     pub min_damage: i32,
+    /// Write smooth view angles directly via CCSGOInput/UserCmd instead of SendInput mouse deltas.
+    #[serde(default = "default_true")]
+    pub direct_aim: bool,
 }
 
 impl Default for LegitGroup {
@@ -1341,6 +1448,7 @@ impl Default for LegitGroup {
             give_me_your_seed: false,
             autowall: false,
             min_damage: 1,
+            direct_aim: true,
         }
     }
 }
@@ -1404,6 +1512,7 @@ static EMPTY_LEGIT_GROUP: LegitGroup = LegitGroup {
     give_me_your_seed: false,
     autowall: false,
     min_damage: 0,
+    direct_aim: true,
 };
 
 /// Aim assist / rage and legit bot settings.

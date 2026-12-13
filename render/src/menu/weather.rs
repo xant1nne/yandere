@@ -65,6 +65,54 @@ pub(super) fn draw(
         }
     });
     ui.child(dl, x + col + GAP, y, col, h, true, s, |ui, dl| {
+        ui.heading(dl, "3D Ground Snow", s);
+        ui.checkbox(dl, "Enable 3D ground snow", &mut a.deep_snow, s);
+        if a.deep_snow {
+            ui.text(dl, &crate::deep_snow::diag_summary(), s.text_dim, 0.80);
+            ui.color_picker(dl, "Snow tint", &mut a.deep_snow_color, s);
+            ui.slider_f32(
+                dl,
+                "Drift height",
+                &mut a.deep_snow_depth,
+                1.0,
+                20.0,
+                1,
+                " u",
+                s,
+            );
+            ui.slider_f32(
+                dl,
+                "Ground depth",
+                &mut a.deep_snow_ground,
+                0.0,
+                6.0,
+                1,
+                " u",
+                s,
+            );
+            ui.slider_f32(
+                dl,
+                "Drift mounds",
+                &mut a.deep_snow_drifts,
+                0.0,
+                1.0,
+                2,
+                "",
+                s,
+            );
+            ui.slider_f32(dl, "Sparkle", &mut a.deep_snow_sparkle, 0.0, 1.0, 2, "", s);
+            ui.slider_f32(
+                dl,
+                "Snow radius",
+                &mut a.deep_snow_distance,
+                1024.0,
+                5120.0,
+                0,
+                " u",
+                s,
+            );
+        }
+        ui.separator(dl, s);
         ui.heading(dl, "Thunderstorm", s);
         if a.weather != 1 {
             ui.text(
