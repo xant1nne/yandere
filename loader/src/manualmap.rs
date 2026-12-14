@@ -131,15 +131,20 @@ pub unsafe fn load(
             return Err("invalid import library name".into());
         }
         let bundled = dependency_dir.join(&library);
-        let path = if library.starts_with("std-") {
+        let use_bundled = if library.starts_with("std-") {
             if !bundled.is_file() {
                 return Err(format!("matching Rust runtime missing: {library}"));
             }
+            true
+        } else {
+            bundled.is_file()
+        };
+        let path = if use_bundled {
             let raw = bundled.to_string_lossy();
             if let Some(stripped) = raw.strip_prefix(r"\\?\") {
                 std::path::PathBuf::from(stripped)
             } else {
-                bundled
+                bundled.clone()
             }
         } else {
             std::path::PathBuf::from(&library)
@@ -153,7 +158,7 @@ pub unsafe fn load(
         let name = process.allocate(wide.len())?;
         process.write(name.address, &wide)?;
         load_lock.published = true;
-        let (entry, flags) = if library.starts_with("std-") {
+        let (entry, flags) = if use_bundled {
             (runtime_loader, RUNTIME_SEARCH_FLAGS)
         } else {
             (loader, 0)
@@ -169,23 +174,52 @@ pub unsafe fn load(
                 .unwrap_or_else(|e| e);
             return Err(format!("target failed to load dependency {library}; Win32={error} ({}); path={}; target_signature_policy={policy}",std::io::Error::from_raw_os_error(error as i32),path.display()));
         }
+        let bundled_image = if use_bundled {
+            std::fs::read(&bundled).ok()
+        } else {
+            None
+        };
         for (slot, symbol) in imports {
-            let (argument, keep) = match symbol {
-                Import::Ordinal(ordinal) => (ordinal as usize, vec![]),
+            let (label, resolved) = match &symbol {
+                Import::Ordinal(ordinal) => (format!("#{ordinal}"), None),
                 Import::Name(bytes) => {
-                    let name = process.allocate(bytes.len())?;
-                    process.write(name.address, &bytes)?;
-                    (name.address, vec![name])
+                    let name_bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+                    let label = String::from_utf8_lossy(name_bytes).into_owned();
+                    let direct = bundled_image
+                        .as_deref()
+                        .and_then(|file| {
+                            std::str::from_utf8(name_bytes)
+                                .ok()
+                                .and_then(|s| pe::export_rva(file, s))
+                        })
+                        .and_then(|rva| module.checked_add(rva))
+                        .map(|addr| addr as u64);
+                    (label, direct)
                 }
             };
-            load_lock.published = true;
-            let function = process.call_with(getproc, [module, argument, 0], keep)?;
-            load_lock.published = false;
-            if function == 0 {
-                return Err(format!(
-                    "unresolved import in {library} at IAT RVA 0x{slot:X}"
-                ));
-            }
+            let function = if let Some(addr) = resolved {
+                addr
+            } else {
+                let (argument, keep) = match symbol {
+                    Import::Ordinal(ordinal) => (ordinal as usize, vec![]),
+                    Import::Name(bytes) => {
+                        let name = process.allocate(bytes.len())?;
+                        process.write(name.address, &bytes)?;
+                        (name.address, vec![name])
+                    }
+                };
+                load_lock.published = true;
+                let (function, error) =
+                    process.call_with_error(getproc, [module, argument, 0], keep, last_error)?;
+                load_lock.published = false;
+                if function == 0 {
+                    return Err(format!(
+                        "unresolved import {library}!{label} at IAT RVA 0x{slot:X}; Win32={error} ({}); module=0x{module:X}",
+                        std::io::Error::from_raw_os_error(error as i32)
+                    ));
+                }
+                function
+            };
             image.patch_u64(slot, function)?;
         }
     }
