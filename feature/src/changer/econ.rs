@@ -168,7 +168,7 @@ unsafe fn refresh(
         return false;
     }
     let owner = entity + COMPOSITE_OWNER;
-    if !validate_material_arrays(owner) {
+    if !memory::validate_range(owner, COMPOSITE_OWNER_SIZE) {
         return false;
     }
     let before = material_counts(owner);
@@ -176,7 +176,9 @@ unsafe fn refresh(
     let paint =
         memory::read::<i32>(item.saturating_sub(ECON_ITEM) + ECON_FALLBACK_PAINT).unwrap_or(-1);
     let start = Instant::now();
-    dispatch_refresh(backend, entity, item);
+    if !dispatch_refresh(backend, entity, item) {
+        return false;
+    }
     let us = start.elapsed().as_micros() as u64;
     REBUILDS.fetch_add(1, Ordering::Relaxed);
     *LAST_REBUILD.lock() = Some(MaterialReadback {
@@ -226,7 +228,7 @@ unsafe fn validate_material_arrays(owner: usize) -> bool {
     true
 }
 
-unsafe fn dispatch_refresh(backend: &Backend, entity: usize, item: usize) {
+unsafe fn dispatch_refresh(backend: &Backend, entity: usize, item: usize) -> bool {
     let regenerate: unsafe extern "system" fn(usize, bool) =
         std::mem::transmute(backend.regenerate);
     let context: unsafe extern "system" fn(usize) -> bool =
@@ -234,12 +236,20 @@ unsafe fn dispatch_refresh(backend: &Backend, entity: usize, item: usize) {
     let build: unsafe extern "system" fn(usize, usize, bool, bool, usize) =
         std::mem::transmute(backend.build_materials);
     regenerate(entity + COMPOSITE_OWNER, true);
+    // Regeneration owns these arrays and may replace an initially empty/stale
+    // set. Validate the post-regeneration state instead of rejecting the refresh
+    // before the engine gets a chance to rebuild it (models changed while paint
+    // materials stayed default on that old path).
+    if !validate_material_arrays(entity + COMPOSITE_OWNER) {
+        return false;
+    }
     // Build 14201 callsites 0x829F70 and 0xCA9C6A pass r8d=0 (not workshop
     // preview mode). Arg4 is inverted inside 0x7FEF20 (xor r15b, 1) into the
     // low-priority flag; local default weapons have m_iAccountID=0 so context()
     // returns false unless forced true for the local player's equipment.
     let _ = context(item);
     build(entity, item, false, true, 0);
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -1205,22 +1215,29 @@ mod tests {
             free: 0,
         };
         CALLS.lock().clear();
-        for entity in [0x10000, 0x30000] {
+        let mut storage = [
+            vec![0u8; COMPOSITE_OWNER + COMPOSITE_OWNER_SIZE],
+            vec![0u8; COMPOSITE_OWNER + COMPOSITE_OWNER_SIZE],
+        ];
+        let first = storage[0].as_mut_ptr() as usize;
+        let second = storage[1].as_mut_ptr() as usize;
+        let entities = [first, second];
+        for entity in entities {
             unsafe {
-                dispatch_refresh(&backend, entity, 0x20000);
+                assert!(dispatch_refresh(&backend, entity, 0x20000));
             }
         }
         assert_eq!(
             *CALLS.lock(),
             [
-                ("regenerate", 0x10000 + COMPOSITE_OWNER),
+                ("regenerate", entities[0] + COMPOSITE_OWNER),
                 ("context", 0x20000),
                 ("item", 0x20000),
-                ("build", 0x10000),
-                ("regenerate", 0x30000 + COMPOSITE_OWNER),
+                ("build", entities[0]),
+                ("regenerate", entities[1] + COMPOSITE_OWNER),
                 ("context", 0x20000),
                 ("item", 0x20000),
-                ("build", 0x30000)
+                ("build", entities[1])
             ]
         );
     }

@@ -42,6 +42,16 @@ fn finite(v: Vec3) -> bool {
     [v.x, v.y, v.z].iter().all(|v| v.is_finite())
 }
 
+fn ring(dl: &mut DrawList, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color) {
+    const SEGMENTS: usize = 48;
+    let mut points = [(0.0f32, 0.0f32); SEGMENTS + 1];
+    for (i, point) in points.iter_mut().enumerate() {
+        let angle = i as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        *point = (cx + angle.cos() * radius, cy + angle.sin() * radius);
+    }
+    dl.polyline(&points, thickness, color);
+}
+
 fn clip_screen(a: Vec2, b: Vec2, width: f32, height: f32) -> Option<(Vec2, Vec2)> {
     if ![a.x, a.y, b.x, b.y, width, height]
         .iter()
@@ -495,7 +505,7 @@ pub fn draw_hitmarker(
 }
 
 /// Brief translucent edge pulse when landing a shot.
-pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color: Color) {
+pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color: Color, style: usize) {
     if !age.is_finite() || !(0.0..HIT_EFFECT_LIFETIME).contains(&age) {
         return;
     }
@@ -508,10 +518,53 @@ pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color:
     let z = [color[0], color[1], color[2], 0];
     let (w, h) = viewport;
     let band = (h * 0.08).clamp(24.0, 90.0);
-    dl.rect_multicolor(0.0, 0.0, w, band, c, c, z, z);
-    dl.rect_multicolor(0.0, h - band, w, band, z, z, c, c);
-    dl.rect_multicolor(0.0, 0.0, band, h, c, z, z, c);
-    dl.rect_multicolor(w - band, 0.0, band, h, z, c, c, z);
+    if style == 1 {
+        let radius = 24.0 + age * 420.0;
+        for (offset, rgb) in [(-3.0, [255, 70, 110]), (0.0, [255, 255, 255]), (3.0, [70, 185, 255])] {
+            ring(dl, w * 0.5 + offset, h * 0.5, radius, 1.6, [rgb[0], rgb[1], rgb[2], (150.0 * fade) as u8]);
+        }
+    } else if style == 2 {
+        let radius = 18.0 + age * 260.0;
+        for i in 0..12 {
+            let a = i as f32 * std::f32::consts::TAU / 12.0;
+            let inner = radius * 0.55;
+            dl.line(w * 0.5 + a.cos() * inner, h * 0.5 + a.sin() * inner,
+                w * 0.5 + a.cos() * radius, h * 0.5 + a.sin() * radius, 1.5, [c[0], c[1], c[2], (210.0 * fade) as u8]);
+        }
+    } else {
+        dl.rect_multicolor(0.0, 0.0, w, band, c, c, z, z);
+        dl.rect_multicolor(0.0, h - band, w, band, z, z, c, c);
+        dl.rect_multicolor(0.0, 0.0, band, h, c, z, z, c);
+        dl.rect_multicolor(w - band, 0.0, band, h, z, c, c, z);
+    }
+}
+
+pub fn draw_kill_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, style: usize, seed: u32) {
+    const LIFE: f32 = 0.62;
+    if !age.is_finite() || !(0.0..LIFE).contains(&age) { return; }
+    let (w, h) = viewport;
+    let fade = (1.0 - age / LIFE).powf(1.4);
+    let radius = 24.0 + age * 310.0;
+    if style == 1 {
+        ring(dl, w * 0.5, h * 0.5, radius, 3.0, [130, 120, 255, (220.0 * fade) as u8]);
+        ring(dl, w * 0.5, h * 0.5, radius * 0.72, 1.3, [220, 210, 255, (180.0 * fade) as u8]);
+    } else if style == 2 {
+        for i in 0..10 {
+            let a = (i as f32 + (seed & 7) as f32 * 0.13) * std::f32::consts::TAU / 10.0;
+            let cx = w * 0.5 + a.cos() * radius;
+            let cy = h * 0.5 + a.sin() * radius;
+            let points = HEART.map(|(x, y)| (cx + x * 5.5, cy + y * 5.5));
+            dl.polyline(&points, 1.5, [238, 88, 150, (240.0 * fade) as u8]);
+        }
+    } else {
+        for i in 0..18 {
+            let a = i as f32 * std::f32::consts::TAU / 18.0;
+            let inner = radius * 0.28;
+            dl.line(w * 0.5 + a.cos() * inner, h * 0.5 + a.sin() * inner,
+                w * 0.5 + a.cos() * radius, h * 0.5 + a.sin() * radius, 2.0,
+                [255, 54, 76, (230.0 * fade) as u8]);
+        }
+    }
 }
 
 /// 1:1 Fortnite-style popping world-space damage number.

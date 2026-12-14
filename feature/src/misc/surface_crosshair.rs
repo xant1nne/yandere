@@ -26,6 +26,8 @@ const ARROW_GAP: f32 = 4.0;
 const ARROW_WIDTH: f32 = 6.0;
 const ARROW_HALF_HEIGHT: f32 = 3.0;
 const ARROW_COLOR: [u8; 4] = [155, 105, 235, 230];
+const MARKER_DEPTH: f32 = 2.5;
+const DEPTH_LINE_WIDTH: f32 = 1.0;
 
 pub fn shutdown_scope() {
     super::scope::shutdown();
@@ -285,12 +287,33 @@ fn draw_marker(dl: &mut DrawList, state: &GameState, marker: Option<Marker>) {
     let Some(points) = project_quad(&snapshot.view_matrix, world, width, height) else {
         return;
     };
+    let back_center = marker
+        .center
+        .add(marker.normal.normalized().scale(-MARKER_DEPTH));
+    let back_points = plane_quad(back_center, marker.normal, cfg.half_size)
+        .and_then(|quad| project_quad(&snapshot.view_matrix, quad, width, height));
     drop(snapshot);
     let (fill, outline) = match marker.damage {
         Some(damage) if damage > 0.0 => (cfg.can_penetrate_fill, cfg.can_penetrate_outline),
         Some(_) => (cfg.blocked_fill, cfg.blocked_outline),
         None => (UNKNOWN_FILL, UNKNOWN_OUTLINE),
     };
+    if let Some(back) = back_points {
+        let shade = [fill[0] / 3, fill[1] / 3, fill[2] / 3, fill[3].saturating_add(35)];
+        dl.convex_poly(&back, shade);
+        for index in 0..4 {
+            dl.line(
+                back[index].0,
+                back[index].1,
+                points[index].0,
+                points[index].1,
+                DEPTH_LINE_WIDTH,
+                outline,
+            );
+        }
+        let back_border = [back[0], back[1], back[2], back[3], back[0]];
+        dl.polyline(&back_border, OUTLINE_WIDTH, shade);
+    }
     dl.convex_poly(&points, fill);
     let border = [points[0], points[1], points[2], points[3], points[0]];
     dl.polyline(&border, OUTLINE_WIDTH, outline);

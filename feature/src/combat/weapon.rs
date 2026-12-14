@@ -58,6 +58,20 @@ type CachedField = (
 static FIELDS: Mutex<Vec<CachedField>> = Mutex::new(Vec::new());
 static READ_STAGE: AtomicU8 = AtomicU8::new(0);
 static TICK_BASE: AtomicI32 = AtomicI32::new(0);
+
+/// Reject stale hard-coded native RVAs before turning them into function pointers.
+/// The exact build guard remains authoritative; this additionally catches a bad
+/// or truncated module image and turns NoSpread into a clean unavailable result.
+fn native_client_rva(client: usize, rva: usize) -> Option<usize> {
+    let size = modules::module_size("client.dll")?;
+    let end = rva.checked_add(8)?;
+    if end > size {
+        return None;
+    }
+    let address = client.checked_add(rva)?;
+    let prefix = unsafe { memory::read::<[u8; 8]>(address) }?;
+    (!prefix.iter().all(|&byte| matches!(byte, 0x00 | 0xCC))).then_some(address)
+}
 static COMMAND_TICK: AtomicI32 = AtomicI32::new(0);
 static NEXT_PRIMARY: AtomicI32 = AtomicI32::new(0);
 static AMMO: AtomicI32 = AtomicI32::new(0);
@@ -233,9 +247,9 @@ impl Weapon {
                 }
                 let backup = memory::read_bytes(weapon + begin, size)?;
                 let spread_fn: unsafe extern "system" fn(usize) -> f32 =
-                    std::mem::transmute(client + GET_SPREAD_RVA);
+                    std::mem::transmute(native_client_rva(client, GET_SPREAD_RVA)?);
                 let accuracy_fn: unsafe extern "system" fn(usize, *mut f32, *mut f32) -> f32 =
-                    std::mem::transmute(client + GET_INACCURACY_RVA);
+                    std::mem::transmute(native_client_rva(client, GET_INACCURACY_RVA)?);
                 let mut acc_x = 0.0f32;
                 let mut acc_y = 0.0f32;
                 let spread = Spread {
@@ -294,7 +308,7 @@ impl Weapon {
         let mut x = 0.0;
         let mut y = 0.0;
         let call: unsafe extern "system" fn(i16, i32, i32, u32, f32, f32, f32, *mut f32, *mut f32) =
-            unsafe { std::mem::transmute(self.client + CALCULATE_SPREAD_RVA) };
+            unsafe { std::mem::transmute(native_client_rva(self.client, CALCULATE_SPREAD_RVA)?) };
         unsafe {
             call(
                 self.definition,
@@ -329,7 +343,7 @@ impl Weapon {
             return None;
         }
         let get: unsafe extern "system" fn(usize, *const QAngle, i32) -> u32 =
-            unsafe { std::mem::transmute(self.client + GET_SEED_RVA) };
+            unsafe { std::mem::transmute(native_client_rva(self.client, GET_SEED_RVA)?) };
         let seed = unsafe { get(0, &seed_angles, shot_tick) };
         let (x, y) = self.offset(seed)?;
         super::math::spread_direction(aim, x, y)
@@ -338,7 +352,7 @@ impl Weapon {
     pub fn correct_spread(self, aim: QAngle) -> Option<QAngle> {
         self.spread?;
         let seed_fn: unsafe extern "system" fn(usize, *const QAngle, i32) -> u32 =
-            unsafe { std::mem::transmute(self.client + GET_SEED_RVA) };
+            unsafe { std::mem::transmute(native_client_rva(self.client, GET_SEED_RVA)?) };
         let seed = |angle: &QAngle| unsafe { seed_fn(0, angle, self.tick) };
         let started = std::time::Instant::now();
         for index in 0..MAX_SPREAD_SEARCH {

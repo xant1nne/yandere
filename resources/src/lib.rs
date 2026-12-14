@@ -1,11 +1,11 @@
-// Config block: generated UI data and pre-imported inventory PNGs are embedded.
+// Config block: inventory imagery is parsed from the installed CS2 VPK at runtime.
 
-//! Embedded, dependency-free resources for the yandere project.
+//! Dependency-free resources for the yandere project.
 //!
 //! The crate provides a small 5x7 bitmap font covering the whole printable ASCII range,
 //! helpers that expand glyphs to RGBA pixels for a D3D11 texture atlas, a few shared
-//! name tables and a default configuration JSON. Everything is `const` or generated
-//! at runtime from `const` data, so nothing has to be loaded from disk.
+//! name tables and runtime VPK/VTEX readers. Inventory assets are never bundled:
+//! they are decoded from the user's installed CS2 files and cached locally.
 
 pub mod nade_lineups;
 pub mod skin_icons;

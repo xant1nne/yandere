@@ -501,8 +501,9 @@ unsafe fn add_and_equip(
         return None;
     }
 
+    let mut attributes_ok = true;
     if skin.paint_kit_id > 0 {
-        set_dynamic_attr(
+        attributes_ok &= set_dynamic_attr(
             backend,
             schema,
             item,
@@ -510,17 +511,25 @@ unsafe fn add_and_equip(
             skin.paint_kit_id as f32,
         );
         let seed = skin.seed.clamp(0, 1000);
-        set_dynamic_attr(backend, schema, item, ATTR_PAINT_SEED, seed as f32);
+        attributes_ok &= set_dynamic_attr(backend, schema, item, ATTR_PAINT_SEED, seed as f32);
     }
     let wear = if skin.wear.is_finite() {
         skin.wear.clamp(0.0001, 1.0)
     } else {
         0.01
     };
-    set_dynamic_attr(backend, schema, item, ATTR_PAINT_WEAR, wear);
+    attributes_ok &= set_dynamic_attr(backend, schema, item, ATTR_PAINT_WEAR, wear);
     if skin.stattrak {
-        set_dynamic_attr(backend, schema, item, ATTR_STATTRAK_KILLS, 0i32);
-        set_dynamic_attr(backend, schema, item, ATTR_STATTRAK_TYPE, 0i32);
+        attributes_ok &= set_dynamic_attr(backend, schema, item, ATTR_STATTRAK_KILLS, 0i32);
+        attributes_ok &= set_dynamic_attr(backend, schema, item, ATTR_STATTRAK_TYPE, 0i32);
+    }
+    if !attributes_ok {
+        if let Some(d) = vfunc_in_client(item, VFUNC_ECON_ITEM_DESTRUCT) {
+            let destruct: unsafe extern "system" fn(usize, bool) = std::mem::transmute(d);
+            destruct(item, true);
+        }
+        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return None;
     }
 
     let add_obj_addr = vfunc_in_client(type_cache, VFUNC_TYPE_CACHE_ADD_OBJECT)?;

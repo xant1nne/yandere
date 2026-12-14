@@ -803,6 +803,42 @@ fn embedded_resource(name: &str) -> Option<(u32, &'static [u8])> {
         None
     }
 }
+
+const CUSTOM_SKY_RESOURCE: &str = "materials/embedded/yandere_custom_sky.vtex_c";
+const MAX_CUSTOM_SKY_BYTES: u64 = 64 * 1024 * 1024;
+static CUSTOM_SKY_FILE: Mutex<String> = Mutex::new(String::new());
+
+/// Selects a local compiled cubemap served through the existing resource-system
+/// file hook. The bytes are copied into Source 2's allocator; no helper binary
+/// or permanent game-file write is required.
+pub(crate) fn set_custom_skybox_file(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        CUSTOM_SKY_FILE.lock().clear();
+        return false;
+    }
+    let file = std::path::Path::new(trimmed);
+    let valid_ext = file
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("vtex_c"));
+    let valid = valid_ext
+        && std::fs::metadata(file)
+            .is_ok_and(|meta| meta.is_file() && (64..=MAX_CUSTOM_SKY_BYTES).contains(&meta.len()));
+    if valid {
+        *CUSTOM_SKY_FILE.lock() = trimmed.to_owned();
+    }
+    valid
+}
+
+fn custom_sky_blob(name: &str) -> Option<Vec<u8>> {
+    if !name.ends_with(CUSTOM_SKY_RESOURCE) {
+        return None;
+    }
+    let path = CUSTOM_SKY_FILE.lock().clone();
+    let bytes = std::fs::read(path).ok()?;
+    (bytes.len() >= 64 && bytes.len() as u64 <= MAX_CUSTOM_SKY_BYTES).then_some(bytes)
+}
 #[cfg(test)]
 fn embedded_blob(name: &str) -> Option<&'static [u8]> {
     embedded_resource(name).map(|(_, blob)| blob)
@@ -863,7 +899,12 @@ unsafe extern "system" fn hk_service_read(request: usize) -> usize {
     let Ok(name) = std::str::from_utf8(&name_buf[..nul]) else {
         return call(request);
     };
-    let Some((resource_bit, blob)) = embedded_resource(name) else {
+    let custom = custom_sky_blob(name);
+    let (resource_bit, blob): (u32, &[u8]) = if let Some(ref bytes) = custom {
+        (16, bytes.as_slice())
+    } else if let Some((bit, bytes)) = embedded_resource(name) {
+        (bit, bytes)
+    } else {
         return call(request);
     };
     let Some(filesystem) = memory::read_ptr_unchecked(request + 24) else {

@@ -55,6 +55,8 @@ fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
         1 => 0.058, // Skeet
         2 => 0.140, // Bell
         3 => 0.072, // Bubble
+        5 => 0.115, // Crystal
+        6 => 0.105, // Bass
         _ => 0.065,
     };
     let count = (SAMPLE_RATE as f32 * duration_sec) as usize;
@@ -99,6 +101,21 @@ fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
                 let freq = (480.0 + 960.0 * (t / duration_sec)) * pitch_mul;
                 phase += TAU * freq / SAMPLE_RATE as f32;
                 phase.sin() * env * 0.92
+            }
+            // 4: Crystal — layered glass transient with a clean tail.
+            5 => {
+                let env = attack * (-t * 34.0).exp();
+                let f = 2480.0 * pitch_mul;
+                ((TAU * f * t).sin() * 0.46
+                    + (TAU * f * 1.51 * t).sin() * 0.32
+                    + (TAU * f * 2.17 * t).sin() * 0.18) * env
+            }
+            // 5: Bass — short low punch for kills without a muddy long tail.
+            6 => {
+                let env = attack * (-t * 31.0).exp();
+                let sweep = (132.0 - 54.0 * (t / duration_sec).min(1.0)) * pitch_mul;
+                phase += TAU * sweep / SAMPLE_RATE as f32;
+                (phase.sin() * 0.86 + (TAU * 264.0 * t).sin() * 0.18) * env
             }
             _ => {
                 let env = attack * (-t * 60.0).exp();
@@ -192,7 +209,7 @@ mod tests {
 
     #[test]
     fn synthesized_wavs_have_valid_riff_headers() {
-        for kind in 0..4 {
+        for kind in 0..7 {
             let wav = synth_hit(kind, 0.5, false, false);
             assert!(wav.len() > 44);
             assert_eq!(&wav[0..4], b"RIFF");

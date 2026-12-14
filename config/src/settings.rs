@@ -148,6 +148,11 @@ impl Default for GrenadeSettings {
 pub struct AmbienceSettings {
     pub skybox: bool,
     pub skybox_idx: usize,
+    /// Optional user supplied compiled Source 2 cubemap (`.vtex_c`).
+    pub custom_skybox_file: String,
+    /// Engine-light night pass. This intentionally does not use post-processing.
+    pub night_shader: bool,
+    pub night_shader_strength: f32,
     pub skybox_color: bool,
     pub sky_color: Rgba,
     pub cloud_color: Rgba,
@@ -295,6 +300,9 @@ impl Default for AmbienceSettings {
         Self {
             skybox: false,
             skybox_idx: 0,
+            custom_skybox_file: String::new(),
+            night_shader: false,
+            night_shader_strength: 0.72,
             skybox_color: false,
             sky_color: [120, 165, 220, 255],
             cloud_color: [220, 225, 235, 255],
@@ -472,6 +480,11 @@ pub struct TracerSettings {
     pub hit_marker_type: usize,
     pub hit_color: Rgba,
     pub hit_effect: bool,
+    /// 0 = Pulse, 1 = Chromatic ring, 2 = Shards.
+    pub hit_effect_type: usize,
+    pub kill_effect: bool,
+    /// 0 = Crimson burst, 1 = Soul ring, 2 = Yandere hearts.
+    pub kill_effect_type: usize,
     /// Popping world-space damage numbers styled after Fortnite.
     #[serde(default)]
     pub fortnite_damage: bool,
@@ -507,6 +520,9 @@ impl Default for TracerSettings {
             hit_marker_type: 0,
             hit_color: [255, 236, 160, 255],
             hit_effect: false,
+            hit_effect_type: 0,
+            kill_effect: false,
+            kill_effect_type: 0,
             fortnite_damage: false,
             bullet_impacts: false,
             bullet_impact_type: 1,
@@ -1184,6 +1200,8 @@ pub struct RagebotSettings {
     pub auto_fire: bool,
     pub silent: bool,
     pub no_spread: bool,
+    /// 0 none, 1 fire only when the current server seed hits, 2 compensate spread.
+    pub spread_mode: usize,
     pub weapon_group: usize,
     pub groups: Vec<WeaponGroup>,
 }
@@ -1195,6 +1213,7 @@ impl Default for RagebotSettings {
             auto_fire: false,
             silent: false,
             no_spread: false,
+            spread_mode: 0,
             weapon_group: 0,
             groups: vec![WeaponGroup::default(); WEAPON_GROUP_COUNT],
         }

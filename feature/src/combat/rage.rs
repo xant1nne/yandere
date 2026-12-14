@@ -78,6 +78,8 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
         return Decision::default();
     }
     let group = active_group(rb);
+    let spread_mode = rb.spread_mode.min(2);
+    let no_spread = rb.no_spread || spread_mode == 2;
     let cfg = ScanConfig {
         legit_zones: None,
         shot_tick,
@@ -114,7 +116,8 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
         hitboxes: group.hitboxes,
         allow_autowall: true,
         require_ready: true,
-        no_spread: rb.no_spread,
+        seeded_spread: spread_mode == 1,
+        no_spread,
         rank_candidates: true,
     };
     drop(settings);
@@ -134,12 +137,13 @@ pub fn run(
     let rb = &settings.combat.ragebot;
     let auto_fire = rb.auto_fire;
     let silent = rb.silent;
-    let no_spread = rb.no_spread;
+    let no_spread = rb.no_spread || rb.spread_mode.min(2) == 2;
     // Do not inherit the menu's selected firearm group while holding utility.
     active_weapon_def_index().and_then(group_index_for_weapon)?;
     let group = active_group(rb);
     let autostop_ground = group.autostop;
     let autostop_air = group.air_autostop;
+    let max_fov = group.max_fov;
     let required_chance = if group.hitchance_override {
         group.hitchance_override_value
     } else {
@@ -211,6 +215,19 @@ pub fn run(
         )
         .normalized()
     };
+
+    // The scan may spend a couple of milliseconds in traces/seed search.  Recheck
+    // against the current physical camera immediately before a silent command write;
+    // otherwise a fast mouse flick can publish a now-out-of-FOV shot.
+    let final_fov_ok = UserCmd::local_eye_position()
+        .zip(super::local_view_angles())
+        .is_some_and(|(eye, view)| super::target::within_fov(eye, view, decision.point, max_fov));
+    if !final_fov_ok {
+        decision.fire = false;
+        decision.reason = Reason::NoTarget;
+        super::report(decision.reason);
+        return Some(decision);
+    }
 
     if silent {
         crate::misc::camera::request_silent_view();

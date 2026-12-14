@@ -5,6 +5,7 @@
 // acquired, and every cached original value is restored when the toggle is off.
 use parking_lot::Mutex;
 use std::mem::MaybeUninit;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -526,34 +527,61 @@ unsafe extern "system" fn hk_draw_prop(
 const SKY_MATERIAL_BINDING: usize = 0xD0;
 const SKY_RGB: usize = 0xE8;
 static CUSTOM_SKY_MATERIAL: AtomicUsize = AtomicUsize::new(0);
-static SKYBOX_CACHE: Mutex<Vec<(usize, usize, usize, usize)>> = Mutex::new(Vec::new());
+static SKYBOX_CACHE: Mutex<Vec<(usize, u64, usize, usize, usize)>> = Mutex::new(Vec::new());
 
 /// Game-thread skybox material loader (native Source 2 loader).
 pub fn sync_skybox_game_thread(state: &GameState) {
     let Some(settings) = state.try_settings() else {
         return;
     };
-    let enabled = settings.misc.allow_writes && settings.visual.ambience.skybox;
-    let idx = settings.visual.ambience.skybox_idx;
+    let night = settings.visual.ambience.night_shader;
+    let enabled = settings.misc.allow_writes && (settings.visual.ambience.skybox || night);
+    // Rain Night is the physical night pass fallback; an explicitly selected
+    // skybox always wins, including a user supplied cubemap.
+    let idx = if night && !settings.visual.ambience.skybox {
+        12
+    } else {
+        settings.visual.ambience.skybox_idx
+    };
+    let custom_file = settings.visual.ambience.custom_skybox_file.clone();
     drop(settings);
 
     let paths = &yandere_config::settings::SKYBOX_PATHS;
-    if !enabled || idx == 0 || idx >= paths.len() {
+    let custom_idx = paths.len();
+    if !enabled || idx == 0 || idx > custom_idx {
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
         return;
     }
-    let path = paths[idx];
+    let path = if idx == custom_idx {
+        if !super::weather::set_custom_skybox_file(&custom_file) {
+            CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
+            return;
+        }
+        "materials/embedded/yandere_custom_sky.vtex"
+    } else {
+        paths[idx]
+    };
+    let custom_key = if idx == custom_idx {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        custom_file.hash(&mut hasher);
+        hasher.finish()
+    } else {
+        0
+    };
     if path.is_empty() {
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
         return;
     }
     let mut cache = SKYBOX_CACHE.lock();
-    if let Some(&(_, _, _, material)) = cache.iter().find(|&&(i, _, _, _)| i == idx) {
+    if let Some(&(_, _, _, _, material)) = cache
+        .iter()
+        .find(|&&(i, key, _, _, _)| i == idx && key == custom_key)
+    {
         CUSTOM_SKY_MATERIAL.store(material, Ordering::Release);
         return;
     }
     let Some(tex_binding) = (unsafe { super::weather::preload_vtex(path) }) else {
-        cache.push((idx, 0, 0, 0));
+        cache.push((idx, custom_key, 0, 0, 0));
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
         return;
     };
@@ -563,10 +591,10 @@ pub fn sync_skybox_game_thread(state: &GameState) {
     let name = format!("materials/dev/yandere_skybox_{idx}.vmat");
     let created = unsafe { super::materials::create_vmat(&name, &vmat) };
     if let Some((mat_binding, material)) = created {
-        cache.push((idx, tex_binding, mat_binding, material));
+        cache.push((idx, custom_key, tex_binding, mat_binding, material));
         CUSTOM_SKY_MATERIAL.store(material, Ordering::Release);
     } else {
-        cache.push((idx, tex_binding, 0, 0));
+        cache.push((idx, custom_key, tex_binding, 0, 0));
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
     }
 }
@@ -654,21 +682,27 @@ pub fn sync_settings(state: &GameState) {
     let settings = state.settings();
     let ambience = &settings.visual.ambience;
     let allowed = settings.misc.allow_writes;
-    let light_intensity = if ambience.lighting_intensity.is_finite() {
+    let night = allowed && ambience.night_shader;
+    let night_strength = if ambience.night_shader_strength.is_finite() {
+        ambience.night_shader_strength.clamp(0.0, 1.0)
+    } else {
+        0.72
+    };
+    let light_intensity = if night {
+        1.0 - night_strength * 0.82
+    } else if ambience.lighting_intensity.is_finite() {
         ambience.lighting_intensity.clamp(0.0, 4.0)
     } else {
         1.0
     };
-    LIGHT_COLOR.store(
-        u32::from_le_bytes(ambience.lighting_color),
-        Ordering::Relaxed,
-    );
+    let light_color = if night { [112, 138, 190, 255] } else { ambience.lighting_color };
+    LIGHT_COLOR.store(u32::from_le_bytes(light_color), Ordering::Relaxed);
     LIGHT_INTENSITY.store(light_intensity.to_bits(), Ordering::Relaxed);
-    LIGHT_ENABLED.store(allowed && ambience.lighting, Ordering::Release);
+    LIGHT_ENABLED.store(night || (allowed && ambience.lighting), Ordering::Release);
     let sky_remove = allowed && ambience.remove_3d_skybox;
-    let sky_tint = allowed && ambience.skybox_color;
-    let sky_color = ambience.sky_color;
-    let fog_override = allowed && (ambience.fog || ambience.remove_skybox_fog);
+    let sky_tint = night || (allowed && ambience.skybox_color);
+    let sky_color = if night { [40, 54, 88, 255] } else { ambience.sky_color };
+    let fog_override = night || (allowed && (ambience.fog || ambience.remove_skybox_fog));
     let fog_remove = ambience.remove_skybox_fog;
     let fog_end = if ambience.fog_end.is_finite() {
         ambience.fog_end.clamp(100.0, 20_000.0)
@@ -677,14 +711,26 @@ pub fn sync_settings(state: &GameState) {
     };
     let fog_density = if fog_remove {
         0.0
+    } else if night {
+        0.035 + night_strength * 0.055
     } else if ambience.fog_density.is_finite() {
         ambience.fog_density.clamp(0.0, 1.0)
     } else {
         0.25
     };
-    let fog_color = ambience.fog_color;
-    let world_color = ambience.world_color_tint;
-    let world_color_enabled = allowed && ambience.world_color;
+    let fog_color = if night { [25, 35, 58, 255] } else { ambience.fog_color };
+    let world_color = if night {
+        let floor = 1.0 - night_strength * 0.68;
+        [
+            (104.0 * floor) as u8,
+            (126.0 * floor) as u8,
+            (174.0 * floor) as u8,
+            255,
+        ]
+    } else {
+        ambience.world_color_tint
+    };
+    let world_color_enabled = night || (allowed && ambience.world_color);
     drop(settings);
     if CLIENT_BASE_CACHED.load(Ordering::Relaxed) == 0 {
         if let Some(base) = module_base("client.dll") {

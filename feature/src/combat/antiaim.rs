@@ -75,13 +75,10 @@ pub fn apply_with_tick(
     let Some(target) = desired(cmd, state, false) else {
         return;
     };
-    let movement_fix = state
-        .try_settings()
-        .is_some_and(|s| s.misc.movement.movement_fix);
     crate::misc::camera::request_silent_view();
     // The pose uses real input/config and command phase, never callback count.
-    // Rotate movement only when the Movement fix toggle is enabled.
-    if cmd.set_antiaim_angles_with_fix(target, movement_fix) {
+    // Movement correction is an invariant of every command-angle mutation.
+    if cmd.set_antiaim_angles_with_fix(target, true) {
         POSES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -95,7 +92,8 @@ pub fn after_rage_shot(cmd: UserCmd, state: &GameState, shot: QAngle) {
         && settings.combat.antiaim.enabled
         && settings.combat.ragebot.enabled
         && settings.combat.ragebot.silent;
-    let no_spread = settings.combat.ragebot.no_spread;
+    let no_spread = settings.combat.ragebot.no_spread
+        || settings.combat.ragebot.spread_mode.min(2) == 2;
     drop(settings);
     if !enabled {
         return;

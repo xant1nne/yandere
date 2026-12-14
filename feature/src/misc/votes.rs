@@ -61,7 +61,13 @@ unsafe extern "system" fn listener_fire_event(_self: usize, event: usize) {
             || s.misc.hit_log
             || s.misc.miss_log
             || s.misc.audio.hit_sound
+            || s.misc.audio.death_sound
             || s.visual.tracers.bullet_tracers
+            || s.visual.tracers.bullet_impacts
+            || s.visual.tracers.hit_marker
+            || s.visual.tracers.hit_effect
+            || s.visual.tracers.kill_effect
+            || s.visual.tracers.fortnite_damage
     });
     if event != 0 && wanted {
         EVENTS_FIRED.fetch_add(1, Ordering::Relaxed);
@@ -206,7 +212,13 @@ unsafe extern "system" fn fire(manager: usize, event: usize) -> bool {
                 || s.misc.hit_log
                 || s.misc.miss_log
                 || s.misc.audio.hit_sound
+                || s.misc.audio.death_sound
                 || s.visual.tracers.bullet_tracers
+                || s.visual.tracers.bullet_impacts
+                || s.visual.tracers.hit_marker
+                || s.visual.tracers.hit_effect
+                || s.visual.tracers.kill_effect
+                || s.visual.tracers.fortnite_damage
         });
         if event != 0 && wanted {
             EVENTS_FIRED.fetch_add(1, Ordering::Relaxed);
@@ -247,7 +259,7 @@ unsafe fn reveal(event: usize) {
     let miss_on = settings.misc.miss_log;
     let audio = settings.misc.audio.clone();
     let tr = &settings.visual.tracers;
-    let hit_visuals = tr.hit_marker || tr.hit_effect || tr.fortnite_damage;
+    let hit_visuals = tr.hit_marker || tr.hit_effect || tr.kill_effect || tr.fortnite_damage;
     let combat_logs = hit_on || miss_on || audio.hit_sound || audio.death_sound || hit_visuals;
     let tracers_on = tr.bullet_tracers;
     let impacts_on = tr.bullet_impacts || tracers_on;

@@ -187,7 +187,7 @@ fn render_one(
     menu.render_preview_frame(&mut dl, state, w as f32, h as f32, tab, subtab);
     let mut fb = rasterize(dl.vertices(), atlas, aw, ah, w, h, [7, 8, 10, 255]);
     for icon in dl.inventory_icons() {
-        let Some(source) = yandere_render::skin_icons::decode_embedded(icon.definition, icon.paint)
+        let Some(source) = yandere_render::skin_icons::decode_runtime_vpk(icon.definition, icon.paint)
         else {
             continue;
         };

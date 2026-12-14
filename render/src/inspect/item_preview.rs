@@ -22,7 +22,7 @@ const SCRIPT: &str = r#"
         return;
     }
     if (!state) {
-        var host = $.CreatePanel('Panel', root, key + 'Host', { hittest: false, hittestchildren: false });
+        var host = $.CreatePanel('Panel', root, key + 'Host', { hittest: true, hittestchildren: true });
         host.style.backgroundColor = '#120c14';
         host.style.zIndex = 10000;
         var panel = $.CreatePanel('MapItemPreviewPanel', host, key + 'Model', {
@@ -38,6 +38,7 @@ const SCRIPT: &str = r#"
         });
         panel.style.width = '100%';
         panel.style.height = '100%';
+        panel.hittest = true;
         var marker = $.CreatePanel('Panel', host, key + 'Marker', { hittest: false });
         marker.style.position = '0px 0px 0px';
         marker.style.horizontalAlign = 'left';

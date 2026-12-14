@@ -229,7 +229,7 @@ fn decode(key: Key) -> Option<Decoded> {
         rgba,
     })
 }
-pub fn decode_embedded(definition: i16, paint: u32) -> Option<image::RgbaImage> {
+pub fn decode_runtime_vpk(definition: i16, paint: u32) -> Option<image::RgbaImage> {
     let (width, height, rgba) = yandere_resources::skin_icons::decode_rgba(definition, paint)?;
     image::RgbaImage::from_raw(width, height, rgba)
 }
@@ -265,7 +265,8 @@ mod tests {
         assert!(fit((0.0, 0.0, 0.0, 80.0), 512, 384).is_none());
     }
     #[test]
-    fn decode_real_weapon_and_finish_from_embedded_bytes() {
+    #[ignore = "requires the installed CS2 VPK"]
+    fn decode_real_weapon_and_finish_from_runtime_vpk() {
         for key in [(7, 0), (7, 282), (507, 418), (38, 0)] {
             let decoded = decode(key).expect("required icon embedded");
             assert!(decoded.width >= 128 && decoded.height >= 64);

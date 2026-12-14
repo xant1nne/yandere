@@ -121,6 +121,7 @@ pub struct ScanConfig {
     pub hitboxes: [bool; 6],
     pub allow_autowall: bool,
     pub require_ready: bool,
+    pub seeded_spread: bool,
     pub no_spread: bool,
     pub rank_candidates: bool,
 }
@@ -580,7 +581,26 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
                             d
                         };
 
-                        let chance = if cfg.no_spread || cfg.hitchance_target <= 0 {
+                        if cfg.seeded_spread {
+                            let seeded = weapon.seeded_direction(angles, angles);
+                            if !seeded.is_some_and(|direction| {
+                                ray_sphere(
+                                    eye,
+                                    direction,
+                                    weapon.ballistics.range,
+                                    center,
+                                    radius,
+                                )
+                            }) {
+                                out.reason = Reason::LowChance;
+                                continue;
+                            }
+                        }
+
+                        let chance = if cfg.seeded_spread
+                            || cfg.no_spread
+                            || cfg.hitchance_target <= 0
+                        {
                             Some(100.0)
                         } else {
                             math::entity_hitchance(

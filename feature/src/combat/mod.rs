@@ -164,6 +164,7 @@ pub fn run_legit(state: &GameState, tick: u32, preferred: usize) -> Decision {
         hitboxes,
         allow_autowall: legit.autowall,
         require_ready: false,
+        seeded_spread: false,
         no_spread: false,
         rank_candidates: false,
     };

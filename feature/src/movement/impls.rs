@@ -1278,7 +1278,7 @@ fn timed_strafe_substeps(
     physics: super::forecast::Physics,
     wire_yaw: f32,
     mut budget: AirBudget,
-    _accel_scale: f32,
+    accel_scale: f32,
     turn_percent: f32,
     start_when: f32,
     max_steps: usize,
@@ -1347,13 +1347,18 @@ fn timed_strafe_substeps(
         // Always simulate with real Source 2 air acceleration so later substeps match
         // the server's actual velocity vector.
         let real_accel = physics.air_accelerate * budget.next_speed(dt) * dt;
+        // The slider changes the steering solution, not the velocity we predict:
+        // the server still applies its real sv_airaccelerate.  Ignoring this value
+        // made the live autostrafer behave identically at every Acceleration setting
+        // even though the preview/test path honoured it.
+        let steering_accel = real_accel * accel_scale;
         let dir = compute_air_strafe_dir_with_side(
             velocity,
             real_yaw,
             raw.0,
             raw.1,
             physics.wish_cap,
-            real_accel,
+            steering_accel,
             turn_percent,
             locked_side,
         );
@@ -1438,7 +1443,10 @@ impl QuantizedStrafe {
         } else {
             raw_fwd != 0.0 || raw_left != 0.0
         };
-        let fix = extra.movement_fix;
+        // Command-angle owners (AA, silent shots, record playback) always need
+        // world-space movement preservation.  Keeping this behind a UI toggle
+        // allowed sideways/backwards movement whenever command yaw changed.
+        let fix = true;
         let enabled = settings.misc.allow_writes && (strafe || fix);
         let avoid = extra.obstacle_avoidance;
         let accel_scale = acceleration_scale(extra.acceleration);
@@ -1625,6 +1633,17 @@ impl QuantizedStrafe {
                 self.cmd.sync_movement_buttons();
                 STRAFE_DIGITAL_EDGES.fetch_add(1, Ordering::Relaxed);
             } else {
+                // A full subtick arena is common while jumping and shooting.  The
+                // old path returned here without publishing anything, producing a
+                // dead/random strafe tick.  Base axes are still a valid digital
+                // command, so make the fallback deterministic and remove stale
+                // movement-only events that could overwrite it later.
+                self.cmd
+                    .clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+                self.cmd.clear_analog_movement_events();
+                self.cmd.set_forward_move(forward);
+                self.cmd.set_side_move(side);
+                self.cmd.sync_movement_buttons();
                 STRAFE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             }
             return;
@@ -2556,6 +2575,39 @@ mod tests {
         let wish = strafe_direction(Vec3::new(260.0, 0.0, 0.0), 60.0, 30.0, 1.8, 0.0).unwrap();
         assert!(wish.x >= -1e-4, "must not brake on sharp turn: {wish:?}");
         assert!(wish.y > 0.99);
+    }
+
+    #[test]
+    fn timed_strafe_honours_live_acceleration_setting() {
+        let physics = super::super::forecast::Physics::default();
+        let build = |accel_scale| {
+            timed_strafe_substeps(
+                Vec3::new(250.0, 0.0, 0.0),
+                45.0,
+                (1.0, 0.0),
+                physics,
+                45.0,
+                AirBudget::unmodified(250.0),
+                accel_scale,
+                TURN_SPEED_PERCENT,
+                0.0,
+                16,
+            )
+        };
+        let soft = build(ACCELERATION_MIN);
+        let normal = build(1.0);
+        let strong = build(ACCELERATION_MAX);
+        assert_eq!(soft.len(), normal.len());
+        assert_eq!(normal.len(), strong.len());
+        assert_ne!(soft, normal);
+        assert_ne!(normal, strong);
+        assert!(soft.iter().chain(&normal).chain(&strong).all(|step| {
+            step.0.is_finite()
+                && step.1.is_finite()
+                && step.2.is_finite()
+                && step.1.abs() <= 1.001
+                && step.2.abs() <= 1.001
+        }));
     }
 
     #[test]

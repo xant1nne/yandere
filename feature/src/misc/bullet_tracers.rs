@@ -248,6 +248,7 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
         || config.bullet_impacts
         || config.hit_marker
         || config.hit_effect
+        || config.kill_effect
         || config.fortnite_damage;
     if !any_active {
         clear();
@@ -346,7 +347,13 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
     if config.hit_effect {
         if let Some(latest) = hits.into_iter().flatten().max_by_key(|h| h.at) {
             let age = now.saturating_duration_since(latest.at).as_secs_f32();
-            yandere_render::tracers::draw_hit_effect(dl, viewport, age, config.hit_color);
+            yandere_render::tracers::draw_hit_effect(dl, viewport, age, config.hit_color, config.hit_effect_type);
+        }
+    }
+    if config.kill_effect {
+        if let Some(latest) = hits.into_iter().flatten().filter(|h| h.kill).max_by_key(|h| h.at) {
+            let age = now.saturating_duration_since(latest.at).as_secs_f32();
+            yandere_render::tracers::draw_kill_effect(dl, viewport, age, config.kill_effect_type, latest.seed);
         }
     }
     if config.hit_marker {
