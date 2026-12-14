@@ -132,7 +132,8 @@ pub unsafe fn load(
             return Err("invalid import library name".into());
         }
         let bundled = dependency_dir.join(&library);
-        let use_bundled = if library.starts_with("std-") {
+        let is_std = library.len() >= 4 && library[..4].eq_ignore_ascii_case("std-");
+        let use_bundled = if is_std {
             if !bundled.is_file() {
                 return Err(format!("matching Rust runtime missing: {library}"));
             }
@@ -142,7 +143,9 @@ pub unsafe fn load(
         };
         let path = if use_bundled {
             let raw = bundled.to_string_lossy();
-            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                std::path::PathBuf::from(format!(r"\\{unc}"))
+            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
                 std::path::PathBuf::from(stripped)
             } else {
                 bundled.clone()
@@ -175,8 +178,27 @@ pub unsafe fn load(
                 .unwrap_or_else(|e| e);
             return Err(format!("target failed to load dependency {library}; Win32={error} ({}); path={}; target_signature_policy={policy}",std::io::Error::from_raw_os_error(error as i32),path.display()));
         }
-        let bundled_image = if use_bundled {
-            std::fs::read(&bundled).ok()
+        // Only trust on-disk export RVAs for std-*.dll after confirming the target's mapped
+        // PE header matches the exact file on disk; other DLLs (e.g. vcruntime140.dll) may
+        // already be loaded from another build in the target and must use GetProcAddress.
+        let bundled_image = if is_std {
+            std::fs::read(&bundled).ok().filter(|file| {
+                let Some((nt, timestamp, size_of_image)) = pe::header_identity(file) else {
+                    return false;
+                };
+                let remote_nt = module
+                    .checked_add(0x3c)
+                    .and_then(|addr| process.read_u32(addr).ok());
+                let remote_ts = module
+                    .checked_add(nt + 8)
+                    .and_then(|addr| process.read_u32(addr).ok());
+                let remote_size = module
+                    .checked_add(nt + 80)
+                    .and_then(|addr| process.read_u32(addr).ok());
+                remote_nt == Some(nt as u32)
+                    && remote_ts == Some(timestamp)
+                    && remote_size == Some(size_of_image)
+            })
         } else {
             None
         };

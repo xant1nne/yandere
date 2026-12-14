@@ -13,6 +13,25 @@ fn u32_at(b: &[u8], p: usize) -> Option<u32> {
     ))
 }
 
+/// Returns `(nt_offset, time_date_stamp, size_of_image)` for a valid PE32+ x64 image.
+pub fn header_identity(bytes: &[u8]) -> Option<(usize, u32, u32)> {
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let nt = u32_at(bytes, 0x3c)? as usize;
+    if bytes.get(nt..nt.checked_add(4)?)? != b"PE\0\0" || u16_at(bytes, nt + 4)? != AMD64 {
+        return None;
+    }
+    let optional_size = u16_at(bytes, nt + 20)? as usize;
+    let optional = nt.checked_add(24)?;
+    if optional_size < 240 || u16_at(bytes, optional)? != PE64_MAGIC {
+        return None;
+    }
+    let timestamp = u32_at(bytes, nt + 8)?;
+    let size_of_image = u32_at(bytes, optional + 56)?;
+    Some((nt, timestamp, size_of_image))
+}
+
 pub fn export_rva(bytes: &[u8], wanted: &str) -> Option<usize> {
     if bytes.get(..2)? != b"MZ" {
         return None;
@@ -89,12 +108,16 @@ pub fn export_rva(bytes: &[u8], wanted: &str) -> Option<usize> {
     let function_table = offset(u32_at(bytes, dir + 28)? as usize, functions.checked_mul(4)?)?;
     let name_table = offset(u32_at(bytes, dir + 32)? as usize, names.checked_mul(4)?)?;
     let ordinal_table = offset(u32_at(bytes, dir + 36)? as usize, names.checked_mul(2)?)?;
+    let needed = wanted.len().checked_add(1)?;
     for i in 0..names {
         let name_rva = u32_at(bytes, name_table + i * 4)? as usize;
-        let name_offset = offset(name_rva, wanted.len().checked_add(1)?)?;
-        if bytes.get(name_offset..name_offset + wanted.len())? != wanted.as_bytes()
-            || *bytes.get(name_offset + wanted.len())? != 0
-        {
+        let Some(name_offset) = offset(name_rva, needed) else {
+            continue;
+        };
+        let Some(slice) = bytes.get(name_offset..name_offset + wanted.len()) else {
+            continue;
+        };
+        if slice != wanted.as_bytes() || bytes.get(name_offset + wanted.len()) != Some(&0) {
             continue;
         }
         let ordinal = u16_at(bytes, ordinal_table + i * 2)? as usize;

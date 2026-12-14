@@ -24,9 +24,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowLongPtrW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW,
+    SetWindowLongPtrW, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, WINDOW_EX_STYLE,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use yandere_core::hooks::VTableHook;
 
@@ -348,16 +348,31 @@ unsafe extern "system" fn dummy_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+struct ProbeWindow {
+    hwnd: HWND,
+    instance: HINSTANCE,
+}
+
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = UnregisterClassW(w!("YandereVtableProbe"), Some(self.instance));
+        }
+    }
+}
+
 /// Swapchain только для получения адреса vtable Present. Он не презентуется и
 /// не рисуется — нужен исключительно как «образец» IDXGISwapChain.
-unsafe fn create_vtable_probe() -> Result<IDXGISwapChain, String> {
+unsafe fn create_vtable_probe() -> Result<(IDXGISwapChain, ProbeWindow), String> {
+    let instance = HINSTANCE(GetModuleHandleA(std::ptr::null()));
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(dummy_wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
-        hInstance: Default::default(),
+        hInstance: instance,
         hIcon: Default::default(),
         hCursor: Default::default(),
         hbrBackground: Default::default(),
@@ -365,17 +380,12 @@ unsafe fn create_vtable_probe() -> Result<IDXGISwapChain, String> {
         lpszClassName: w!("YandereVtableProbe"),
         hIconSm: Default::default(),
     };
-    let instance = HINSTANCE(GetModuleHandleA(std::ptr::null()));
-    let class = WNDCLASSEXW {
-        hInstance: instance,
-        ..class
-    };
     RegisterClassExW(&class);
     let hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        WINDOW_EX_STYLE(0),
         w!("YandereVtableProbe"),
         w!("YandereProbe"),
-        WS_POPUP,
+        WS_OVERLAPPEDWINDOW,
         0,
         0,
         1,
@@ -386,6 +396,7 @@ unsafe fn create_vtable_probe() -> Result<IDXGISwapChain, String> {
         None,
     )
     .map_err(|error| format!("probe window failed: {error:?}"))?;
+    let window = ProbeWindow { hwnd, instance };
 
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
@@ -414,21 +425,36 @@ unsafe fn create_vtable_probe() -> Result<IDXGISwapChain, String> {
     let mut device = None;
     let mut context = None;
     let mut feature = D3D_FEATURE_LEVEL_11_0;
-    D3D11CreateDeviceAndSwapChain(
-        None::<&IDXGIAdapter>,
+    let mut last_error = None;
+    for driver in [
         D3D_DRIVER_TYPE_HARDWARE,
-        windows::Win32::Foundation::HMODULE::default(),
-        D3D11_CREATE_DEVICE_FLAG(0),
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        D3D11_SDK_VERSION,
-        Some(&desc),
-        Some(&mut swapchain),
-        Some(&mut device),
-        Some(&mut feature),
-        Some(&mut context),
-    )
-    .map_err(|error| format!("probe swapchain failed: {error:?}"))?;
-    swapchain.ok_or_else(|| "probe swapchain missing".to_string())
+        windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+    ] {
+        match D3D11CreateDeviceAndSwapChain(
+            None::<&IDXGIAdapter>,
+            driver,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&desc),
+            Some(&mut swapchain),
+            Some(&mut device),
+            Some(&mut feature),
+            Some(&mut context),
+        ) {
+            Ok(()) => {
+                if let Some(sc) = swapchain {
+                    return Ok((sc, window));
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(match last_error {
+        Some(error) => format!("probe swapchain failed: {error:?}"),
+        None => "probe swapchain missing".to_string(),
+    })
 }
 
 unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u32) -> i32 {
@@ -665,7 +691,7 @@ pub unsafe fn install() -> Result<(), String> {
     trace("render::install: Menu::new");
     *MENU.lock() = Some(Menu::new());
     trace("render::install: vtable probe");
-    let probe = create_vtable_probe()?;
+    let (probe, _probe_window) = create_vtable_probe()?;
     let raw = probe.as_raw() as usize;
     trace(&format!("render::install: probe swapchain=0x{raw:X}"));
     let table = yandere_core::memory::read_ptr(raw).ok_or("swapchain vtable missing")?;
@@ -682,6 +708,7 @@ pub unsafe fn install() -> Result<(), String> {
     *PRESENT_HOOK.lock() = Some(hook);
     // Probe больше не нужен: vtable находится в dxgi.dll и остаётся пропатченной.
     drop(probe);
+    drop(_probe_window);
     trace("render::install: done");
     Ok(())
 }

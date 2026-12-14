@@ -192,21 +192,30 @@ unsafe fn create_swapchain(hwnd: HWND, width: u32, height: u32) -> Option<IDXGIS
     let mut device = None;
     let mut context = None;
     let mut feature = D3D_FEATURE_LEVEL_11_0;
-    D3D11CreateDeviceAndSwapChain(
-        None::<&IDXGIAdapter>,
+    for driver in [
         D3D_DRIVER_TYPE_HARDWARE,
-        windows::Win32::Foundation::HMODULE::default(),
-        D3D11_CREATE_DEVICE_FLAG(0),
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        D3D11_SDK_VERSION,
-        Some(&desc),
-        Some(&mut swapchain),
-        Some(&mut device),
-        Some(&mut feature),
-        Some(&mut context),
-    )
-    .ok()?;
-    swapchain
+        windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+    ] {
+        if D3D11CreateDeviceAndSwapChain(
+            None::<&IDXGIAdapter>,
+            driver,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&desc),
+            Some(&mut swapchain),
+            Some(&mut device),
+            Some(&mut feature),
+            Some(&mut context),
+        )
+        .is_ok()
+            && swapchain.is_some()
+        {
+            return swapchain;
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

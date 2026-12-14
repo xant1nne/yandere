@@ -60,16 +60,29 @@ fn main() {
     println!("cargo:rustc-env=YANDERE_STD_PATH={}", runtime.display());
     println!("cargo:rustc-env=YANDERE_STD_NAME={}", names[0]);
 
-    // The std DLL is loaded by the target with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`,
-    // so dependencies placed next to it are resolved. Embed the runtime's
-    // non-system dependencies (the MSVC runtime family) so the produced loader
-    // stays self-contained and independent of which Rust toolchain built it.
-    let std_deps = dll_imports(&fs::read(&runtime).expect("read Rust runtime"));
+    // The std DLL and any bundled MSVC runtime DLLs are loaded by the target with
+    // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, so dependencies placed next to them are
+    // resolved. Embed runtime-family dependencies imported by either the payload
+    // or std-*.dll (and their transitive runtime-family imports) so the loader
+    // works on clean Windows 10/11 and LTSC installs without VC++ Redistributable.
+    let mut queue: std::collections::VecDeque<String> = dll_imports(&bytes)
+        .into_iter()
+        .chain(dll_imports(&fs::read(&runtime).expect("read Rust runtime")))
+        .collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(names[0].to_ascii_lowercase());
     let mut generated = String::from("&[\n");
-    for name in &std_deps {
-        if is_runtime_family(name) {
-            match locate_dependency(name, &dir) {
+    while let Some(name) = queue.pop_front() {
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if is_runtime_family(&name) {
+            match locate_dependency(&name, &dir) {
                 Some(path) => {
+                    if let Ok(dep_bytes) = fs::read(&path) {
+                        queue.extend(dll_imports(&dep_bytes));
+                    }
                     let path = path.to_string_lossy().replace('\\', "/");
                     generated.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
                     println!("cargo:rerun-if-changed={path}");
@@ -79,9 +92,9 @@ fn main() {
                      the loader may fail on machines without it"
                 ),
             }
-        } else if !is_system_module(name) {
+        } else if !is_system_module(&name) {
             println!(
-                "cargo:warning=yandere: unexpected non-system std dependency {name}; \
+                "cargo:warning=yandere: unexpected non-system dependency {name}; \
                  not bundled, the loader may fail on machines without it"
             );
         }
