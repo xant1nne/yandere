@@ -25,6 +25,7 @@ struct Loaded {
     ready: bool,
     _image: Allocation,
     _bootstrap: Allocation,
+    _stage: Allocation,
 }
 static LOADED: OnceLock<Mutex<HashMap<Key, Option<Loaded>>>> = OnceLock::new();
 struct Reservation {
@@ -276,6 +277,7 @@ pub unsafe fn load(
     process.protect(bootstrap.address, bootstrap.size, remote::EXECUTE_READ)?;
     process.flush(bootstrap.address, bootstrap.size)?;
     let bootstrap_address = bootstrap.address;
+    let stage_address = stage.address;
     // From publication onward, an OS unwind table/callback may reference this memory.
     load_lock.published = true;
     registry.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -285,6 +287,7 @@ pub unsafe fn load(
             ready: false,
             _image: allocation,
             _bootstrap: bootstrap,
+            _stage: stage,
         }),
     );
     reservation.committed = true;
@@ -307,7 +310,7 @@ pub unsafe fn load(
     loop {
         if thread.wait(POLL_MS)? {
             let exit = thread.exit_code()?;
-            let reached = process.read_u32(stage.address).unwrap_or(0);
+            let reached = process.read_u32(stage_address).unwrap_or(0);
             let init_status = process.read_u32(base + status).unwrap_or(u32::MAX);
             return Err(format!(
                 "initialization thread exited before readiness: 0x{exit:08X}; stage={reached}; init_status={init_status}; base=0x{base:X}"

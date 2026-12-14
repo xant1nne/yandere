@@ -5,7 +5,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
@@ -225,7 +224,11 @@ unsafe extern "system" fn on_exception(pointers: *mut c_void) -> i32 {
                 raw_stack_trace(pointers.context),
                 module_bases()
             );
-            if let Ok(mut file) = OpenOptions::new().append(true).open(log_path()) {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path())
+            {
                 let _ = file.write_all(line.as_bytes());
                 let _ = file.flush();
             }
@@ -235,10 +238,12 @@ unsafe extern "system" fn on_exception(pointers: *mut c_void) -> i32 {
 }
 
 pub fn install_exception_logger() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| unsafe {
-        AddVectoredExceptionHandler(1, on_exception);
-    });
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !INSTALLED.swap(true, Ordering::AcqRel) {
+        unsafe {
+            AddVectoredExceptionHandler(1, on_exception);
+        }
+    }
 }
 
 fn log_path() -> PathBuf {

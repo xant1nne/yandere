@@ -556,8 +556,8 @@ unsafe extern "system" fn deferred_init(_: *mut c_void) -> u32 {
 #[no_mangle]
 pub extern "system" fn yd_entry(_base: *mut c_void) -> u32 {
     diag::set_base(_base as usize);
-    diag::init();
     diag::install_exception_logger();
+    diag::init();
     diag::log(&format!("yd_entry base=0x{:X}", _base as usize));
 
     #[link(name = "kernel32")]
