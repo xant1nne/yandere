@@ -234,11 +234,20 @@ pub unsafe fn load(
         }
     }
     process.flush(base, image.bytes.len())?;
+    let stage = process.allocate(4)?;
+    let emit_stage = |code: &mut Vec<u8>, value: u32| {
+        code.extend_from_slice(&[0x48, 0xb8]);
+        code.extend_from_slice(&(stage.address as u64).to_le_bytes());
+        code.extend_from_slice(&[0xc7, 0x00]);
+        code.extend_from_slice(&value.to_le_bytes());
+    };
     let mut code = vec![0x48, 0x83, 0xec, 0x28];
+    emit_stage(&mut code, 1);
     for callback in callbacks {
         remote::emit_call(&mut code, base + callback, [base, 1, MANUAL_ATTACH_COOKIE]);
     }
     if image.entry != 0 {
+        emit_stage(&mut code, 2);
         remote::emit_call(
             &mut code,
             base + image.entry,
@@ -248,6 +257,7 @@ pub unsafe fn load(
             0x85, 0xc0, 0x75, 0x0a, 0xb8, 1, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
         ]);
     }
+    emit_stage(&mut code, 3);
     remote::emit_call(&mut code, base + entry, [base, 0, 0]);
     code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
     let code_end = code.len();
@@ -296,9 +306,11 @@ pub unsafe fn load(
     let started = std::time::Instant::now();
     loop {
         if thread.wait(POLL_MS)? {
+            let exit = thread.exit_code()?;
+            let reached = process.read_u32(stage.address).unwrap_or(0);
+            let init_status = process.read_u32(base + status).unwrap_or(u32::MAX);
             return Err(format!(
-                "initialization thread exited before readiness: 0x{:08X}",
-                thread.exit_code()?
+                "initialization thread exited before readiness: 0x{exit:08X}; stage={reached}; init_status={init_status}; base=0x{base:X}"
             ));
         }
         match process.read_u32(base + status)? {
