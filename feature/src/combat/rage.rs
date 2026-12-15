@@ -1,16 +1,144 @@
-// Rage: current/forecast pose scan -> scope/stop -> RCS -> indexed shot.
+// Rage: current/forecast pose scan -> ForceShot refinement -> scope/stop -> limiters -> RCS -> indexed shot.
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use yandere_config::offsets::{
     PAWN_SCOPED, PAWN_WEAPON_SERVICES, WEAPON_DEF_INDEX, WEAPON_SERVICE_ACTIVE,
 };
 use yandere_core::entity::EntityList;
-use yandere_core::math::QAngle;
+use yandere_core::math::{QAngle, Vec3};
 use yandere_core::memory;
 use yandere_core::pawn::Pawn;
 use yandere_core::state::GameState;
-use yandere_core::usercmd::{UserCmd, IN_ATTACK, IN_ATTACK2};
+use yandere_core::usercmd::{UserCmd, IN_ATTACK, IN_ATTACK2, IN_DUCK};
 
+use super::autostop::AutoStopOptions;
+use super::dump_rules::{
+    self, AutoRevolverAction, AutoRevolverState, KnifeAttack, LimiterConfig, LimiterState,
+};
 use super::scan::{self, ScanConfig};
 use super::{Decision, Reason};
+
+static LIMITER_STATE: Mutex<LimiterState> = Mutex::new(LimiterState::new());
+static AUTO_REVOLVER: Mutex<AutoRevolverState> = Mutex::new(AutoRevolverState::new());
+static REVOLVER_COCKING: AtomicBool = AtomicBool::new(false);
+
+static LAST_TRACKED_TARGET: Mutex<Option<usize>> = Mutex::new(None);
+
+pub fn is_revolver_cocking() -> bool {
+    REVOLVER_COCKING.load(Ordering::Relaxed)
+}
+
+pub fn reset() {
+    LIMITER_STATE.lock().reset();
+    AUTO_REVOLVER.lock().reset();
+    REVOLVER_COCKING.store(false, Ordering::Relaxed);
+    *LAST_TRACKED_TARGET.lock() = None;
+}
+
+fn is_knife_def(def: i16) -> bool {
+    matches!(def, 41 | 42 | 59 | 500..=526)
+}
+
+fn enemy_eye_yaw(address: usize) -> f32 {
+    let Some(offset) = super::weapon::field("C_CSPlayerPawn", "m_angEyeAngles") else {
+        return f32::NAN;
+    };
+    unsafe { memory::read::<f32>(address + offset + 4).unwrap_or(f32::NAN) }
+}
+
+fn run_knifebot(cmd: UserCmd, state: &GameState, silent: bool) -> Option<Decision> {
+    let eye = UserCmd::local_eye_position()?;
+    let snapshot = state.snapshot();
+    if snapshot.local_address == 0 || !snapshot.local_alive {
+        return None;
+    }
+    let mut best: Option<(f32, KnifeAttack, QAngle, Vec3, super::Target)> = None;
+    for player in &snapshot.players {
+        if !player.alive || !player.enemy || player.address == snapshot.local_address {
+            continue;
+        }
+        let center = if player.collision_valid {
+            Vec3::new(
+                (player.bounds_min.x + player.bounds_max.x) * 0.5,
+                (player.bounds_min.y + player.bounds_max.y) * 0.5,
+                (player.bounds_min.z + player.bounds_max.z) * 0.5,
+            )
+        } else {
+            player.origin.add(Vec3::new(0.0, 0.0, 42.0))
+        };
+        let dist = eye.distance_to(center);
+        let Some((attack, angles)) = dump_rules::evaluate_knife_target(
+            eye,
+            center,
+            enemy_eye_yaw(player.address),
+            player.health,
+            player.armor > 0,
+        ) else {
+            continue;
+        };
+        let Some(hit) =
+            yandere_core::trace::shot_trace_checked(eye, center.sub(eye), snapshot.local_address)
+        else {
+            continue;
+        };
+        if hit.hit_entity != player.address && hit.fraction < 0.95 {
+            continue;
+        }
+        let tgt = super::Target {
+            index: player.index,
+            address: player.address,
+            origin: player.origin,
+            velocity: player.velocity,
+            health: player.health,
+            score: super::target::score(player, eye),
+        };
+        if best.as_ref().is_none_or(|(d, _, _, _, _)| dist < *d) {
+            best = Some((dist, attack, angles, center, tgt));
+        }
+    }
+    let (_, attack, angles, point, tgt) = best?;
+    let want = angles.normalized();
+    if silent {
+        crate::misc::camera::request_silent_view();
+    } else if !super::silent::apply_angles(want) {
+        return Some(Decision {
+            fire: false,
+            target: Some(tgt),
+            point,
+            angles: want,
+            hitchance: 100.0,
+            damage: 0.0,
+            reason: Reason::WriteFailed,
+        });
+    }
+    let button = match attack {
+        KnifeAttack::Primary => IN_ATTACK,
+        KnifeAttack::Secondary => IN_ATTACK2,
+    };
+    let written = cmd.set_shot_view_angles(want)
+        && cmd.press_button(button)
+        && cmd.push_subtick_button(button, 0.0, true);
+    let reason = if written {
+        Reason::Ready
+    } else {
+        Reason::WriteFailed
+    };
+    super::report(reason);
+    Some(Decision {
+        fire: written,
+        target: Some(tgt),
+        point,
+        angles: want,
+        hitchance: 100.0,
+        damage: if attack == KnifeAttack::Secondary {
+            55.0
+        } else {
+            34.0
+        },
+        reason,
+    })
+}
 
 pub(crate) fn active_weapon_def_index() -> Option<i16> {
     unsafe {
@@ -80,10 +208,20 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
     let group = active_group(rb);
     let spread_mode = rb.spread_mode.min(2);
     let no_spread = rb.no_spread || spread_mode == 2;
+    let effective_fov = if rb.limiters {
+        group.max_fov.min(rb.aim_fov.clamp(1.0, 180.0))
+    } else {
+        group.max_fov
+    };
+    let max_pen = if rb.limiters {
+        rb.max_walls.clamp(0, 6) as usize
+    } else {
+        6
+    };
     let cfg = ScanConfig {
         legit_zones: None,
         shot_tick,
-        max_fov: group.max_fov,
+        max_fov: effective_fov,
         hitchance_target: if group.hitchance_override {
             group.hitchance_override_value
         } else {
@@ -96,7 +234,15 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
         },
         lethal_damage: group.lethal_damage,
         extrapolation_ticks: if group.extrapolation {
-            group.extrapolation_ticks.clamp(
+            let base = group.extrapolation_ticks;
+            let adapted = if group.ping_extrapolation {
+                let ping_ms = state.snapshot().local_ping;
+                let ping_ticks = ((ping_ms as f32 * 0.5) / 15.625).round() as i32;
+                base.max(ping_ticks)
+            } else {
+                base
+            };
+            adapted.clamp(
                 super::math::MIN_EXTRAPOLATION_TICKS,
                 super::math::MAX_EXTRAPOLATION_TICKS,
             ) as usize
@@ -114,7 +260,11 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
         point_scale: group.pointscale / 100.0,
         dynamic_pointscale: group.dynamic_pointscale,
         hitboxes: group.hitboxes,
-        allow_autowall: true,
+        allow_autowall: max_pen > 0,
+        max_penetration_traces: max_pen,
+        force_shot: group.force_shot,
+        force_shot_hitchance: group.force_shot_hitchance,
+        double_precision: group.double_precision,
         require_ready: true,
         seeded_spread: spread_mode == 1,
         no_spread,
@@ -138,12 +288,46 @@ pub fn run(
     let auto_fire = rb.auto_fire;
     let silent = rb.silent;
     let no_spread = rb.no_spread || rb.spread_mode.min(2) == 2;
+    let knifebot = rb.knifebot;
+    let auto_revolver = rb.auto_revolver;
+    let duck_peek_assist = rb.duck_peek_assist;
+    let limiter_cfg = LimiterConfig {
+        enabled: rb.limiters,
+        aim_speed_deg_per_sec: rb.aim_speed,
+        reaction_time_ms: rb.reaction_time_ms,
+        kill_delay_ms: rb.kill_delay_ms,
+    };
+    let limiter_fov = rb.aim_fov.clamp(1.0, 180.0);
+    let weapon_def = active_weapon_def_index();
+    if knifebot && weapon_def.is_some_and(is_knife_def) {
+        drop(settings);
+        return run_knifebot(cmd, state, silent);
+    }
     // Do not inherit the menu's selected firearm group while holding utility.
-    active_weapon_def_index().and_then(group_index_for_weapon)?;
+    if weapon_def != Some(64) {
+        AUTO_REVOLVER.lock().reset();
+    }
+    weapon_def.and_then(group_index_for_weapon)?;
     let group = active_group(rb);
-    let autostop_ground = group.autostop;
-    let autostop_air = group.air_autostop;
-    let max_fov = group.max_fov;
+    let stop_options = AutoStopOptions {
+        ground: group.autostop,
+        air: group.air_autostop,
+        between_shots: group.stop_between_shots,
+        on_land: group.stop_on_land,
+    };
+    let auto_scope = group.auto_scope;
+    let delay_shot = group.delay_shot;
+    let delay_shot_damage = group.delay_shot_damage;
+    let min_damage = if group.min_damage_override {
+        group.min_damage_override_value
+    } else {
+        group.min_damage
+    } as f32;
+    let max_fov = if limiter_cfg.enabled {
+        group.max_fov.min(limiter_fov)
+    } else {
+        group.max_fov
+    };
     let required_chance = if group.hitchance_override {
         group.hitchance_override_value
     } else {
@@ -151,7 +335,63 @@ pub fn run(
     };
     drop(settings);
 
+    // Detect if the previously engaged target died so kill_delay engages cleanly.
+    if limiter_cfg.enabled {
+        let mut tracked = LAST_TRACKED_TARGET.lock();
+        if let Some(prev_addr) = *tracked {
+            let snap = state.snapshot();
+            let still_alive = snap
+                .players
+                .iter()
+                .any(|p| p.address == prev_addr && p.alive);
+            if !still_alive {
+                *tracked = None;
+                LIMITER_STATE
+                    .lock()
+                    .note_target_killed(Instant::now(), limiter_cfg.kill_delay_ms);
+            }
+        }
+    }
+
+    let apply_auto_revolver = |fired: bool| {
+        REVOLVER_COCKING.store(false, Ordering::Relaxed);
+        if !auto_revolver || weapon_def != Some(64) {
+            return;
+        }
+        if fired {
+            AUTO_REVOLVER.lock().reset();
+            return;
+        }
+        let Some(rev) = super::weapon::revolver_state(cmd.client_tick()) else {
+            AUTO_REVOLVER.lock().reset();
+            return;
+        };
+        let ping_ms = state.snapshot().local_ping;
+        let manual_secondary = cmd.buttons() & IN_ATTACK2 != 0;
+        let action = AUTO_REVOLVER.lock().update(
+            rev.tick,
+            rev.next_primary_tick,
+            rev.postpone_ready_tick,
+            rev.clip,
+            rev.in_reload,
+            ping_ms,
+            manual_secondary,
+        );
+        match action {
+            AutoRevolverAction::HoldAttack => {
+                REVOLVER_COCKING.store(true, Ordering::Relaxed);
+                let _ = cmd.press_button(IN_ATTACK);
+            }
+            AutoRevolverAction::ReleaseAttack => {
+                let _ = cmd.remove_buttons(IN_ATTACK);
+                let _ = cmd.push_subtick_button(IN_ATTACK, 0.0, false);
+            }
+            AutoRevolverAction::None => {}
+        }
+    };
+
     if !auto_fire && cmd.buttons() & IN_ATTACK == 0 {
+        apply_auto_revolver(false);
         return None;
     }
 
@@ -161,22 +401,24 @@ pub fn run(
         cmd.primary_shot_tick(),
     );
 
-    let needs_scope = decision.target.is_some()
+    let needs_scope = auto_scope
+        && decision.target.is_some()
         && matches!(decision.reason, Reason::Ready | Reason::LowChance)
         && is_sniper_unscoped();
 
+    let stop_allowed = stop_options.ground
+        || stop_options.air
+        || stop_options.between_shots
+        || stop_options.on_land;
+    let stop_reason = decision.reason == Reason::LowChance
+        || (stop_options.between_shots && decision.reason == Reason::WeaponNotReady);
     // Both stop modes use the selected target's measured HC, without an apex gate.
-    if (autostop_ground || autostop_air)
-        && decision.target.is_some()
-        && decision.reason == Reason::LowChance
-        && !needs_scope
-    {
-        if super::autostop::apply(
+    if stop_allowed && decision.target.is_some() && stop_reason && !needs_scope {
+        if super::autostop::apply_with_options(
             cmd,
             decision.hitchance,
             required_chance as f32,
-            autostop_ground,
-            autostop_air,
+            stop_options,
         ) {
             strafe.cancel();
         }
@@ -194,12 +436,48 @@ pub fn run(
     }
 
     if !decision.fire || decision.target.is_none() {
+        apply_auto_revolver(false);
         return Some(decision);
+    }
+
+    let target = decision.target.unwrap();
+
+    // Delay-shot gate: hold fire briefly while target moves fast and HC is unsettled.
+    if dump_rules::should_delay_shot(
+        delay_shot,
+        delay_shot_damage,
+        decision.hitchance,
+        required_chance as f32,
+        decision.damage,
+        min_damage,
+        target.health,
+        target.velocity,
+    ) {
+        apply_auto_revolver(false);
+        decision.fire = false;
+        decision.reason = Reason::LowChance;
+        super::report(decision.reason);
+        return Some(decision);
+    }
+
+    // Limiter reaction-time / kill-delay gate.
+    if limiter_cfg.enabled {
+        *LAST_TRACKED_TARGET.lock() = Some(target.address);
+        if !LIMITER_STATE
+            .lock()
+            .allow_fire(target.address, Instant::now(), limiter_cfg)
+        {
+            apply_auto_revolver(false);
+            decision.fire = false;
+            decision.reason = Reason::WeaponNotReady;
+            super::report(decision.reason);
+            return Some(decision);
+        }
     }
 
     // When NoSpread is active, aim punch was already subtracted before the seed
     // search in scan.rs so the final shot angle preserves the exact server seed.
-    let want = if no_spread {
+    let mut want = if no_spread {
         decision.angles.normalized()
     } else {
         let Some((_, _, punch)) = super::weapon::aim_punch() else {
@@ -215,6 +493,31 @@ pub fn run(
         )
         .normalized()
     };
+
+    // Limiter angular slew clamp (aim_speed): step smoothly toward target before firing.
+    if limiter_cfg.enabled && limiter_cfg.aim_speed_deg_per_sec > 0.0 {
+        if let Some(current_view) = super::local_view_angles() {
+            let (stepped, reached) =
+                dump_rules::step_aim_angles(current_view, want, limiter_cfg.aim_speed_deg_per_sec);
+            want = stepped;
+            if !reached {
+                if !silent {
+                    let _ = super::silent::apply_angles(want);
+                }
+                decision.fire = false;
+                decision.angles = want;
+                decision.reason = Reason::WeaponNotReady;
+                super::report(decision.reason);
+                return Some(decision);
+            }
+        }
+    }
+
+    // Duck-peek assist: release crouch on the ready shot tick for a clean peek-shot.
+    if duck_peek_assist && cmd.buttons() & IN_DUCK != 0 {
+        let _ = cmd.remove_buttons(IN_DUCK);
+        let _ = cmd.push_subtick_button(IN_DUCK, 0.0, false);
+    }
 
     // The scan may spend a couple of milliseconds in traces/seed search.  Recheck
     // against the current physical camera immediately before a silent command write;
@@ -244,11 +547,13 @@ pub fn run(
         cmd.set_shot_view_angles(want)
     };
     if written {
+        apply_auto_revolver(true);
         super::antiaim::after_rage_shot(cmd, state, want);
         if let Some(target) = decision.target {
             crate::event_feed::note_intent(target.address);
         }
     } else {
+        apply_auto_revolver(false);
         decision.fire = false;
         decision.reason = Reason::WriteFailed;
         super::report(decision.reason);

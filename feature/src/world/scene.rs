@@ -4,8 +4,8 @@
 // Fire area is read-only. World color only writes after MutationGuard is
 // acquired, and every cached original value is restored when the toggle is off.
 use parking_lot::Mutex;
-use std::mem::MaybeUninit;
 use std::hash::{Hash, Hasher};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -695,13 +695,21 @@ pub fn sync_settings(state: &GameState) {
     } else {
         1.0
     };
-    let light_color = if night { [112, 138, 190, 255] } else { ambience.lighting_color };
+    let light_color = if night {
+        [112, 138, 190, 255]
+    } else {
+        ambience.lighting_color
+    };
     LIGHT_COLOR.store(u32::from_le_bytes(light_color), Ordering::Relaxed);
     LIGHT_INTENSITY.store(light_intensity.to_bits(), Ordering::Relaxed);
     LIGHT_ENABLED.store(night || (allowed && ambience.lighting), Ordering::Release);
     let sky_remove = allowed && ambience.remove_3d_skybox;
     let sky_tint = night || (allowed && ambience.skybox_color);
-    let sky_color = if night { [40, 54, 88, 255] } else { ambience.sky_color };
+    let sky_color = if night {
+        [40, 54, 88, 255]
+    } else {
+        ambience.sky_color
+    };
     let fog_override = night || (allowed && (ambience.fog || ambience.remove_skybox_fog));
     let fog_remove = ambience.remove_skybox_fog;
     let fog_end = if ambience.fog_end.is_finite() {
@@ -718,7 +726,11 @@ pub fn sync_settings(state: &GameState) {
     } else {
         0.25
     };
-    let fog_color = if night { [25, 35, 58, 255] } else { ambience.fog_color };
+    let fog_color = if night {
+        [25, 35, 58, 255]
+    } else {
+        ambience.fog_color
+    };
     let world_color = if night {
         let floor = 1.0 - night_strength * 0.68;
         [

@@ -75,6 +75,7 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
     crate::movement::recorder::needs_commands()
         || misc.allow_writes
             && (misc.autostrafe
+                || misc.movement.strafe_assist
                 || misc.movement.movement_fix
                 || misc.movement.mini_jump
                 || misc.movement.edgejump
@@ -109,7 +110,7 @@ mod command_gate_tests {
         settings.misc.bhop = false;
         settings.misc.autostrafe = false;
         settings.misc.allow_writes = true;
-        settings.misc.movement.strafe_assist = true;
+        settings.misc.movement.strafe_assist = false;
         settings.misc.movement.movement_fix = false;
         assert!(!requires_command(&settings));
         settings.misc.movement.movement_fix = true;
@@ -131,7 +132,7 @@ mod command_gate_tests {
         settings.misc.movement.jumpbug = false;
         settings.misc.allow_writes = true;
         assert!(!requires_command(&settings));
-        for index in 0..6 {
+        for index in 0..7 {
             let mut enabled = settings.clone();
             match index {
                 0 => enabled.misc.bhop = true,
@@ -139,9 +140,14 @@ mod command_gate_tests {
                 2 => enabled.misc.movement.mini_jump = true,
                 3 => enabled.misc.movement.edgejump = true,
                 4 => enabled.misc.movement.jumpbug = true,
-                _ => enabled.misc.movement.slow_walk = true,
+                5 => enabled.misc.movement.slow_walk = true,
+                _ => enabled.misc.movement.strafe_assist = true,
             }
             assert!(requires_command(&enabled));
+            assert!(needs_command_data(&enabled, yandere_core::usercmd::IN_JUMP));
+            if index == 6 {
+                assert!(needs_command_data(&enabled, 0));
+            }
             enabled.misc.allow_writes = false;
             assert!(!requires_command(&enabled));
         }
@@ -221,6 +227,7 @@ pub fn on_create_move_with_movement(
     }
     if yandere_render::menu::is_menu_open() || !crate::movement::game_has_input_focus() {
         super::legit::reset();
+        super::rage::reset();
         crate::movement::autopeek::reset();
         // Let movement clear its toggle/detection state through its existing blocked-input path.
         super::report(super::Reason::InputBlocked);
@@ -230,6 +237,7 @@ pub fn on_create_move_with_movement(
     }
     if !allowed || !mutation::is_allowed() {
         super::legit::reset();
+        super::rage::reset();
         crate::movement::autopeek::reset();
         crate::movement::recorder::capture(cmd, state);
         return;
@@ -258,6 +266,7 @@ pub fn on_create_move_with_movement(
     }
 
     if !rage_enabled {
+        super::rage::reset();
         let started = std::time::Instant::now();
         super::legit::run(cmd, state, &mut quantized_strafe);
         let elapsed = started.elapsed().as_micros() as u64;
@@ -267,8 +276,9 @@ pub fn on_create_move_with_movement(
         if crate::movement::autopeek::on_create_move(cmd, state, false) {
             quantized_strafe.cancel();
         }
-        // Anti-aim controls are hidden from the menu; never apply stale AA flags from old profiles.
-        let _ = (exclusive_movement, before);
+        if !exclusive_movement {
+            super::antiaim::apply_with_tick(cmd, state, before);
+        }
         publish_strafe(quantized_strafe, cmd, state, initial);
         return;
     }
@@ -281,9 +291,14 @@ pub fn on_create_move_with_movement(
     PROFILE_EVAL_MAX.fetch_max(eval_us, Ordering::Relaxed);
     PROFILE_EVAL_CALLS.fetch_add(1, Ordering::Relaxed);
     let rage_fired = decision.is_some_and(|d| d.fire && d.target.is_some());
+    if rage_fired {
+        quantized_strafe.cancel();
+    }
     if crate::movement::autopeek::on_create_move(cmd, state, rage_fired) {
         quantized_strafe.cancel();
     }
-    let _ = (rage_fired, exclusive_movement, before);
+    if !rage_fired && !exclusive_movement {
+        super::antiaim::apply_with_tick_ex(cmd, state, before, super::rage::is_revolver_cocking());
+    }
     publish_strafe(quantized_strafe, cmd, state, initial);
 }

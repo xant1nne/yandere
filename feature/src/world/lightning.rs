@@ -227,15 +227,17 @@ pub fn on_frame(state: &GameState) {
     if !wanted && STORM.get().is_none() {
         return;
     }
-    let (valid, origin, pawn) = {
+    let (valid, origin) = {
         let Some(snapshot) = state.try_snapshot() else {
             return;
         };
-        (
-            snapshot.valid,
-            snapshot.local_origin,
-            snapshot.local_address,
-        )
+        (snapshot.valid, snapshot.local_origin)
+    };
+    let in_map = yandere_core::engine::is_in_map();
+    let live_pawn = if in_map {
+        unsafe { yandere_core::pawn::Pawn::local() }
+    } else {
+        None
     };
     let mut storm = STORM.get_or_init(|| Mutex::new(Storm::new())).lock();
     let manager = weather::manager_token();
@@ -245,8 +247,16 @@ pub fn on_frame(state: &GameState) {
         storm.manager = manager;
         storm.next = None;
     }
-    if !wanted || !valid || !weather::is_active() || manager == 0 {
-        storm.clear(manager != 0);
+    let Some(live_pawn) = live_pawn else {
+        storm.clear(false);
+        storm.audio.close();
+        storm.next = None;
+        ACTIVE_BEAMS.store(0, Ordering::Relaxed);
+        scene::set_lightning_flash(color, 0.0);
+        return;
+    };
+    if !wanted || !valid || !in_map || !weather::is_active() || manager == 0 {
+        storm.clear(in_map && manager != 0);
         storm.audio.close();
         storm.next = None;
         ACTIVE_BEAMS.store(0, Ordering::Relaxed);
@@ -314,9 +324,10 @@ pub fn on_frame(state: &GameState) {
     if trace::available() {
         let from = Vec3::new(ground.x, ground.y, ground.z + 512.0);
         let delta = Vec3::new(0.0, 0.0, -2012.0);
-        let hit = trace::trace(from, delta, pawn, trace::MASK_SOLID);
-        if (0.0..1.0).contains(&hit.fraction) {
-            ground = from.add(delta.scale(hit.fraction));
+        if let Some(hit) = trace::trace_checked(from, delta, live_pawn.address, trace::MASK_SOLID) {
+            if (0.0..1.0).contains(&hit.fraction) {
+                ground = from.add(delta.scale(hit.fraction));
+            }
         }
     }
     let rgb = Vec3::new(color[0] as f32, color[1] as f32, color[2] as f32);

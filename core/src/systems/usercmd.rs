@@ -417,10 +417,11 @@ impl UserCmd {
     /// Read the current manager/sequence. Compare snapshots before and after
     /// CreateMove with from_new_ring_command; the pre-call slot is not new input.
     pub fn local_ring_cursor() -> Option<(usize, i32)> {
-        if modules::build_supported() != Some(true) {
+        if modules::build_supported() != Some(true) || !crate::engine::is_in_map() {
             return None;
         }
         let controller = unsafe { crate::pawn::Pawn::local()?.controller()? };
+        unsafe { memory::read_ptr(controller)? };
         let address = modules::module_base("client.dll")? + GET_COMMAND_MANAGER_RVA;
         if unsafe { memory::read::<[u8; 8]>(address) }
             != Some([0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x48])
@@ -458,8 +459,12 @@ impl UserCmd {
     /// # Safety
     /// Call only in the live CreateMove callback for this local controller.
     pub unsafe fn current_engine_command(sequence: i32) -> Option<Self> {
+        if !crate::engine::is_in_map() {
+            return None;
+        }
         let address = CURRENT_COMMAND_GETTER.get().copied().flatten()?;
         let controller = crate::pawn::Pawn::local()?.controller()?;
+        memory::read_ptr(controller)?;
         let get: unsafe extern "system" fn(usize, i32) -> usize = std::mem::transmute(address);
         let command = get(controller, sequence);
         if memory::read::<i32>(command.checked_add(CMD_COMMAND_NUMBER)?) != Some(sequence) {
@@ -494,9 +499,9 @@ impl UserCmd {
 
     /// Publish explicitly timed `(when, yaw_delta)` quantized air-strafe subticks for
     /// `sv_quantize_movement_input 1` + `sv_subtick_movement_view_angles 1` servers:
-    /// holds the nearest 8-way digital base `(base_fwd, base_side)` while rotating
-    /// the subtick movement frame via incremental `SUBTICK_YAW_DELTA` (`has_bits |= 0x40`)
-    /// and restores `yaw_delta = 0.0` at `LAST_SUBTICK_WHEN`.
+    /// holds the nearest 8-way digital base `(base_fwd, base_side)` while setting
+    /// the subtick movement frame via absolute `SUBTICK_YAW_DELTA` (`has_bits |= 0x40`)
+    /// relative to `base->viewangles.yaw` and restoring `yaw_delta = 0.0` at `LAST_SUBTICK_WHEN`.
     pub fn timed_quantized_strafe_trajectory(
         self,
         steps: &[(f32, f32)],
@@ -611,20 +616,20 @@ impl UserCmd {
                 guarded_write(step + PB_HAS_BITS, flags & !0x58);
                 guarded_write(step + PB_CACHED_BITS, 0u32);
             }
-            let mut running_yaw = 0.0f32;
+            let mut last_yaw = 0.0f32;
             let mut written = Vec::with_capacity(extra);
             for (i, &(when, target_yaw)) in steps.iter().enumerate() {
-                let yaw_delta = crate::math::angle_diff(target_yaw, running_yaw);
-                if i > 0 && yaw_delta.abs() < 1e-4 {
+                let target_yaw = crate::math::normalize_angle(target_yaw);
+                if i > 0 && crate::math::angle_diff(target_yaw, last_yaw).abs() < 1e-4 {
                     discarded.push(entries[count as usize + i]);
                     continue;
                 }
                 let step = entries[count as usize + i];
-                running_yaw = crate::math::angle_diff(running_yaw + yaw_delta, 0.0);
+                last_yaw = target_yaw;
                 guarded_write(step + SUBTICK_BUTTON, 0u64);
                 guarded_write(step + SUBTICK_PRESSED, false);
                 guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
-                guarded_write(step + SUBTICK_YAW_DELTA, yaw_delta);
+                guarded_write(step + SUBTICK_YAW_DELTA, target_yaw);
                 if i == 0 {
                     let df = base_axes.0 - initial.0;
                     let ds = base_axes.1 - initial.1;
@@ -636,7 +641,7 @@ impl UserCmd {
                     if ds != 0.0 {
                         flags |= 0x10;
                     }
-                    if yaw_delta != 0.0 {
+                    if target_yaw.abs() >= 1e-4 {
                         flags |= 0x40;
                     }
                     guarded_write(step + PB_HAS_BITS, flags);
@@ -648,13 +653,12 @@ impl UserCmd {
                 written.push(step);
             }
             let restore = entries[count as usize + steps.len()];
-            let restore_delta = crate::math::angle_diff(0.0, running_yaw);
-            if restore_delta.abs() >= 1e-4 {
+            if last_yaw.abs() >= 1e-4 {
                 guarded_write(restore + SUBTICK_BUTTON, 0u64);
                 guarded_write(restore + SUBTICK_PRESSED, false);
                 guarded_write(restore + SUBTICK_WHEN, LAST_SUBTICK_WHEN);
                 guarded_write(restore + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-                guarded_write(restore + SUBTICK_YAW_DELTA, restore_delta);
+                guarded_write(restore + SUBTICK_YAW_DELTA, 0.0f32);
                 guarded_write(restore + PB_HAS_BITS, 0x44u32);
                 guarded_write(restore + PB_CACHED_BITS, 0u32);
                 written.push(restore);
@@ -879,9 +883,7 @@ impl UserCmd {
             active_count as i32,
         );
         let terminal = *moves.last().unwrap();
-        self.set_forward_move(terminal.0)
-            && self.set_side_move(terminal.1)
-            && self.sync_movement_buttons()
+        self.set_forward_move(terminal.1) && self.set_side_move(terminal.2)
     }
     /// Only these fields enter the native move-CRC payload.
     pub fn crc_state(self) -> Option<([u64; 3], [u32; 3])> {
@@ -1579,8 +1581,8 @@ impl UserCmd {
         }
     }
 
-    /// Clears engine-generated subtick moves (`m_current_size = 0`) before feature
-    /// producers run, 1:1 with `subtick/project/core/systems/impl/input.cpp:293-295`.
+    /// Clears non-attack button and view-angle bits on engine-generated subtick
+    /// moves in place, 1:1 with `wallbang-main/project/core/systems/impl/input.cpp:166-186`.
     pub fn desubtick(self) -> bool {
         let Some(guard) = crate::mutation::acquire() else {
             return false;
@@ -1588,7 +1590,47 @@ impl UserCmd {
         if crate::modules::build_supported() != Some(true) {
             return false;
         }
-        self.clear_subtick_list(&guard)
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return false;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let Some(count) = read_command::<i32>(field + REPEATED_COUNT)
+                .filter(|count| (0..=MAX_SUBTICK_STEPS).contains(count))
+            else {
+                return false;
+            };
+            if count == 0 {
+                return true;
+            }
+            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                return false;
+            };
+            for index in 0..count as usize {
+                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                    return false;
+                };
+                let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                    return false;
+                };
+                if flags & 0x1 == 0 {
+                    continue;
+                }
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                if button == IN_ATTACK || button == IN_ATTACK2 {
+                    continue;
+                }
+                if !guard.write(
+                    step + PB_HAS_BITS,
+                    flags & !(0x1u32 | 0x2 | 0x4 | 0x20 | 0x40),
+                ) || !guard.write(step + PB_CACHED_BITS, 0u32)
+                {
+                    return false;
+                }
+            }
+            true
+        }
     }
 
     fn clear_subtick_list(self, guard: &crate::mutation::MutationGuard) -> bool {
@@ -1905,6 +1947,17 @@ impl UserCmd {
     }
 
     pub fn set_antiaim_angles_with_fix(self, angles: QAngle, fix_movement: bool) -> bool {
+        self.set_antiaim_angles_grounded(angles, fix_movement, true)
+    }
+
+    /// Ground-aware AA pose writer (neverlose `usercmd::write_angles` / wallbang `antiaim::correct_movement`):
+    /// directional buttons are only rewritten while grounded; airborne keys must stay as pressed.
+    pub fn set_antiaim_angles_grounded(
+        self,
+        angles: QAngle,
+        history: bool,
+        grounded: bool,
+    ) -> bool {
         unsafe {
             let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
                 return false;
@@ -1937,7 +1990,7 @@ impl UserCmd {
                 }
             }
         }
-        self.write_view_angles(angles, fix_movement)
+        self.write_view_angles_ex(angles, history, grounded)
     }
 
     /// Read-only final input-history sample for command lifecycle diagnostics.
@@ -2277,6 +2330,10 @@ impl UserCmd {
     }
 
     fn write_view_angles(self, angles: QAngle, history: bool) -> bool {
+        self.write_view_angles_ex(angles, history, true)
+    }
+
+    fn write_view_angles_ex(self, angles: QAngle, history: bool, sync_buttons: bool) -> bool {
         if ![angles.pitch, angles.yaw, angles.roll]
             .iter()
             .all(|v| v.is_finite())
@@ -2329,10 +2386,13 @@ impl UserCmd {
                         old.yaw,
                         angles.yaw,
                     ) {
-                        ok &= self.set_forward_move(forward);
-                        ok &= self.set_side_move(side);
+                        let limit = forward.abs().max(side.abs()).max(1.0);
+                        ok &= self.set_forward_move(forward / limit);
+                        ok &= self.set_side_move(side / limit);
                         ok &= self.rotate_movement_events(old.yaw, angles.yaw);
-                        ok &= self.sync_movement_buttons();
+                        if sync_buttons {
+                            ok &= self.sync_movement_buttons();
+                        }
                     }
                 }
             }
@@ -3804,6 +3864,14 @@ mod shot_history_tests {
                         (result.0 - moves[STEP_COUNT - 1].0).abs() < 0.0001
                             && (result.1 - moves[STEP_COUNT - 1].1).abs() < 0.0001
                     );
+                    assert!(
+                        (cmd.forward_move() - moves[STEP_COUNT - 1].0).abs() < 0.0001,
+                        "base forward_move must match terminal forward, not subtick timestamp"
+                    );
+                    assert!(
+                        (cmd.side_move() - moves[STEP_COUNT - 1].1).abs() < 0.0001,
+                        "base side_move must match terminal side"
+                    );
                 }
                 // Production replay must reuse the 32-step trajectory without
                 // native allocation, duplicate pointers, or a lost jump edge.
@@ -3946,6 +4014,68 @@ mod shot_history_tests {
     }
 
     #[test]
+    fn timed_quantized_strafe_writes_absolute_yaw_deltas_and_restores_zero() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let mut steps = [[0u64; 8]; 4];
+        let entries = steps
+            .iter_mut()
+            .map(|s| s.as_mut_ptr() as usize)
+            .collect::<Vec<_>>();
+        let mut rep = [4usize, entries[0], entries[1], entries[2], entries[3]];
+        let address = command.as_mut_ptr() as usize;
+        let base_address = base.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, base_address);
+            memory::write(
+                base_address + BASE_BUTTON_STATE,
+                buttons.as_mut_ptr() as usize,
+            );
+            memory::write(base_address + BASE_SUBTICK_FIELD + REPEATED_COUNT, 4i32);
+            memory::write(
+                base_address + BASE_SUBTICK_FIELD + REPEATED_REP,
+                rep.as_mut_ptr() as usize,
+            );
+            for &step in &entries {
+                memory::write(step + PB_HAS_BITS, 0x44u32);
+                memory::write(step + SUBTICK_BUTTON, 0u64);
+            }
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(address).unwrap();
+            let yaw_steps = [(0.0f32, -30.0f32), (0.25, -25.0), (0.5, -20.0)];
+            assert!(cmd.timed_quantized_strafe_trajectory(&yaw_steps, (0.0, 1.0), (0.0, 0.0)));
+            assert_eq!(cmd.subtick_count(), 4);
+            let written: Vec<(f32, f32)> = rep[1..=4]
+                .iter()
+                .map(|&p| {
+                    (
+                        memory::read::<f32>(p + SUBTICK_WHEN).unwrap(),
+                        memory::read::<f32>(p + SUBTICK_YAW_DELTA).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(written[0], (0.0, -30.0));
+            assert_eq!(written[1], (0.25, -25.0));
+            assert_eq!(written[2], (0.5, -20.0));
+            assert_eq!(written[3], (LAST_SUBTICK_WHEN, 0.0));
+            assert_eq!(cmd.forward_move(), 0.0);
+            assert_eq!(cmd.side_move(), 1.0);
+            assert_eq!(cmd.buttons(), IN_MOVELEFT);
+        }
+    }
+
+    #[test]
     fn yaw_correction_rotates_analog_subticks_and_preserves_action_buttons() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
             .lock()
@@ -4052,6 +4182,13 @@ mod shot_history_tests {
             assert_eq!(memory::read::<u64>(step_address + SUBTICK_BUTTON), Some(0));
             assert_eq!(memory::read::<u32>(step_address + PB_HAS_BITS), Some(0x1c));
             assert_eq!(memory::read::<f32>(step_address + SUBTICK_WHEN), Some(0.5));
+            // Diagonal W+A rotated by 45 degrees must normalize to [-1, 1] rather than 1.4142.
+            assert!(cmd.set_forward_move(1.0));
+            assert!(cmd.set_side_move(1.0));
+            assert!(cmd.set_base_view_angles(QAngle::new(89.0, 90.0, 0.0)));
+            assert!(cmd.forward_move().abs() <= 1.0001 && cmd.side_move().abs() <= 1.0001);
+            assert!((cmd.forward_move() - 1.0).abs() < 0.0001);
+            assert!(cmd.side_move().abs() < 0.0001);
         }
     }
 

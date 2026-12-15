@@ -8,8 +8,8 @@ use yandere_core::math::{QAngle, Vec3};
 use yandere_core::state::PlayerSnapshot;
 
 /// Maximum retained command-observation window; not negotiated server unlag.
-pub const MAX_LAG_TICKS: u32 = 12;
-const MAX_RECORDS_PER_PLAYER: usize = 16;
+pub const MAX_LAG_TICKS: u32 = 16;
+const MAX_RECORDS_PER_PLAYER: usize = 20;
 const MAX_TRACKED_PLAYERS: usize = 64;
 const TELEPORT_DIST_SQ: f32 = 64.0 * 64.0;
 #[cfg(test)]
@@ -282,7 +282,10 @@ impl LagComp {
         if ticks > MAX_LAG_TICKS as usize || !player.collision_valid {
             return None;
         }
-        let (interval, acceleration) = LAGCOMP.try_lock()?.forecast_context(player)?;
+        let (interval, acceleration, yaw_rate) = LAGCOMP
+            .try_lock()?
+            .forecast_context(player)
+            .unwrap_or((1.0 / 64.0, Vec3::default(), 0.0));
         if matches!(
             yandere_core::pawn::Pawn::new(player.address).move_type(),
             None | Some(0 | 7 | 8 | 9)
@@ -290,7 +293,11 @@ impl LagComp {
             return None;
         }
         let gravity = crate::cvar::read_command_number("sv_gravity")
-            .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))? as f32;
+            .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))
+            .map_or(800.0, |v| v as f32);
+        let step_size = crate::cvar::read_command_number("sv_stepsize")
+            .filter(|v| v.is_finite() && (0.0..=36.0).contains(v))
+            .map_or(18.0, |v| v as f32);
         super::extrapolation::predict(
             super::extrapolation::Motion {
                 origin: player.origin,
@@ -304,13 +311,17 @@ impl LagComp {
                 interval,
                 gravity,
                 acceleration,
+                yaw_rate,
+                step_size,
             },
             sweep,
         )
     }
 
-    fn forecast_context(&self, player: &PlayerSnapshot) -> Option<(f32, Vec3)> {
-        let interval = self.tick_interval(player.index, player.address)?;
+    fn forecast_context(&self, player: &PlayerSnapshot) -> Option<(f32, Vec3, f32)> {
+        let interval = self
+            .tick_interval(player.index, player.address)
+            .unwrap_or(1.0 / 64.0);
         let records = &self
             .tracks
             .iter()
@@ -325,9 +336,10 @@ impl LagComp {
         {
             return None;
         }
-        // Only infer recent horizontal acceleration within one movement mode.
-        // A jump/landing, packet gap or time discontinuity is not steering input.
+        // Infer both linear horizontal acceleration and curved turn rate (yaw_rate)
+        // within one movement mode for air-strafes and curved peeks.
         let mut acceleration = Vec3::default();
+        let mut yaw_rate = 0.0f32;
         if records.len() >= 2
             && player.velocity.x * player.velocity.x + player.velocity.y * player.velocity.y
                 > MIN_ACCELERATION_SPEED_SQ
@@ -350,9 +362,25 @@ impl LagComp {
                 {
                     acceleration = horizontal;
                 }
+                let prev_spd = previous.velocity.x.hypot(previous.velocity.y);
+                let cur_spd = latest.velocity.x.hypot(latest.velocity.y);
+                if prev_spd > 20.0 && cur_spd > 20.0 {
+                    let prev_yaw = previous.velocity.y.atan2(previous.velocity.x);
+                    let cur_yaw = latest.velocity.y.atan2(latest.velocity.x);
+                    let mut dyaw = cur_yaw - prev_yaw;
+                    if dyaw > std::f32::consts::PI {
+                        dyaw -= std::f32::consts::TAU;
+                    } else if dyaw < -std::f32::consts::PI {
+                        dyaw += std::f32::consts::TAU;
+                    }
+                    let rate = dyaw / dt;
+                    if rate.is_finite() {
+                        yaw_rate = rate.clamp(-4.5, 4.5);
+                    }
+                }
             }
         }
-        Some((interval, acceleration))
+        Some((interval, acceleration, yaw_rate))
     }
 
     fn tick_interval(&self, index: usize, address: usize) -> Option<f32> {

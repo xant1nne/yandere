@@ -1162,8 +1162,24 @@ pub struct WeaponGroup {
     pub autostop: bool,
     /// Air braking uses selected-target HC feedback, independent of jump phase.
     pub air_autostop: bool,
+    /// Auto-scope sniper rifles when a valid target is acquired.
+    pub auto_scope: bool,
+    /// Continue braking between shots while a target remains in sight.
+    pub stop_between_shots: bool,
+    /// Brake briefly on the landing tick after being airborne.
+    pub stop_on_land: bool,
+    /// Iterative spread-weighted aimpoint refinement + lower fallback hitchance.
+    pub force_shot: bool,
+    pub force_shot_hitchance: i32,
+    /// Hold shot while target/spread is settling unless lethal or damage threshold passes.
+    pub delay_shot: bool,
+    pub delay_shot_damage: bool,
+    /// Extra refinement pass on selected aimpoints.
+    pub double_precision: bool,
     pub extrapolation: bool,
     pub extrapolation_ticks: i32,
+    /// Automatically scale extrapolation ticks using live ping when enabled.
+    pub ping_extrapolation: bool,
     /// Стрельба по записанной позиции из прошлого (backtrack).
     pub backtrack: bool,
     pub backtrack_ticks: i32,
@@ -1185,8 +1201,17 @@ impl Default for WeaponGroup {
             lethal_damage: false,
             autostop: false,
             air_autostop: false,
+            auto_scope: true,
+            stop_between_shots: false,
+            stop_on_land: false,
+            force_shot: false,
+            force_shot_hitchance: 35,
+            delay_shot: false,
+            delay_shot_damage: false,
+            double_precision: false,
             extrapolation: false,
             extrapolation_ticks: 1,
+            ping_extrapolation: true,
             backtrack: false,
             backtrack_ticks: 6,
         }
@@ -1202,6 +1227,20 @@ pub struct RagebotSettings {
     pub no_spread: bool,
     /// 0 none, 1 fire only when the current server seed hits, 2 compensate spread.
     pub spread_mode: usize,
+    pub knifebot: bool,
+    pub auto_revolver: bool,
+    pub duck_peek_assist: bool,
+    pub limiters: bool,
+    /// Maximum angular slew rate (deg/sec) when limiters are enabled.
+    pub aim_speed: f32,
+    /// Clamped FOV (deg) when limiters are enabled.
+    pub aim_fov: f32,
+    /// Delay (ms) after acquiring a new target before firing.
+    pub reaction_time_ms: i32,
+    /// Cooldown (ms) after killing a target before firing at the next target.
+    pub kill_delay_ms: i32,
+    /// Maximum penetration trace count per scan when limiters are enabled.
+    pub max_walls: i32,
     pub weapon_group: usize,
     pub groups: Vec<WeaponGroup>,
 }
@@ -1214,6 +1253,15 @@ impl Default for RagebotSettings {
             silent: false,
             no_spread: false,
             spread_mode: 0,
+            knifebot: false,
+            auto_revolver: false,
+            duck_peek_assist: false,
+            limiters: false,
+            aim_speed: 180.0,
+            aim_fov: 30.0,
+            reaction_time_ms: 120,
+            kill_delay_ms: 150,
+            max_walls: 4,
             weapon_group: 0,
             groups: vec![WeaponGroup::default(); WEAPON_GROUP_COUNT],
         }
@@ -1244,8 +1292,17 @@ static EMPTY_GROUP: WeaponGroup = WeaponGroup {
     lethal_damage: false,
     autostop: false,
     air_autostop: false,
+    auto_scope: true,
+    stop_between_shots: false,
+    stop_on_land: false,
+    force_shot: false,
+    force_shot_hitchance: 35,
+    delay_shot: false,
+    delay_shot_damage: false,
+    double_precision: false,
     extrapolation: false,
     extrapolation_ticks: 0,
+    ping_extrapolation: false,
     backtrack: false,
     backtrack_ticks: 0,
 };

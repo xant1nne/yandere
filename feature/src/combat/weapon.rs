@@ -19,7 +19,7 @@ pub fn penetration_parameters() -> Option<(u32, f32, f32, f32, f32)> {
         }
         let weapon = EntityList::slot((handle & 0x7fff) as usize)?;
         let definition = memory::read::<i16>(weapon + WEAPON_DEF_INDEX)?;
-        if !(1..=63).contains(&definition) || matches!(definition, 31 | 42 | 43..=49 | 59) {
+        if !(1..=64).contains(&definition) || matches!(definition, 31 | 42 | 43..=49 | 59) {
             return None;
         }
         let data = memory::read_ptr(weapon + WEAPON_VDATA)?;
@@ -113,11 +113,14 @@ pub(crate) fn field(class: &'static str, name: &'static str) -> Option<usize> {
 /// Native services integrator, not the stale base-angle field. Output already
 /// includes the game's recoil scale; do not multiply by two again.
 pub fn aim_punch() -> Option<(usize, i32, QAngle)> {
-    if modules::build_supported() != Some(true) {
+    if modules::build_supported() != Some(true) || !yandere_core::engine::is_in_map() {
         return None;
     }
     unsafe {
         let pawn = Pawn::local().filter(|p| p.alive())?;
+        // During map teardown / connect, the local pawn can momentarily outlive
+        // its controller or its aim-punch service internals.
+        pawn.controller()?;
         let shots = memory::read::<i32>(pawn.address + yandere_config::offsets::PAWN_SHOTS_FIRED)?;
         let services = field("C_CSPlayerPawn", "m_pAimPunchServices")
             .and_then(|offset| memory::read_ptr(pawn.address + offset));
@@ -125,6 +128,13 @@ pub fn aim_punch() -> Option<(usize, i32, QAngle)> {
             // No shots and no service: a fresh spawn has no recoil to integrate.
             return (shots == 0).then_some((pawn.address, shots, QAngle::default()));
         };
+        // Validate the service vtable and the pointer chain dereferenced by
+        // client.dll+0x853020 -> client.dll+0xA7FB90 ([rcx+0x38] -> [+0x10] -> [+0x38])
+        // via safe ReadProcessMemory before invoking native code.
+        memory::read_ptr(services)?;
+        let inner = memory::read_ptr(services.checked_add(0x38)?)?;
+        let owner = memory::read_ptr(inner.checked_add(0x10)?)?;
+        memory::read::<u32>(owner.checked_add(0x38)?)?;
         let at = modules::module_base("client.dll")? + GET_AIM_PUNCH_RVA;
         if memory::read::<[u8; 8]>(at)? != [0x48, 0x89, 0x5c, 0x24, 0x08, 0x55, 0x56, 0x57] {
             return None;
@@ -180,6 +190,61 @@ fn resolve_field(class: &'static str, name: &'static str) -> Option<usize> {
     }
     None
 }
+#[derive(Clone, Copy, Debug)]
+pub struct RevolverState {
+    pub tick: i32,
+    pub next_primary_tick: i32,
+    pub postpone_ready_tick: i32,
+    pub clip: i32,
+    pub in_reload: bool,
+}
+
+/// Reads live R8 Revolver (def_index == 64) cocking state via schema fields.
+/// Returns `None` if not holding R8 or if `m_nPostponeFireReadyTicks` is unresolved.
+pub fn revolver_state(command_tick: i32) -> Option<RevolverState> {
+    if modules::build_supported() != Some(true) {
+        return None;
+    }
+    unsafe {
+        let pawn = Pawn::local().filter(|p| p.alive())?;
+        let services = memory::read_ptr(pawn.address + PAWN_WEAPON_SERVICES)?;
+        let handle = memory::read::<u32>(services + WEAPON_SERVICE_ACTIVE)?;
+        if handle == 0 || handle == u32::MAX {
+            return None;
+        }
+        let weapon = EntityList::slot((handle & 0x7fff) as usize)?;
+        let definition = memory::read::<i16>(weapon + WEAPON_DEF_INDEX)?;
+        if definition != 64 {
+            return None;
+        }
+        let tick_base = field("C_BasePlayerPawn", "m_hController")
+            .and_then(|off| memory::read::<u32>(pawn.address + off))
+            .and_then(|h| EntityList::slot((h & 0x7fff) as usize))
+            .and_then(|ctrl| {
+                memory::read::<i32>(ctrl + field("CBasePlayerController", "m_nTickBase")?)
+            })
+            .unwrap_or(0);
+        let tick = if tick_base > 0 {
+            tick_base
+        } else {
+            command_tick
+        };
+        let next_primary_tick =
+            memory::read::<i32>(weapon + field("C_BasePlayerWeapon", "m_nNextPrimaryAttackTick")?)?;
+        let postpone_ready_tick =
+            memory::read::<i32>(weapon + field("C_CSWeaponBase", "m_nPostponeFireReadyTicks")?)?;
+        let clip = memory::read::<i32>(weapon + WEAPON_CLIP1)?;
+        let in_reload = memory::read::<u8>(weapon + field("C_CSWeaponBase", "m_bInReload")?)? != 0;
+        Some(RevolverState {
+            tick,
+            next_primary_tick,
+            postpone_ready_tick,
+            clip,
+            in_reload,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Weapon {
     spread: Option<Spread>,
@@ -202,19 +267,21 @@ impl Weapon {
     pub(crate) fn read_for_scan(command_tick: i32, needs_accuracy: bool) -> Option<Self> {
         READ_STAGE.store(1, Ordering::Relaxed);
         COMMAND_TICK.store(command_tick, Ordering::Relaxed);
-        if modules::build_supported() != Some(true) {
+        if modules::build_supported() != Some(true) || !yandere_core::engine::is_in_map() {
             return None;
         }
         let guard = yandere_core::mutation::acquire()?;
         unsafe {
             let client = modules::module_base("client.dll")?;
             let pawn = Pawn::local().filter(|p| p.alive())?;
+            let controller = pawn.controller()?;
             let services = memory::read_ptr(pawn.address + PAWN_WEAPON_SERVICES)?;
             let handle = memory::read::<u32>(services + WEAPON_SERVICE_ACTIVE)?;
             if handle == 0 || handle == u32::MAX {
                 return None;
             }
             let weapon = EntityList::slot((handle & 0x7fff) as usize)?;
+            memory::read_ptr(weapon)?;
             READ_STAGE.store(2, Ordering::Relaxed);
             let vdata = memory::read_ptr(weapon + WEAPON_VDATA)?;
             let f = |name| memory::read::<f32>(vdata + field("CCSWeaponBaseVData", name)?);
@@ -222,9 +289,10 @@ impl Weapon {
             let definition = memory::read::<i16>(weapon + WEAPON_DEF_INDEX)?;
             let bullets = i("m_nNumBullets")?;
             let damage = i("m_nDamage")?;
-            // Knife/grenade/taser/revolver and multi-pellet weapons need their own shot rules.
+            // Knife/grenade/taser and multi-pellet weapons need their own shot rules.
+            // R8 Revolver (64) is supported and uses m_nPostponeFireReadyTicks for readiness.
             if !(1..=64).contains(&definition)
-                || matches!(definition, 31 | 42 | 43..=49 | 59 | 64)
+                || matches!(definition, 31 | 42 | 43..=49 | 59)
                 || bullets != 1
                 || !(1..=1000).contains(&damage)
             {
@@ -273,7 +341,6 @@ impl Weapon {
             } else {
                 (None, 0.0)
             };
-            let controller = pawn.controller()?;
             let tick_base =
                 memory::read::<i32>(controller + field("CBasePlayerController", "m_nTickBase")?)?;
             let next = memory::read::<i32>(
@@ -291,10 +358,25 @@ impl Weapon {
             } else {
                 command_tick
             };
+            let base_ready = tick >= next && tick > 0 && next >= 0 && clip > 0 && !reload;
+            let ready = if definition == 64 {
+                if !base_ready {
+                    false
+                } else if let Some(postpone_off) =
+                    field("C_CSWeaponBase", "m_nPostponeFireReadyTicks")
+                {
+                    let postpone = memory::read::<i32>(weapon + postpone_off).unwrap_or(i32::MAX);
+                    postpone > 0 && postpone < i32::MAX / 2 && tick >= postpone.saturating_sub(1)
+                } else {
+                    false
+                }
+            } else {
+                base_ready
+            };
             Some(Self {
                 spread,
                 ballistics,
-                ready: tick >= next && tick > 0 && next >= 0 && clip > 0 && !reload,
+                ready,
                 tick,
                 recoil,
                 definition,
@@ -303,6 +385,12 @@ impl Weapon {
             })
         }
     }
+    pub fn spread_cone(self) -> Option<f32> {
+        self.spread
+            .filter(|s| s.valid())
+            .map(|s| s.inaccuracy + s.spread)
+    }
+
     pub fn offset(self, seed: u32) -> Option<(f32, f32)> {
         let spread = self.spread?;
         let mut x = 0.0;

@@ -214,7 +214,8 @@ fn draw_local_cosmetics(dl: &mut DrawList, state: &GameState) {
     let vm = &settings.visual.viewmodel;
     let hat_on = vm.china_hat;
     let wings_on = vm.angel_wings;
-    if !hat_on && !wings_on {
+    let thirdperson = vm.thirdperson;
+    if (!hat_on && !wings_on) || !thirdperson {
         return;
     }
     let hat_color = vm.china_hat_color;
@@ -252,9 +253,18 @@ fn draw_local_cosmetics(dl: &mut DrawList, state: &GameState) {
 
     let time_sec = COSMETIC_CLOCK.elapsed().as_secs_f32();
     if wings_on {
-        // Derive horizontal facing from view_matrix row 3 (camera forward) or eye angles.
-        let yaw_deg = crate::misc::camera::real_view()
-            .map(|(_, ang)| ang.yaw)
+        // Use the model's real world-space rotation (CGameSceneNode::m_angAbsRotation.yaw)
+        // so wings always stay anchored to the back even under backward/jitter AA.
+        let model_yaw = unsafe {
+            yandere_core::memory::read_ptr(local_addr + yandere_config::offsets::PAWN_SCENE_NODE)
+                .and_then(|node| {
+                    let off = crate::combat::weapon::field("CGameSceneNode", "m_angAbsRotation")?;
+                    yandere_core::memory::read::<f32>(node + off + 4)
+                })
+                .filter(|y| y.is_finite())
+        };
+        let yaw_deg = model_yaw
+            .or_else(|| crate::misc::camera::real_view().map(|(_, ang)| ang.yaw))
             .unwrap_or_else(|| matrix[13].atan2(matrix[12]).to_degrees());
         yandere_render::tracers::draw_angel_wings(
             dl,

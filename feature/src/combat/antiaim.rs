@@ -70,15 +70,27 @@ pub fn apply(cmd: UserCmd, state: &GameState) {
 pub fn apply_with_tick(
     cmd: UserCmd,
     state: &GameState,
-    _before: Option<crate::movement::MovementTick>,
+    before: Option<crate::movement::MovementTick>,
 ) {
-    let Some(target) = desired(cmd, state, false) else {
+    apply_with_tick_ex(cmd, state, before, false);
+}
+
+pub fn apply_with_tick_ex(
+    cmd: UserCmd,
+    state: &GameState,
+    _before: Option<crate::movement::MovementTick>,
+    allow_primary_attack: bool,
+) {
+    let Some(target) = desired(cmd, state, allow_primary_attack) else {
         return;
     };
     crate::misc::camera::request_silent_view();
-    // The pose uses real input/config and command phase, never callback count.
-    // Movement correction is an invariant of every command-angle mutation.
-    if cmd.set_antiaim_angles_with_fix(target, true) {
+    // Match neverlose (`usercmd::write_angles`) and wallbang (`antiaim::correct_movement`):
+    // rewrite directional buttons only on the ground so airborne keys keep steering strafe.
+    let grounded = unsafe { Pawn::local() }
+        .and_then(|pawn| pawn.flags())
+        .is_some_and(|flags| flags & yandere_core::usercmd::FL_ONGROUND != 0);
+    if cmd.set_antiaim_angles_grounded(target, true, grounded) {
         POSES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -92,8 +104,8 @@ pub fn after_rage_shot(cmd: UserCmd, state: &GameState, shot: QAngle) {
         && settings.combat.antiaim.enabled
         && settings.combat.ragebot.enabled
         && settings.combat.ragebot.silent;
-    let no_spread = settings.combat.ragebot.no_spread
-        || settings.combat.ragebot.spread_mode.min(2) == 2;
+    let no_spread =
+        settings.combat.ragebot.no_spread || settings.combat.ragebot.spread_mode.min(2) == 2;
     drop(settings);
     if !enabled {
         return;

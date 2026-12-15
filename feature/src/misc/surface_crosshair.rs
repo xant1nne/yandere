@@ -299,7 +299,12 @@ fn draw_marker(dl: &mut DrawList, state: &GameState, marker: Option<Marker>) {
         None => (UNKNOWN_FILL, UNKNOWN_OUTLINE),
     };
     if let Some(back) = back_points {
-        let shade = [fill[0] / 3, fill[1] / 3, fill[2] / 3, fill[3].saturating_add(35)];
+        let shade = [
+            fill[0] / 3,
+            fill[1] / 3,
+            fill[2] / 3,
+            fill[3].saturating_add(35),
+        ];
         dl.convex_poly(&back, shade);
         for index in 0..4 {
             dl.line(

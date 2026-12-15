@@ -16,6 +16,12 @@ const MOVETYPE_LADDER: u8 = 9;
 static AIR_CLEARS: AtomicU64 = AtomicU64::new(0);
 static GROUND_PASSES: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static LANDING_JUMP_THIS_TICK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn landing_jump_written() -> bool {
+    LANDING_JUMP_THIS_TICK.load(Ordering::Acquire)
+}
 // -1 = unavailable, 0 = airborne, 1 = grounded (captured before original CreateMove).
 static PRE_ORIGINAL_GROUNDED: AtomicI8 = AtomicI8::new(-1);
 // Last command sequence where we passed native IN_JUMP on ground; prevents false clears
@@ -55,9 +61,37 @@ pub fn reset() {
     LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
 }
 
-/// Runs ground-preserving bhop. Does not claim exclusive movement
-/// ownership so autostrafe runs alongside bhop on the same tick.
-pub(super) fn run(cmd: UserCmd, enabled: bool, _predictive: bool) -> bool {
+const TICK_INTERVAL: f32 = 1.0 / 64.0;
+const FLOOR_NORMAL: f32 = 0.7;
+const LANDING_PROBE_PAD: f32 = 2.0;
+
+/// Solves exact subtick fraction in `(0.0, 1.0)` when a descending body
+/// (`vel_z < 0`) with downward `gravity` hits ground `dist >= 0` units below.
+pub(super) fn predict_landing_fraction(vel_z: f32, gravity: f32, dist: f32) -> Option<f32> {
+    if !vel_z.is_finite() || !gravity.is_finite() || !dist.is_finite() || dist < 0.0 || vel_z >= 0.0
+    {
+        return None;
+    }
+    let v0 = -vel_z;
+    let t = if gravity > 1e-3 {
+        let disc = v0 * v0 + 2.0 * gravity * dist;
+        if !disc.is_finite() || disc < 0.0 {
+            return None;
+        }
+        (-v0 + disc.sqrt()) / gravity
+    } else if v0 > 1e-3 {
+        dist / v0
+    } else {
+        return None;
+    };
+    let frac = t / TICK_INTERVAL;
+    (frac.is_finite() && frac > 0.0 && frac < 1.0).then_some(frac)
+}
+
+/// Runs ground-preserving + subtick-predictive bhop. Does not claim exclusive
+/// movement ownership so autostrafe runs alongside bhop on the same tick.
+pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
+    LANDING_JUMP_THIS_TICK.store(false, Ordering::Release);
     if !enabled {
         return false;
     }
@@ -113,11 +147,55 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, _predictive: bool) -> bool {
         if seq > 0 {
             LAST_GROUND_PASS_SEQ.store(seq, Ordering::Release);
         }
-        // Bhop: on ground, leave native IN_JUMP untouched.
+        // Bhop: on ground, ensure IN_JUMP is actually set in case an overwrite
+        // pass or alternate bind cleared it while Space is still held.
+        if cmd.buttons() & IN_JUMP == 0 {
+            let _ = cmd.set_button(IN_JUMP, true);
+        }
         GROUND_PASSES.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
+    // Predictive subtick bhop: if descending onto walkable ground within this tick,
+    // emit a quantized release@(when-1/64) + press@when pair so landing eats 0 friction.
+    if predictive {
+        if let (Some(origin), Some(vel), Some(bounds)) =
+            (pawn.origin(), pawn.velocity(), pawn.collision_bounds())
+        {
+            if vel.z < -1.0 {
+                let gravity = crate::cvar::read_command_number("sv_gravity")
+                    .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))
+                    .map_or(800.0, |v| v as f32);
+                let fall = (-vel.z * TICK_INTERVAL + 0.5 * gravity * TICK_INTERVAL * TICK_INTERVAL)
+                    .max(0.0)
+                    + LANDING_PROBE_PAD;
+                let (mins, maxs) = engine_hull_bounds(pawn.address, bounds);
+                let mask =
+                    pawn_interact_mask(pawn.address).unwrap_or(yandere_core::trace::MASK_SOLID);
+                if let Some(hit) = yandere_core::trace::hull_trace_checked(
+                    origin,
+                    Vec3::new(0.0, 0.0, -fall),
+                    mins,
+                    maxs,
+                    pawn.address,
+                    mask,
+                ) {
+                    if !hit.all_solid && hit.fraction < 1.0 && hit.normal.z >= FLOOR_NORMAL {
+                        let dist = fall * hit.fraction;
+                        if let Some(frac) = predict_landing_fraction(vel.z, gravity, dist) {
+                            let when = super::impls::quantize_1_64(frac)
+                                .clamp(TICK_INTERVAL, 1.0 - TICK_INTERVAL);
+                            if cmd.write_bhop_jump(true, Some(when)) {
+                                LANDING_JUMP_THIS_TICK.store(true, Ordering::Release);
+                                GROUND_PASSES.fetch_add(1, Ordering::Relaxed);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Bhop: airborne, strip IN_JUMP from all 3 button
     // words (cmd + pb) and every subtick move step.
     cmd.clear_button_events(IN_JUMP);
@@ -179,5 +257,16 @@ mod tests {
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), 0);
         reset();
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn predict_landing_fraction_solves_exact_subtick_touchdown() {
+        // Falling at -320 u/s with g=800: in half a tick (t = 1/128s),
+        // distance = 320/128 + 0.5*800/(128^2) = 2.5 + 0.024414 = 2.524414u.
+        let frac = predict_landing_fraction(-320.0, 800.0, 2.524_414).unwrap();
+        assert!((frac - 0.5).abs() < 0.005, "frac={frac}");
+        // Rising or too far -> None.
+        assert!(predict_landing_fraction(100.0, 800.0, 2.0).is_none());
+        assert!(predict_landing_fraction(-100.0, 800.0, 50.0).is_none());
     }
 }

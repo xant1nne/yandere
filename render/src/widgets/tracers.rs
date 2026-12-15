@@ -505,7 +505,13 @@ pub fn draw_hitmarker(
 }
 
 /// Brief translucent edge pulse when landing a shot.
-pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color: Color, style: usize) {
+pub fn draw_hit_effect(
+    dl: &mut DrawList,
+    viewport: (f32, f32),
+    age: f32,
+    color: Color,
+    style: usize,
+) {
     if !age.is_finite() || !(0.0..HIT_EFFECT_LIFETIME).contains(&age) {
         return;
     }
@@ -520,16 +526,33 @@ pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color:
     let band = (h * 0.08).clamp(24.0, 90.0);
     if style == 1 {
         let radius = 24.0 + age * 420.0;
-        for (offset, rgb) in [(-3.0, [255, 70, 110]), (0.0, [255, 255, 255]), (3.0, [70, 185, 255])] {
-            ring(dl, w * 0.5 + offset, h * 0.5, radius, 1.6, [rgb[0], rgb[1], rgb[2], (150.0 * fade) as u8]);
+        for (offset, rgb) in [
+            (-3.0, [255, 70, 110]),
+            (0.0, [255, 255, 255]),
+            (3.0, [70, 185, 255]),
+        ] {
+            ring(
+                dl,
+                w * 0.5 + offset,
+                h * 0.5,
+                radius,
+                1.6,
+                [rgb[0], rgb[1], rgb[2], (150.0 * fade) as u8],
+            );
         }
     } else if style == 2 {
         let radius = 18.0 + age * 260.0;
         for i in 0..12 {
             let a = i as f32 * std::f32::consts::TAU / 12.0;
             let inner = radius * 0.55;
-            dl.line(w * 0.5 + a.cos() * inner, h * 0.5 + a.sin() * inner,
-                w * 0.5 + a.cos() * radius, h * 0.5 + a.sin() * radius, 1.5, [c[0], c[1], c[2], (210.0 * fade) as u8]);
+            dl.line(
+                w * 0.5 + a.cos() * inner,
+                h * 0.5 + a.sin() * inner,
+                w * 0.5 + a.cos() * radius,
+                h * 0.5 + a.sin() * radius,
+                1.5,
+                [c[0], c[1], c[2], (210.0 * fade) as u8],
+            );
         }
     } else {
         dl.rect_multicolor(0.0, 0.0, w, band, c, c, z, z);
@@ -539,15 +562,37 @@ pub fn draw_hit_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, color:
     }
 }
 
-pub fn draw_kill_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, style: usize, seed: u32) {
+pub fn draw_kill_effect(
+    dl: &mut DrawList,
+    viewport: (f32, f32),
+    age: f32,
+    style: usize,
+    seed: u32,
+) {
     const LIFE: f32 = 0.62;
-    if !age.is_finite() || !(0.0..LIFE).contains(&age) { return; }
+    if !age.is_finite() || !(0.0..LIFE).contains(&age) {
+        return;
+    }
     let (w, h) = viewport;
     let fade = (1.0 - age / LIFE).powf(1.4);
     let radius = 24.0 + age * 310.0;
     if style == 1 {
-        ring(dl, w * 0.5, h * 0.5, radius, 3.0, [130, 120, 255, (220.0 * fade) as u8]);
-        ring(dl, w * 0.5, h * 0.5, radius * 0.72, 1.3, [220, 210, 255, (180.0 * fade) as u8]);
+        ring(
+            dl,
+            w * 0.5,
+            h * 0.5,
+            radius,
+            3.0,
+            [130, 120, 255, (220.0 * fade) as u8],
+        );
+        ring(
+            dl,
+            w * 0.5,
+            h * 0.5,
+            radius * 0.72,
+            1.3,
+            [220, 210, 255, (180.0 * fade) as u8],
+        );
     } else if style == 2 {
         for i in 0..10 {
             let a = (i as f32 + (seed & 7) as f32 * 0.13) * std::f32::consts::TAU / 10.0;
@@ -560,9 +605,14 @@ pub fn draw_kill_effect(dl: &mut DrawList, viewport: (f32, f32), age: f32, style
         for i in 0..18 {
             let a = i as f32 * std::f32::consts::TAU / 18.0;
             let inner = radius * 0.28;
-            dl.line(w * 0.5 + a.cos() * inner, h * 0.5 + a.sin() * inner,
-                w * 0.5 + a.cos() * radius, h * 0.5 + a.sin() * radius, 2.0,
-                [255, 54, 76, (230.0 * fade) as u8]);
+            dl.line(
+                w * 0.5 + a.cos() * inner,
+                h * 0.5 + a.sin() * inner,
+                w * 0.5 + a.cos() * radius,
+                h * 0.5 + a.sin() * radius,
+                2.0,
+                [255, 54, 76, (230.0 * fade) as u8],
+            );
         }
     }
 }
@@ -703,10 +753,10 @@ pub fn draw_china_hat(
         return;
     }
     let radius = radius.clamp(8.0, 32.0);
-    let height = radius * 0.56;
-    // `head_0` sits near the skull base/neck in CS2; +8.8u places the brim cleanly
-    // above the crown without slicing through the forehead/helmet.
-    let base_z = head_pos.z + 8.8;
+    let height = radius * 0.48;
+    // `head_0` sits near the skull base/neck in CS2; +6.4u seats the brim cleanly
+    // on top of the crown/helmet without floating high above the model.
+    let base_z = head_pos.z + 6.4;
     let apex = Vec3::new(head_pos.x, head_pos.y, base_z + height);
     let Some(apex_2d) = w2s(matrix, apex, viewport.0, viewport.1) else {
         return;
@@ -720,7 +770,7 @@ pub fn draw_china_hat(
 
     const SEGS: usize = 48;
     let mut rim_3d = Vec::with_capacity(SEGS + 1);
-    let mut rim_2d = Vec::with_capacity(SEGS + 1);
+    let mut rim_2d: Vec<Option<(f32, f32)>> = Vec::with_capacity(SEGS + 1);
     let mut rim_w = Vec::with_capacity(SEGS + 1);
     for i in 0..=SEGS {
         let ang = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
@@ -729,14 +779,11 @@ pub fn draw_china_hat(
             head_pos.y + ang.sin() * radius,
             base_z,
         );
-        let Some(p2) = w2s(matrix, wp, viewport.0, viewport.1) else {
-            return;
-        };
-        if !p2.x.is_finite() || !p2.y.is_finite() {
-            return;
-        }
+        let p2 = w2s(matrix, wp, viewport.0, viewport.1)
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .map(|p| (p.x, p.y));
         rim_3d.push(wp);
-        rim_2d.push((p2.x, p2.y));
+        rim_2d.push(p2);
         rim_w.push(depth_of(wp));
     }
 
@@ -745,8 +792,12 @@ pub fn draw_china_hat(
     // Sort cone facets back-to-front by camera depth so front faces always layer
     // cleanly over back faces instead of flattening into a 2D triangle.
     let mut order: Vec<(usize, f32)> = (0..SEGS)
+        .filter(|&i| rim_2d[i].is_some() && rim_2d[i + 1].is_some())
         .map(|i| (i, 0.5 * (rim_w[i] + rim_w[i + 1])))
         .collect();
+    if order.is_empty() {
+        return;
+    }
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     // Pass 1: subtle back rim arc (further than hat center).
@@ -754,6 +805,9 @@ pub fn draw_china_hat(
         if mid_w <= center_depth {
             continue;
         }
+        let (Some(a), Some(b)) = (rim_2d[i], rim_2d[i + 1]) else {
+            continue;
+        };
         let frac = i as f32 / SEGS as f32;
         let back_col = if rainbow {
             hsv_to_rgba(
@@ -770,13 +824,14 @@ pub fn draw_china_hat(
                 (base_a as f32 * 0.55) as u8,
             ]
         };
-        let a = rim_2d[i];
-        let b = rim_2d[i + 1];
         dl.line(a.0, a.1, b.0, b.1, 1.3, back_col);
     }
 
     // Pass 2: depth-sorted translucent cone facets with directional 3D shading.
     for &(i, mid_w) in &order {
+        let (Some(a), Some(b)) = (rim_2d[i], rim_2d[i + 1]) else {
+            continue;
+        };
         let frac = i as f32 / SEGS as f32;
         let is_front = mid_w <= center_depth;
         let mid_3d = rim_3d[i].add(rim_3d[i + 1]).scale(0.5);
@@ -800,7 +855,7 @@ pub fn draw_china_hat(
                 (base_a as f32 * alpha_scale) as u8,
             ]
         };
-        let tri = [(apex_2d.x, apex_2d.y), rim_2d[i], rim_2d[i + 1]];
+        let tri = [(apex_2d.x, apex_2d.y), a, b];
         dl.convex_poly(&tri, facet_col);
     }
 
@@ -809,6 +864,9 @@ pub fn draw_china_hat(
         if mid_w > center_depth {
             continue;
         }
+        let (Some(a), Some(b)) = (rim_2d[i], rim_2d[i + 1]) else {
+            continue;
+        };
         let frac = i as f32 / SEGS as f32;
         let rim_col = if rainbow {
             hsv_to_rgba(frac + time_sec * 0.32, 0.82, 1.0, base_a.max(225))
@@ -820,8 +878,6 @@ pub fn draw_china_hat(
                 base_a.max(225),
             ]
         };
-        let a = rim_2d[i];
-        let b = rim_2d[i + 1];
         dl.line(a.0, a.1, b.0, b.1, 2.0, rim_col);
     }
 
@@ -859,16 +915,16 @@ pub fn draw_angel_wings(
     let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
     let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
     let up = Vec3::new(0.0, 0.0, 1.0);
-    let anchor = spine_pos.sub(fwd.scale(8.5)).add(up.scale(4.0));
+    let anchor = spine_pos.sub(fwd.scale(2.8)).add(up.scale(3.0));
 
-    let flap = (time_sec * 2.4).sin() * 0.16;
+    let flap = (time_sec * 2.4).sin() * 0.14;
     let base_a = if color[3] == 0 { 210u8 } else { color[3] };
 
     // 3 layered feather tiers: (count, span_x, length, width, z_offset, pitch_bias, alpha_mul)
     let tiers: [(usize, f32, f32, f32, f32, f32, f32); 3] = [
-        (6, 36.0, 26.0, 5.2, 10.0, 0.32, 0.86), // primary long upper feathers
-        (5, 27.0, 20.0, 4.5, 2.0, -0.08, 0.78), // secondary mid feathers
-        (4, 18.0, 14.0, 3.8, -5.0, -0.35, 0.70), // lower covert plumes
+        (6, 34.0, 25.0, 5.0, 9.0, 0.32, 0.86), // primary long upper feathers
+        (5, 25.0, 19.0, 4.3, 2.0, -0.08, 0.78), // secondary mid feathers
+        (4, 17.0, 13.5, 3.6, -4.5, -0.35, 0.70), // lower covert plumes
     ];
 
     for side in [-1.0f32, 1.0f32] {
@@ -877,9 +933,9 @@ pub fn draw_angel_wings(
         {
             for k in 0..count {
                 let frac = k as f32 / (count.saturating_sub(1).max(1)) as f32;
-                let root_out = (5.0 + frac * span_x * 0.55) * scale;
-                let root_back = (2.0 + frac * 11.0 + flap * 14.0 * frac) * scale;
-                let root_z = (z_off + (1.0 - frac) * 7.0 + flap * 8.0 * frac) * scale;
+                let root_out = (2.2 + frac * span_x * 0.36) * scale;
+                let root_back = (0.5 + frac * 4.5 + flap * 5.0 * frac) * scale;
+                let root_z = (z_off + (1.0 - frac) * 6.0 + flap * 6.5 * frac) * scale;
 
                 let root = anchor
                     .add(right.scale(side * root_out))

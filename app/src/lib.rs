@@ -243,6 +243,13 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
         original(this, slot, active);
         return;
     }
+    if !yandere_core::engine::is_in_map() {
+        yandere_feature::movement::reset_bhop_cycle();
+        yandere_core::state::set_movement_activity(false, false, false);
+        cmd_input().clear();
+        original(this, slot, active);
+        return;
+    }
     if active {
         yandere_feature::misc::camera::capture_input_view();
     }

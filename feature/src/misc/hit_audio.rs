@@ -108,7 +108,8 @@ fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
                 let f = 2480.0 * pitch_mul;
                 ((TAU * f * t).sin() * 0.46
                     + (TAU * f * 1.51 * t).sin() * 0.32
-                    + (TAU * f * 2.17 * t).sin() * 0.18) * env
+                    + (TAU * f * 2.17 * t).sin() * 0.18)
+                    * env
             }
             // 5: Bass — short low punch for kills without a muddy long tail.
             6 => {

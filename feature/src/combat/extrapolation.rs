@@ -3,14 +3,17 @@
 use yandere_core::{math::Vec3, trace::TraceResult};
 
 const SUBSTEPS: usize = 2;
-const MAX_BUMPS: usize = 2;
-const MAX_DISTANCE: f32 = 64.0;
-const MAX_TRACES: usize = 96;
+const MAX_BUMPS: usize = 3;
+const MAX_DISTANCE: f32 = 256.0;
+const MAX_TRACES: usize = 160;
 const MAX_HULL_SIZE: f32 = 256.0;
 const FLOOR_NORMAL: f32 = 0.7;
 const SUPPORT_LIFT: f32 = 0.25;
 const SUPPORT_DEPTH: f32 = 0.5;
-const ACCELERATION_WINDOW: f32 = 0.0625;
+const ACCELERATION_WINDOW: f32 = 0.125;
+const TURN_WINDOW: f32 = 0.1875;
+const MAX_YAW_RATE: f32 = 4.5;
+const DEFAULT_STEP_SIZE: f32 = 18.0;
 const EPSILON: f32 = 0.00001;
 const MAX_WORLD_COORDINATE: f32 = 1_048_576.0;
 
@@ -28,6 +31,10 @@ pub(super) struct Physics {
     pub interval: f32,
     pub gravity: f32,
     pub acceleration: Vec3,
+    /// Observed horizontal turn rate (rad/s) for curved air-strafe & swing arcs.
+    pub yaw_rate: f32,
+    /// Source 2 step height (typically 18.0u) for climbing stairs/curbs when grounded.
+    pub step_size: f32,
 }
 
 fn finite(v: Vec3) -> bool {
@@ -63,6 +70,9 @@ pub(super) fn predict(
         || !(1.0 / 256.0..=1.0 / 16.0).contains(&physics.interval)
         || !physics.gravity.is_finite()
         || !(0.0..=4000.0).contains(&physics.gravity)
+        || !physics.yaw_rate.is_finite()
+        || !physics.step_size.is_finite()
+        || !(0.0..=36.0).contains(&physics.step_size)
         || ticks > super::lagcomp::MAX_LAG_TICKS as usize
     {
         return None;
@@ -95,8 +105,20 @@ pub(super) fn predict(
         traces += 1;
         checked(sweep(origin, delta, motion.mins, motion.maxs)?)
     };
+    let yaw_rate = physics.yaw_rate.clamp(-MAX_YAW_RATE, MAX_YAW_RATE);
+    let step_size = physics.step_size.min(DEFAULT_STEP_SIZE);
     for step in 0..ticks * SUBSTEPS {
-        let gain = (1.0 - step as f32 * dt / ACCELERATION_WINDOW).clamp(0.0, 1.0);
+        let elapsed = step as f32 * dt;
+        // Rotate horizontal velocity by observed turn rate to follow curved air-strafes/peeks.
+        if yaw_rate.abs() > 0.02 {
+            let turn_gain = (1.0 - elapsed / TURN_WINDOW).clamp(0.0, 1.0);
+            let (s, c) = (yaw_rate * dt * turn_gain).sin_cos();
+            let vx = motion.velocity.x * c - motion.velocity.y * s;
+            let vy = motion.velocity.x * s + motion.velocity.y * c;
+            motion.velocity.x = vx;
+            motion.velocity.y = vy;
+        }
+        let gain = (1.0 - elapsed / ACCELERATION_WINDOW).clamp(0.0, 1.0);
         let previous = Vec3::new(motion.velocity.x, motion.velocity.y, 0.0);
         let mut next = previous.add(acceleration.scale(dt * gain));
         next.z = 0.0;
@@ -118,10 +140,47 @@ pub(super) fn predict(
                 break;
             }
             let hit = trace(motion.origin, delta)?;
-            motion.origin = motion.origin.add(delta.scale(hit.fraction));
+            let flat_pos = motion.origin.add(delta.scale(hit.fraction));
             if hit.fraction >= 1.0 {
+                motion.origin = flat_pos;
                 break;
             }
+            // Source 2 step-up: when grounded and blocked by a steep face (stairs/curb),
+            // attempt tracing up +step_size, forward, and back down onto the step.
+            if motion.grounded && step_size > 0.0 && hit.normal.z < FLOOR_NORMAL {
+                if let Some(up) = trace(motion.origin, Vec3::new(0.0, 0.0, step_size)) {
+                    let lifted = motion
+                        .origin
+                        .add(Vec3::new(0.0, 0.0, step_size * up.fraction));
+                    if let Some(fwd) = trace(lifted, Vec3::new(delta.x, delta.y, 0.0)) {
+                        let advanced = lifted.add(Vec3::new(
+                            delta.x * fwd.fraction,
+                            delta.y * fwd.fraction,
+                            0.0,
+                        ));
+                        let drop = step_size * up.fraction + SUPPORT_DEPTH;
+                        if let Some(down) = trace(advanced, Vec3::new(0.0, 0.0, -drop)) {
+                            if down.fraction < 1.0 && down.normal.z >= FLOOR_NORMAL {
+                                let stepped =
+                                    advanced.add(Vec3::new(0.0, 0.0, -drop * down.fraction));
+                                let flat_dist_sq = (flat_pos.x - motion.origin.x).powi(2)
+                                    + (flat_pos.y - motion.origin.y).powi(2);
+                                let step_dist_sq = (stepped.x - motion.origin.x).powi(2)
+                                    + (stepped.y - motion.origin.y).powi(2);
+                                if step_dist_sq > flat_dist_sq + EPSILON {
+                                    motion.origin = stepped;
+                                    remaining *= 1.0 - fwd.fraction;
+                                    if remaining <= EPSILON {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            motion.origin = flat_pos;
             let normal = hit.normal.normalized();
             let into = motion.velocity.dot(normal);
             if into < 0.0 {
@@ -131,8 +190,6 @@ pub(super) fn predict(
             if remaining <= EPSILON {
                 break;
             }
-            // A second plane stops remaining motion for this substep. No
-            // speculative step-up or movement through a corner is attempted.
         }
         let support = trace(
             motion.origin.add(Vec3::new(0.0, 0.0, SUPPORT_LIFT)),
@@ -172,6 +229,8 @@ mod tests {
             interval: 1.0 / 64.0,
             gravity: 800.0,
             acceleration: Vec3::default(),
+            yaw_rate: 0.0,
+            step_size: 18.0,
         }
     }
     #[test]
@@ -269,5 +328,67 @@ mod tests {
             )),
             Some(body(false).origin)
         );
+    }
+
+    #[test]
+    fn curved_airstrafe_and_high_speed_16_tick_bhop_extrapolate_cleanly() {
+        let mut b = body(false);
+        b.velocity = Vec3::new(350.0, 0.0, 0.0);
+        let out = predict(
+            b,
+            16,
+            Physics {
+                gravity: 0.0,
+                yaw_rate: 2.0,
+                ..physics()
+            },
+            |_, _, _, _| Some(TraceResult::default()),
+        )
+        .unwrap();
+        // Travels > 64u (350 * 0.25 = 87.5u) without aborting and curves into +Y.
+        assert!(out.x > 70.0 && out.y > 10.0, "out={out:?}");
+    }
+
+    #[test]
+    fn grounded_step_up_climbs_16u_stair_instead_of_stopping() {
+        let mut b = body(true);
+        b.origin = Vec3::new(0.0, 0.0, 0.0);
+        b.velocity = Vec3::new(200.0, 0.0, 0.0);
+        // A 16u step begins at x = 2.0: flat sweeps below z=16 hit the vertical riser,
+        // sweeps at z>=16 pass over it, and downward sweeps land on z=16.
+        let out = predict(
+            b,
+            4,
+            Physics {
+                gravity: 800.0,
+                step_size: 18.0,
+                ..physics()
+            },
+            |origin, delta, _, _| {
+                if delta.z < 0.0 {
+                    let floor_z = if origin.x >= 2.0 { 16.0 } else { 0.0 };
+                    let end_z = origin.z + delta.z;
+                    if end_z <= floor_z && origin.z >= floor_z {
+                        let frac = ((origin.z - floor_z) / (-delta.z)).clamp(0.0, 1.0);
+                        return Some(TraceResult {
+                            fraction: frac,
+                            normal: Vec3::new(0.0, 0.0, 1.0),
+                            ..Default::default()
+                        });
+                    }
+                    return Some(TraceResult::default());
+                }
+                if delta.x > 0.0 && origin.z < 16.0 && origin.x + delta.x > 2.0 {
+                    return Some(TraceResult {
+                        fraction: ((2.0 - origin.x) / delta.x).clamp(0.0, 1.0),
+                        normal: Vec3::new(-1.0, 0.0, 0.0),
+                        ..Default::default()
+                    });
+                }
+                Some(TraceResult::default())
+            },
+        )
+        .unwrap();
+        assert!(out.x > 8.0 && (out.z - 16.0).abs() < 0.5, "out={out:?}");
     }
 }

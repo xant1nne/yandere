@@ -375,8 +375,9 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
     // engine `CameraHold::BeforeViewSetup` (camera_hold.cpp:248-282):
     // In first-person, temporarily align `pawn->m_angEyeAngles` with the mouse view
     // so `OverrideView` renders the camera from mouse angles while the model keeps AA angles.
+    let in_map = yandere_core::engine::is_in_map();
     let mut saved_eye: Option<(usize, QAngle)> = None;
-    if preserve_camera && !thirdperson_requested {
+    if in_map && preserve_camera && !thirdperson_requested {
         if let (Some(view), Some(pawn), Some(eye_off)) = (
             input_view,
             Pawn::local().filter(|p| p.alive()),
@@ -406,6 +407,10 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
     // Sample the reticle once per camera preparation, alongside this view.
     // Network updates run at a different cadence from camera rendering.
     super::surface_crosshair::on_client_frame(&yandere_core::state());
+    if !in_map {
+        restore_thirdperson();
+        return;
+    }
     let Some(guard) = mutation::acquire() else {
         restore_thirdperson();
         return;

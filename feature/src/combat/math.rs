@@ -3,7 +3,7 @@
 use yandere_core::math::{QAngle, Vec3};
 pub const HITCHANCE_SAMPLES: usize = 64;
 pub const MIN_EXTRAPOLATION_TICKS: i32 = 1;
-pub const MAX_EXTRAPOLATION_TICKS: i32 = 12;
+pub const MAX_EXTRAPOLATION_TICKS: i32 = 16;
 const EPSILON: f32 = 1e-6;
 const FALLOFF_DISTANCE: f32 = 500.0;
 pub fn finite(v: Vec3) -> bool {

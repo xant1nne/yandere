@@ -136,7 +136,14 @@ const DEFAULT_H: f32 = 620.0;
 /// inventory, movement, then persistence/UI settings.
 const NEW_SIDEBAR_W: f32 = 184.0;
 const PREVIEW_TAB: usize = 1;
-const NEW_TABS: [&str; 6] = ["Combat", "Players", "World", "Inventory", "Movement", "Settings"];
+const NEW_TABS: [&str; 6] = [
+    "Combat",
+    "Players",
+    "World",
+    "Inventory",
+    "Movement",
+    "Settings",
+];
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -904,14 +911,12 @@ impl Menu {
         } else {
             0.0
         };
-        self.inventory_expand +=
-            (inspect_target - self.inventory_expand) * INVENTORY_EXPAND_SMOOTH;
+        self.inventory_expand += (inspect_target - self.inventory_expand) * INVENTORY_EXPAND_SMOOTH;
         if (inspect_target - self.inventory_expand).abs() < 0.5 {
             self.inventory_expand = inspect_target;
         }
         let mw = (base_mw + self.inventory_expand).min((screen_w - 24.0).max(320.0));
-        let mh = (base_mh + self.inventory_expand * 0.42)
-            .min((screen_h - 24.0).max(240.0));
+        let mh = (base_mh + self.inventory_expand * 0.42).min((screen_h - 24.0).max(240.0));
         mx = mx.clamp(8.0, (screen_w - mw - 8.0).max(8.0));
         my = my.clamp(8.0, (screen_h - mh - 8.0).max(8.0));
 
@@ -1658,38 +1663,137 @@ impl Menu {
         settings.combat.normalize_groups();
         let rb = &mut settings.combat.ragebot;
         let mut disable_legit = false;
-        self.ui.child(dl, x, top, column, height, true, s, |ui, dl| {
-            ui.heading(dl, "Ragebot", s);
-            if ui.checkbox(dl, "Enable ragebot", &mut rb.enabled, s) && rb.enabled {
-                disable_legit = true;
-            }
-            ui.checkbox(dl, "Automatic fire", &mut rb.auto_fire, s);
-            ui.checkbox(dl, "Silent aim", &mut rb.silent, s);
-            if rb.no_spread && rb.spread_mode == 0 {
-                rb.spread_mode = 2;
-            }
-            rb.spread_mode = rb.spread_mode.min(2);
-            ui.combo(
-                dl,
-                "Spread correction##rage",
-                &mut rb.spread_mode,
-                &["None", "Seeded", "No spread"],
-                s,
-            );
-            rb.no_spread = rb.spread_mode == 2;
-            if rb.spread_mode == 1 {
-                ui.text(dl, "Fires only when the current seed intersects", s.text_dim, 0.8);
-            } else if rb.spread_mode == 2 {
-                ui.text(dl, "Seed-corrected shots; unsupported seeds do not fire", s.text_dim, 0.8);
-            }
-            ui.separator(dl, s);
-            ui.combo(dl, "Weapon group##rage", &mut rb.weapon_group, &WEAPON_GROUPS, s);
-            let group = &mut rb.groups[rb.weapon_group];
-            ui.slider_f32(dl, "Maximum FOV", &mut group.max_fov, 1.0, 180.0, 0, " deg", s);
-            ui.slider_i32(dl, "Minimum damage", &mut group.min_damage, 0, 130, " HP", s);
-            ui.multicombo(dl, "Hitboxes##rage", &mut group.hitboxes, &HITBOXES, s);
-            ui.checkbox(dl, "Lethal priority", &mut group.lethal_damage, s);
-        });
+        self.ui
+            .child(dl, x, top, column, height, true, s, |ui, dl| {
+                ui.heading(dl, "Ragebot", s);
+                if ui.checkbox(dl, "Enable ragebot", &mut rb.enabled, s) && rb.enabled {
+                    disable_legit = true;
+                }
+                let mut helpers = [
+                    rb.auto_fire,
+                    rb.silent,
+                    rb.auto_revolver,
+                    rb.knifebot,
+                    rb.duck_peek_assist,
+                ];
+                ui.multicombo(
+                    dl,
+                    "Helpers##rage",
+                    &mut helpers,
+                    &[
+                        "Auto fire",
+                        "Silent aim",
+                        "Auto revolver",
+                        "Knifebot",
+                        "Duck peek",
+                    ],
+                    s,
+                );
+                rb.auto_fire = helpers[0];
+                rb.silent = helpers[1];
+                rb.auto_revolver = helpers[2];
+                rb.knifebot = helpers[3];
+                rb.duck_peek_assist = helpers[4];
+
+                if rb.no_spread && rb.spread_mode == 0 {
+                    rb.spread_mode = 2;
+                }
+                rb.spread_mode = rb.spread_mode.min(2);
+                ui.combo(
+                    dl,
+                    "Spread correction##rage",
+                    &mut rb.spread_mode,
+                    &["None", "Seeded", "No spread"],
+                    s,
+                );
+                rb.no_spread = rb.spread_mode == 2;
+                if rb.spread_mode == 1 {
+                    ui.text(
+                        dl,
+                        "Fires only when the current seed intersects",
+                        s.text_dim,
+                        0.8,
+                    );
+                } else if rb.spread_mode == 2 {
+                    ui.text(
+                        dl,
+                        "Seed-corrected shots; unsupported seeds do not fire",
+                        s.text_dim,
+                        0.8,
+                    );
+                }
+                ui.checkbox(dl, "Limiters##rage", &mut rb.limiters, s);
+                if rb.limiters {
+                    ui.slider_f32(
+                        dl,
+                        "Limiter FOV##rage",
+                        &mut rb.aim_fov,
+                        1.0,
+                        180.0,
+                        0,
+                        " deg",
+                        s,
+                    );
+                    ui.slider_f32(
+                        dl,
+                        "Aim speed##rage",
+                        &mut rb.aim_speed,
+                        10.0,
+                        720.0,
+                        0,
+                        " deg/s",
+                        s,
+                    );
+                    ui.slider_i32(
+                        dl,
+                        "Reaction time##rage",
+                        &mut rb.reaction_time_ms,
+                        0,
+                        500,
+                        " ms",
+                        s,
+                    );
+                    ui.slider_i32(
+                        dl,
+                        "Kill delay##rage",
+                        &mut rb.kill_delay_ms,
+                        0,
+                        1000,
+                        " ms",
+                        s,
+                    );
+                    ui.slider_i32(dl, "Max walls##rage", &mut rb.max_walls, 0, 6, "", s);
+                }
+                ui.separator(dl, s);
+                ui.combo(
+                    dl,
+                    "Weapon group##rage",
+                    &mut rb.weapon_group,
+                    &WEAPON_GROUPS,
+                    s,
+                );
+                let group = &mut rb.groups[rb.weapon_group];
+                ui.slider_f32(
+                    dl,
+                    "Maximum FOV",
+                    &mut group.max_fov,
+                    1.0,
+                    180.0,
+                    0,
+                    " deg",
+                    s,
+                );
+                ui.slider_i32(
+                    dl,
+                    "Minimum damage",
+                    &mut group.min_damage,
+                    0,
+                    130,
+                    " HP",
+                    s,
+                );
+                ui.multicombo(dl, "Hitboxes##rage", &mut group.hitboxes, &HITBOXES, s);
+            });
         let spread_mode = rb.spread_mode;
         let weapon_group = rb.weapon_group;
         self.ui.child(
@@ -1706,12 +1810,105 @@ impl Menu {
                 if spread_mode != 2 {
                     ui.slider_i32(dl, "Hitchance", &mut group.hitchance, 0, 100, "%", s);
                 }
-                ui.slider_f32(dl, "Point scale", &mut group.pointscale, 0.0, 100.0, 0, "%", s);
-                ui.checkbox(dl, "Dynamic point scale", &mut group.dynamic_pointscale, s);
-                ui.checkbox(dl, "Auto stop", &mut group.autostop, s);
-                ui.checkbox(dl, "Air auto stop", &mut group.air_autostop, s);
+                ui.slider_f32(
+                    dl,
+                    "Point scale",
+                    &mut group.pointscale,
+                    0.0,
+                    100.0,
+                    0,
+                    "%",
+                    s,
+                );
+                let mut stop_flags = [
+                    group.autostop,
+                    group.air_autostop,
+                    group.stop_between_shots,
+                    group.stop_on_land,
+                ];
+                ui.multicombo(
+                    dl,
+                    "Auto stop##rage",
+                    &mut stop_flags,
+                    &["Ground", "In air", "Between shots", "On land"],
+                    s,
+                );
+                group.autostop = stop_flags[0];
+                group.air_autostop = stop_flags[1];
+                group.stop_between_shots = stop_flags[2];
+                group.stop_on_land = stop_flags[3];
+
+                let mut modifiers = [
+                    group.auto_scope,
+                    group.lethal_damage,
+                    group.dynamic_pointscale,
+                    group.double_precision,
+                    group.force_shot,
+                    group.delay_shot,
+                    group.delay_shot_damage,
+                ];
+                ui.multicombo(
+                    dl,
+                    "Shot modifiers##rage",
+                    &mut modifiers,
+                    &[
+                        "Auto scope",
+                        "Lethal priority",
+                        "Dynamic pointscale",
+                        "Double precision",
+                        "Force shot",
+                        "Delay shot",
+                        "Delay dmg",
+                    ],
+                    s,
+                );
+                group.auto_scope = modifiers[0];
+                group.lethal_damage = modifiers[1];
+                group.dynamic_pointscale = modifiers[2];
+                group.double_precision = modifiers[3];
+                group.force_shot = modifiers[4];
+                group.delay_shot = modifiers[5];
+                group.delay_shot_damage = modifiers[6];
+
+                if group.force_shot && spread_mode != 2 {
+                    ui.slider_i32(
+                        dl,
+                        "Force shot hitchance##rage",
+                        &mut group.force_shot_hitchance,
+                        0,
+                        100,
+                        "%",
+                        s,
+                    );
+                }
+
                 ui.separator(dl, s);
-                ui.checkbox(dl, "Damage override", &mut group.min_damage_override, s);
+                let mut overrides = [
+                    group.min_damage_override,
+                    group.hitchance_override,
+                    group.extrapolation,
+                    group.ping_extrapolation,
+                    group.backtrack,
+                ];
+                ui.multicombo(
+                    dl,
+                    "Overrides & lag##rage",
+                    &mut overrides,
+                    &[
+                        "Damage override",
+                        "Hitchance override",
+                        "Extrapolation",
+                        "Ping adapt",
+                        "Backtrack",
+                    ],
+                    s,
+                );
+                group.min_damage_override = overrides[0];
+                group.hitchance_override = overrides[1];
+                group.extrapolation = overrides[2];
+                group.ping_extrapolation = overrides[3];
+                group.backtrack = overrides[4];
+
                 if group.min_damage_override {
                     ui.slider_i32(
                         dl,
@@ -1723,7 +1920,6 @@ impl Menu {
                         s,
                     );
                 }
-                ui.checkbox(dl, "Hitchance override", &mut group.hitchance_override, s);
                 if group.hitchance_override && spread_mode != 2 {
                     ui.slider_i32(
                         dl,
@@ -1735,13 +1931,27 @@ impl Menu {
                         s,
                     );
                 }
-                ui.checkbox(dl, "Extrapolation", &mut group.extrapolation, s);
                 if group.extrapolation {
-                    ui.slider_i32(dl, "Extrapolation ticks", &mut group.extrapolation_ticks, 1, 16, "", s);
+                    ui.slider_i32(
+                        dl,
+                        "Extrapolation ticks",
+                        &mut group.extrapolation_ticks,
+                        1,
+                        16,
+                        "",
+                        s,
+                    );
                 }
-                ui.checkbox(dl, "Backtrack", &mut group.backtrack, s);
                 if group.backtrack {
-                    ui.slider_i32(dl, "Backtrack ticks", &mut group.backtrack_ticks, 1, 16, "", s);
+                    ui.slider_i32(
+                        dl,
+                        "Backtrack ticks",
+                        &mut group.backtrack_ticks,
+                        1,
+                        16,
+                        "",
+                        s,
+                    );
                 }
             },
         );
@@ -1768,15 +1978,29 @@ impl Menu {
         self.ui.child(dl, x, top, col_w, card_h, true, s, |ui, dl| {
             anti_aim_controls(ui, dl, &mut settings.combat.antiaim, s);
         });
-        self.ui.child(dl, x + col_w + GAP, top, col_w, card_h, true, s, |ui, dl| {
-            ui.heading(dl, "Direction", s);
-            let aa = &mut settings.combat.antiaim;
-            ui.checkbox(dl, "Automatic yaw adjust", &mut aa.auto_yaw_adjust, s);
-            ui.checkbox(dl, "Avoid backstab", &mut aa.avoid_backstab, s);
-            ui.checkbox(dl, "Direction indicator", &mut aa.direction_indicator, s);
-            ui.separator(dl, s);
-            ui.text(dl, "Manual direction uses the hold keys configured on the left.", s.text_dim, 0.85);
-        });
+        self.ui.child(
+            dl,
+            x + col_w + GAP,
+            top,
+            col_w,
+            card_h,
+            true,
+            s,
+            |ui, dl| {
+                ui.heading(dl, "Direction", s);
+                let aa = &mut settings.combat.antiaim;
+                ui.checkbox(dl, "Automatic yaw adjust", &mut aa.auto_yaw_adjust, s);
+                ui.checkbox(dl, "Avoid backstab", &mut aa.avoid_backstab, s);
+                ui.checkbox(dl, "Direction indicator", &mut aa.direction_indicator, s);
+                ui.separator(dl, s);
+                ui.text(
+                    dl,
+                    "Manual direction uses the hold keys configured on the left.",
+                    s.text_dim,
+                    0.85,
+                );
+            },
+        );
     }
 
     fn draw_legit(
@@ -1850,17 +2074,7 @@ impl Menu {
                 } else {
                     ui.slider_f32(dl, "FOV##legit", &mut group.fov, 0.1, 30.0, 1, "deg", s);
                 }
-                ui.checkbox(dl, "Draw FOV", &mut group.visualize_fov, s);
-                if group.visualize_fov {
-                    if group.aim_type == 1 {
-                        ui.color_picker(dl, "Body circle color", &mut group.body_zone_color, s);
-                        ui.color_picker(dl, "Head circle color", &mut group.head_zone_color, s);
-                    } else {
-                        ui.color_picker(dl, "FOV color", &mut group.fov_color, s);
-                    }
-                }
                 ui.slider_i32(dl, "Smooth##legit", &mut group.smooth, 0, 100, "", s);
-                ui.checkbox(dl, "Direct aim##legit", &mut group.direct_aim, s);
                 if group.aim_type != 1 {
                     ui.multicombo(
                         dl,
@@ -1870,7 +2084,39 @@ impl Menu {
                         s,
                     );
                 }
-                ui.checkbox(dl, "Humanize aim", &mut group.humanize, s);
+                let mut opts = [
+                    group.visualize_fov,
+                    group.direct_aim,
+                    group.humanize,
+                    group.autostop,
+                    group.autowall,
+                ];
+                ui.multicombo(
+                    dl,
+                    "Options##legit",
+                    &mut opts,
+                    &[
+                        "Draw FOV",
+                        "Direct aim",
+                        "Humanize",
+                        "Auto stop",
+                        "Autowall",
+                    ],
+                    s,
+                );
+                group.visualize_fov = opts[0];
+                group.direct_aim = opts[1];
+                group.humanize = opts[2];
+                group.autostop = opts[3];
+                group.autowall = opts[4];
+                if group.visualize_fov {
+                    if group.aim_type == 1 {
+                        ui.color_picker(dl, "Body circle color", &mut group.body_zone_color, s);
+                        ui.color_picker(dl, "Head circle color", &mut group.head_zone_color, s);
+                    } else {
+                        ui.color_picker(dl, "FOV color", &mut group.fov_color, s);
+                    }
+                }
                 if group.humanize {
                     ui.slider_i32(
                         dl,
@@ -1882,8 +2128,6 @@ impl Menu {
                         s,
                     );
                 }
-                ui.checkbox(dl, "Auto stop##legit", &mut group.autostop, s);
-                ui.checkbox(dl, "Autowall##legit", &mut group.autowall, s);
                 if group.autowall {
                     ui.slider_i32(
                         dl,
@@ -1908,7 +2152,16 @@ impl Menu {
                 let legit = &mut settings.combat.legit;
                 let group = &mut legit.groups[legit.weapons];
                 ui.heading(dl, "Recoil control", s);
-                ui.checkbox(dl, "RCS while aiming", &mut group.rcs, s);
+                let mut rcs_modes = [group.rcs, group.standalone_rcs];
+                ui.multicombo(
+                    dl,
+                    "RCS modes##legit",
+                    &mut rcs_modes,
+                    &["While aiming", "Standalone"],
+                    s,
+                );
+                group.rcs = rcs_modes[0];
+                group.standalone_rcs = rcs_modes[1];
                 if group.rcs {
                     ui.slider_i32(
                         dl,
@@ -1920,7 +2173,6 @@ impl Menu {
                         s,
                     );
                 }
-                ui.checkbox(dl, "Standalone RCS", &mut group.standalone_rcs, s);
                 if group.standalone_rcs {
                     ui.slider_i32(
                         dl,
@@ -1945,8 +2197,16 @@ impl Menu {
                 }
                 ui.separator(dl, s);
                 ui.heading(dl, "Triggerbot", s);
-                ui.checkbox(dl, "Enable triggerbot", &mut group.triggerbot, s);
-                ui.checkbox(dl, "Seed trigger", &mut group.give_me_your_seed, s);
+                let mut trig_modes = [group.triggerbot, group.give_me_your_seed];
+                ui.multicombo(
+                    dl,
+                    "Trigger modes##legit",
+                    &mut trig_modes,
+                    &["Standard", "Seed trigger"],
+                    s,
+                );
+                group.triggerbot = trig_modes[0];
+                group.give_me_your_seed = trig_modes[1];
                 if group.triggerbot || group.give_me_your_seed {
                     ui.slider_i32(
                         dl,
@@ -2122,14 +2382,13 @@ impl Menu {
                     },
                 );
 
-                for (i, &flag_name) in FLAG_NAMES.iter().enumerate() {
-                    ui.checkbox(
-                        dl,
-                        &format!("{flag_name}##esp_flag_{tag}_{i}"),
-                        &mut ov.flags[i],
-                        s,
-                    );
-                }
+                ui.multicombo(
+                    dl,
+                    &format!("Flags##esp_flags_{tag}"),
+                    &mut ov.flags,
+                    &FLAG_NAMES,
+                    s,
+                );
             });
         self.commit_ui_settings(state);
 
@@ -2514,13 +2773,7 @@ impl Menu {
                 }
             }
         }
-        dl.text(
-            x + 12.0,
-            y + 9.0,
-            &label,
-            s.text,
-            1.0,
-        );
+        dl.text(x + 12.0, y + 9.0, &label, s.text, 1.0);
         dl.text(x + 12.0, y + 27.0, "LIVE GAME ASSETS", s.text_dim, 0.72);
         let hint = "drag to rotate  •  wheel to zoom";
         dl.text(
@@ -2661,11 +2914,23 @@ impl Menu {
                         ui.checkbox(dl, "Fortnite damage", &mut tr.fortnite_damage, s);
                         ui.checkbox(dl, "Hit effect", &mut tr.hit_effect, s);
                         if tr.hit_effect {
-                            ui.combo(dl, "Hit effect style", &mut tr.hit_effect_type, &["Pulse", "Chromatic ring", "Shards"], s);
+                            ui.combo(
+                                dl,
+                                "Hit effect style",
+                                &mut tr.hit_effect_type,
+                                &["Pulse", "Chromatic ring", "Shards"],
+                                s,
+                            );
                         }
                         ui.checkbox(dl, "Kill effect", &mut tr.kill_effect, s);
                         if tr.kill_effect {
-                            ui.combo(dl, "Kill effect style", &mut tr.kill_effect_type, &["Crimson burst", "Soul ring", "Yandere hearts"], s);
+                            ui.combo(
+                                dl,
+                                "Kill effect style",
+                                &mut tr.kill_effect_type,
+                                &["Crimson burst", "Soul ring", "Yandere hearts"],
+                                s,
+                            );
                         }
                         let audio = &mut settings.misc.audio;
                         ui.checkbox(dl, "Hit sound", &mut audio.hit_sound, s);
@@ -2674,7 +2939,10 @@ impl Menu {
                                 dl,
                                 "Sound##hit",
                                 &mut audio.hit_sound_type,
-                                &["Metallic", "Skeet", "Bell", "Bubble", "Custom", "Crystal", "Bass"],
+                                &[
+                                    "Metallic", "Skeet", "Bell", "Bubble", "Custom", "Crystal",
+                                    "Bass",
+                                ],
                                 s,
                             );
                             ui.slider_f32(
@@ -2688,7 +2956,14 @@ impl Menu {
                                 s,
                             );
                             if audio.hit_sound_type == 4 {
-                                ui.text_input(dl, "Custom hit WAV", &mut audio.custom_hit_sound, 260, "hit.wav", s);
+                                ui.text_input(
+                                    dl,
+                                    "Custom hit WAV",
+                                    &mut audio.custom_hit_sound,
+                                    260,
+                                    "hit.wav",
+                                    s,
+                                );
                             }
                         }
                         ui.checkbox(dl, "Death sound", &mut audio.death_sound, s);
@@ -2697,7 +2972,10 @@ impl Menu {
                                 dl,
                                 "Sound##death",
                                 &mut audio.death_sound_type,
-                                &["Metallic", "Skeet", "Bell", "Bubble", "Custom", "Crystal", "Bass"],
+                                &[
+                                    "Metallic", "Skeet", "Bell", "Bubble", "Custom", "Crystal",
+                                    "Bass",
+                                ],
                                 s,
                             );
                             ui.slider_f32(
@@ -2711,7 +2989,14 @@ impl Menu {
                                 s,
                             );
                             if audio.death_sound_type == 4 {
-                                ui.text_input(dl, "Custom kill WAV", &mut audio.custom_death_sound, 260, "kill.wav", s);
+                                ui.text_input(
+                                    dl,
+                                    "Custom kill WAV",
+                                    &mut audio.custom_death_sound,
+                                    260,
+                                    "kill.wav",
+                                    s,
+                                );
                             }
                         }
                     });
@@ -2834,7 +3119,16 @@ impl Menu {
                         }
                         ui.checkbox(dl, "Physical night shader", &mut a.night_shader, s);
                         if a.night_shader {
-                            ui.slider_f32(dl, "Night strength", &mut a.night_shader_strength, 0.0, 1.0, 2, "", s);
+                            ui.slider_f32(
+                                dl,
+                                "Night strength",
+                                &mut a.night_shader_strength,
+                                0.0,
+                                1.0,
+                                2,
+                                "",
+                                s,
+                            );
                         }
                         let mut fullbright = a.lighting
                             && a.lighting_intensity >= 3.5
@@ -2887,7 +3181,14 @@ impl Menu {
                             }
                             ui.combo(dl, "Skybox##sky", &mut a.skybox_idx, &labels, s);
                             if a.skybox_idx + 1 == labels.len() {
-                                ui.text_input(dl, "Compiled cubemap", &mut a.custom_skybox_file, 260, "C:\\...\\night.vtex_c", s);
+                                ui.text_input(
+                                    dl,
+                                    "Compiled cubemap",
+                                    &mut a.custom_skybox_file,
+                                    260,
+                                    "C:\\...\\night.vtex_c",
+                                    s,
+                                );
                             }
                         }
                     });
@@ -3135,25 +3436,32 @@ impl Menu {
                     .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "Core Movement", s);
                         ui.checkbox(dl, "Bunnyhop", &mut misc.bhop, s);
-                        ui.popup(dl, "##bhop_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.popup(dl, "##bhop_bind", POPUP_W, 120.0, s, |ui, dl| {
                             movement_binding(ui, dl, "bhop", &mut misc.movement.bhop_bind, s);
+                            ui.checkbox(
+                                dl,
+                                "Predictive bhop##mv",
+                                &mut misc.movement.prediction_bhop,
+                                s,
+                            );
                         });
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Auto strafe", &mut misc.autostrafe, s);
-                        if misc.autostrafe {
-                            ui.checkbox(dl, "Strafe assist", &mut misc.movement.strafe_assist, s);
-                            ui.checkbox(
+                        ui.checkbox(dl, "Strafe assist", &mut misc.movement.strafe_assist, s);
+                        if misc.autostrafe || misc.movement.strafe_assist {
+                            let mut strafe_opts = [
+                                misc.movement.last_input_priority,
+                                misc.movement.obstacle_avoidance,
+                            ];
+                            ui.multicombo(
                                 dl,
-                                "Last input priority",
-                                &mut misc.movement.last_input_priority,
+                                "Strafe options##mv",
+                                &mut strafe_opts,
+                                &["Last input", "Obstacle avoid"],
                                 s,
                             );
-                            ui.checkbox(
-                                dl,
-                                "Obstacle avoidance",
-                                &mut misc.movement.obstacle_avoidance,
-                                s,
-                            );
+                            misc.movement.last_input_priority = strafe_opts[0];
+                            misc.movement.obstacle_avoidance = strafe_opts[1];
                             ui.slider_f32(
                                 dl,
                                 "Acceleration##mv",
@@ -3322,11 +3630,23 @@ impl Menu {
                 self.ui
                     .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "HUD", s);
-                        let hud = &mut s_ref.visual.hud;
-                        ui.checkbox(dl, "Keybinds", &mut hud.binds, s);
-                        ui.checkbox(dl, "Spectators", &mut hud.spectators, s);
-                        ui.checkbox(dl, "Performance", &mut hud.performance, s);
-                        ui.checkbox(dl, "Reveal radar", &mut s_ref.misc.reveal_radar, s);
+                        let mut hud_opts = [
+                            s_ref.visual.hud.binds,
+                            s_ref.visual.hud.spectators,
+                            s_ref.visual.hud.performance,
+                            s_ref.misc.reveal_radar,
+                        ];
+                        ui.multicombo(
+                            dl,
+                            "Overlays##hud",
+                            &mut hud_opts,
+                            &["Keybinds", "Spectators", "Performance", "Reveal radar"],
+                            s,
+                        );
+                        s_ref.visual.hud.binds = hud_opts[0];
+                        s_ref.visual.hud.spectators = hud_opts[1];
+                        s_ref.visual.hud.performance = hud_opts[2];
+                        s_ref.misc.reveal_radar = hud_opts[3];
                     });
             }
         }

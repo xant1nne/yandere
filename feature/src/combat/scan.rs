@@ -120,6 +120,10 @@ pub struct ScanConfig {
     pub dynamic_pointscale: bool,
     pub hitboxes: [bool; 6],
     pub allow_autowall: bool,
+    pub max_penetration_traces: usize,
+    pub force_shot: bool,
+    pub force_shot_hitchance: i32,
+    pub double_precision: bool,
     pub require_ready: bool,
     pub seeded_spread: bool,
     pub no_spread: bool,
@@ -177,14 +181,14 @@ impl Budget {
     }
 }
 
-/// Approximate hitbox sphere radius in world units by CS2 hitgroup.
+/// Conservative hitbox sphere radius in world units by CS2 hitgroup.
 #[inline]
 pub fn hitgroup_radius(group: math::HitGroup) -> f32 {
     match group {
-        math::HitGroup::Head => 4.4,
-        math::HitGroup::Chest => 6.8,
-        math::HitGroup::Stomach => 6.2,
-        _ => 4.2,
+        math::HitGroup::Head => 3.6,
+        math::HitGroup::Chest => 5.6,
+        math::HitGroup::Stomach => 5.2,
+        _ => 3.6,
     }
 }
 
@@ -484,7 +488,9 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
                             } else if hit.all_solid {
                                 report_pen_gate(PenGate::AllSolid);
                                 None
-                            } else if budget.pen_traces >= MAX_PENETRATION_TRACES {
+                            } else if budget.pen_traces
+                                >= cfg.max_penetration_traces.min(MAX_PENETRATION_TRACES)
+                            {
                                 report_pen_gate(PenGate::TraceLimit);
                                 None
                             } else {
@@ -584,44 +590,101 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
                         if cfg.seeded_spread {
                             let seeded = weapon.seeded_direction(angles, angles);
                             if !seeded.is_some_and(|direction| {
-                                ray_sphere(
-                                    eye,
-                                    direction,
-                                    weapon.ballistics.range,
-                                    center,
-                                    radius,
-                                )
+                                ray_sphere(eye, direction, weapon.ballistics.range, center, radius)
                             }) {
                                 out.reason = Reason::LowChance;
                                 continue;
                             }
                         }
 
-                        let chance = if cfg.seeded_spread
-                            || cfg.no_spread
-                            || cfg.hitchance_target <= 0
-                        {
-                            Some(100.0)
-                        } else {
-                            math::entity_hitchance(
-                                angles,
-                                |seed| weapon.offset(seed),
-                                |dir| {
-                                    Some(ray_sphere(
+                        let mut point = point;
+                        let mut required_hc = cfg.hitchance_target.clamp(0, 100) as f32;
+                        let mut chance =
+                            if cfg.seeded_spread || cfg.no_spread || cfg.hitchance_target <= 0 {
+                                Some(100.0)
+                            } else {
+                                math::entity_hitchance(
+                                    angles,
+                                    |seed| weapon.offset(seed),
+                                    |dir| {
+                                        Some(ray_sphere(
+                                            eye,
+                                            dir,
+                                            weapon.ballistics.range,
+                                            center,
+                                            radius,
+                                        ))
+                                    },
+                                )
+                            };
+                        if let Some(current_hc) = chance {
+                            if (cfg.force_shot || cfg.double_precision)
+                                && !cfg.seeded_spread
+                                && !cfg.no_spread
+                                && current_hc < required_hc
+                            {
+                                if let Some(spread_cone) = weapon.spread_cone() {
+                                    let passes = if cfg.double_precision { 3 } else { 2 };
+                                    let min_scale = if cfg.force_shot { 0.4 } else { 0.65 };
+                                    let (refined_point, _) =
+                                        super::dump_rules::refine_point_with_spread(
+                                            eye,
+                                            point,
+                                            spread_cone,
+                                            passes,
+                                            min_scale,
+                                            |dir| {
+                                                ray_sphere(
+                                                    eye,
+                                                    dir,
+                                                    weapon.ballistics.range,
+                                                    center,
+                                                    radius,
+                                                )
+                                            },
+                                        );
+                                    if target::within_fov(
                                         eye,
-                                        dir,
-                                        weapon.ballistics.range,
-                                        center,
-                                        radius,
-                                    ))
-                                },
-                            )
-                        };
+                                        local_angles,
+                                        refined_point,
+                                        cfg.max_fov,
+                                    ) {
+                                        let refined_angles =
+                                            yandere_core::math::angle_to(eye, refined_point);
+                                        if let Some(verified_hc) = math::entity_hitchance(
+                                            refined_angles,
+                                            |seed| weapon.offset(seed),
+                                            |dir| {
+                                                Some(ray_sphere(
+                                                    eye,
+                                                    dir,
+                                                    weapon.ballistics.range,
+                                                    center,
+                                                    radius,
+                                                ))
+                                            },
+                                        ) {
+                                            if verified_hc > current_hc {
+                                                point = refined_point;
+                                                angles = refined_angles;
+                                                chance = Some(verified_hc);
+                                            }
+                                        }
+                                    }
+                                }
+                                if cfg.force_shot {
+                                    let floor = cfg.force_shot_hitchance.clamp(0, 100) as f32;
+                                    if floor < required_hc {
+                                        required_hc = floor;
+                                    }
+                                }
+                            }
+                        }
                         let Some(chance) = chance else {
                             out.reason = Reason::AccuracyUnknown;
                             continue;
                         };
-                        if chance < cfg.hitchance_target.clamp(0, 100) as f32 {
+                        if chance < required_hc {
                             // Keep HC with its own target/point. Returning the
                             // default 0% made every adaptive stop a full brake.
                             let candidate = Decision {

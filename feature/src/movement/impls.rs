@@ -6,7 +6,7 @@
 // All command writes run under MutationGuard from `combat::cmd::on_create_move`.
 use super::forecast::STRAFE_SUBSTEPS;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicI8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use yandere_config::offsets::{MOVEMENT_LAST_IMPULSES, PAWN_MOVEMENT_SERVICES};
 use yandere_config::settings::MovementBind;
 use yandere_core::{
@@ -16,8 +16,8 @@ use yandere_core::{
     state::GameState,
     trace,
     usercmd::{
-        UserCmd, FL_ONGROUND, IN_ATTACK, IN_ATTACK2, IN_BACK, IN_DUCK, IN_FORWARD, IN_JUMP,
-        IN_MOVELEFT, IN_MOVERIGHT, IN_SPEED,
+        UserCmd, FL_ONGROUND, IN_ATTACK, IN_BACK, IN_DUCK, IN_FORWARD, IN_JUMP, IN_MOVELEFT,
+        IN_MOVERIGHT, IN_SPEED,
     },
 };
 
@@ -62,6 +62,7 @@ const REF_MAX_SPEED: f32 = 250.0;
 const DEFAULT_ACCELERATE: f32 = 5.5;
 const DEFAULT_FRICTION: f32 = 5.2;
 const DEFAULT_STOP_SPEED: f32 = 80.0;
+const MAX_EDGE_LOOKAHEAD_TICKS: u32 = 32;
 /// `cstypes::entity_flags::ducking`.
 const FL_DUCKING: u32 = 2;
 
@@ -151,13 +152,6 @@ fn movement_impulses(pawn: Pawn) -> Option<(f32, f32)> {
         movement_scalar(services, "m_flCmdForwardMove"),
         movement_scalar(services, "m_flCmdLeftMove"),
     ) {
-        let held_offset = crate::combat::weapon::field("CPlayer_MovementServices", "m_nButtons")
-            .filter(|&off| off > 0)
-            .unwrap_or(0x50);
-        let held =
-            unsafe { yandere_core::memory::read::<u64>(services + held_offset + 8) }.unwrap_or(0);
-        let forward = if held & 0x18 != 0 { forward } else { 0.0 };
-        let left = if held & 0x600 != 0 { left } else { 0.0 };
         return Some((forward, left));
     }
     let impulses =
@@ -301,13 +295,18 @@ impl AirBudget {
         }
     }
 
-    pub fn next_speed(&mut self, dt: f32) -> f32 {
+    fn current_speed(&self) -> f32 {
         let factor = (1.0 - self.stamina / STAMINA_SCALE).max(0.0);
         let mut speed = self.speed * factor * factor;
-        self.stamina = (self.stamina - dt * self.recovery).max(0.0);
         if self.ducking {
             speed *= 1.0 - DUCK_SPEED_REDUCTION * self.duck_amount;
         }
+        speed
+    }
+
+    pub fn next_speed(&mut self, dt: f32) -> f32 {
+        let speed = self.current_speed();
+        self.stamina = (self.stamina - dt * self.recovery).max(0.0);
         speed
     }
 
@@ -374,17 +373,20 @@ fn strafe_direction_with_side(
     } else if desired_yaw > velocity_yaw && delta >= HALF_TURN_DEG {
         delta -= FULL_TURN_DEG;
     }
-    // Optimal max-speed-gain angle: `asin((wish_cap - acceleration) / speed)`.
-    // Never allow `ideal < 0.0`, which points >90° behind velocity and brakes on turns.
-    let mut ideal = asin_or_zero((wish_cap - acceleration).max(0.0) / speed).max(0.0);
-    let window = 2.0 * ideal;
+    // Dump `2cd4c0.c`: blend between max-speed-gain angle (`gain >= 0`) and
+    // zero-loss max-turn angle (`turn <= 0`) so A/D/S directional changes carve
+    // sharply without losing air speed.
+    let gain = asin_or_zero((wish_cap - acceleration).max(0.0) / speed);
+    let turn = asin_or_zero(-acceleration.min(2.0 * wish_cap) / (2.0 * speed));
+    let window = 2.0 * gain.abs().max(turn.abs());
+    let mut ideal = gain;
     if window < delta.abs() {
-        // Blend between max-speed angle (`turn_percent = 100`) and pure 90° zero-loss
-        // turning (`turn_percent = 0`) so high `turn_boost` turns sharply without braking.
-        ideal *= turn_percent.clamp(0.0, 100.0) / 100.0;
+        let blend = turn_percent.clamp(0.0, 100.0) / 100.0;
+        ideal = (gain - turn) * blend + turn;
     }
     let side = locked_side.unwrap_or_else(|| {
-        if delta.abs() <= REVERSE_WINDOW_DEG && delta <= window && delta <= 0.0 {
+        if delta.abs() <= REVERSE_WINDOW_DEG && delta <= window && (delta <= 0.0 || delta < -window)
+        {
             -1.0
         } else {
             1.0
@@ -769,16 +771,16 @@ pub(super) fn movement_fix(
     old_yaw: f32,
     wire_yaw: f32,
     initial: Option<(f32, f32)>,
+    digital: bool,
+    grounded: bool,
 ) -> bool {
     if native.is_none()
         || cmd.capture_native_movement() != native
         || yandere_core::math::angle_diff(wire_yaw, old_yaw).abs() < 0.001
+        || (cmd.forward_move().abs() < 1e-4 && cmd.side_move().abs() < 1e-4)
     {
         return false;
     }
-    let Some(initial) = initial else {
-        return false;
-    };
     let Some((forward, side)) = yandere_core::math::correct_movement(
         cmd.forward_move(),
         cmd.side_move(),
@@ -787,8 +789,32 @@ pub(super) fn movement_fix(
     ) else {
         return false;
     };
-    let limit = forward.abs().max(side.abs()).max(1.0);
-    cmd.movement_trajectory(&[(forward / limit, side / limit)], initial)
+    let (f, s) = if digital {
+        super::forecast::quantized_movement(forward, side)
+    } else {
+        let limit = forward.abs().max(side.abs()).max(1.0);
+        (forward / limit, side / limit)
+    };
+    if let Some(initial) = initial {
+        if cmd.movement_trajectory(&[(f, s)], initial) {
+            cmd.set_forward_move(f);
+            cmd.set_side_move(s);
+            if grounded {
+                cmd.sync_movement_buttons();
+            }
+            return true;
+        }
+    }
+    if grounded {
+        cmd.clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+    }
+    cmd.clear_analog_movement_events();
+    cmd.set_forward_move(f);
+    cmd.set_side_move(s);
+    if grounded {
+        cmd.sync_movement_buttons();
+    }
+    true
 }
 
 static STRAFE_ANALOG: AtomicU64 = AtomicU64::new(0);
@@ -984,8 +1010,259 @@ static PEDALS: Mutex<PedalTracker> = Mutex::new(PedalTracker {
     last_fb: 0.0,
     last_lr: 0.0,
 });
-static LAST_STRAFE_SIDE: AtomicI8 = AtomicI8::new(1);
-static LAST_STRAFE_YAW: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+/// Previous command sequence and substep parity counter for the wallbang
+/// `test_strafer` 16-substep solver so overwrite CreateMove replays stay deterministic.
+static WALLBANG_SUBSTEP_COUNTER: Mutex<(i64, usize)> = Mutex::new((-1, 0));
+
+const WALLBANG_MAX_SUBTICKS: usize = 16;
+const WALLBANG_MIN_STRAFE_SPEED: f32 = 5.0;
+
+fn ref_ideal_angle(
+    speed: f32,
+    dt: f32,
+    wishspeed: f32,
+    air_accel: f32,
+    air_max_wishspeed: f32,
+) -> f32 {
+    if speed < 1.0 {
+        return 15.0;
+    }
+    let accel_speed = wishspeed * air_accel * dt;
+    let cos_theta = if accel_speed >= air_max_wishspeed {
+        air_max_wishspeed / (2.0 * speed)
+    } else {
+        (air_max_wishspeed - accel_speed) / speed
+    }
+    .clamp(-1.0, 1.0);
+    cos_theta.acos().to_degrees().max(1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_air_strafer(
+    vel_x: f32,
+    vel_y: f32,
+    target_yaw: f32,
+    dt: f32,
+    side_switch: bool,
+    wishspeed: f32,
+    air_accel: f32,
+    air_max_wishspeed: f32,
+) -> f32 {
+    let speed = vel_x.hypot(vel_y);
+    let theta = ref_ideal_angle(speed, dt, wishspeed, air_accel, air_max_wishspeed);
+    if speed < 15.0 {
+        return target_yaw;
+    }
+    let vel_angle = vel_y.atan2(vel_x).to_degrees();
+    let vel_delta = yandere_core::math::normalize_angle(target_yaw - vel_angle);
+    if vel_delta.abs() > 2.0 {
+        return if vel_delta > 0.0 {
+            yandere_core::math::normalize_angle(vel_angle + theta)
+        } else {
+            yandere_core::math::normalize_angle(vel_angle - theta)
+        };
+    }
+    if side_switch {
+        yandere_core::math::normalize_angle(vel_angle + theta)
+    } else {
+        yandere_core::math::normalize_angle(vel_angle - theta)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_air_accel_sim(
+    vel_x: &mut f32,
+    vel_y: &mut f32,
+    wishdir_yaw: f32,
+    frame_time: f32,
+    friction: f32,
+    wishspeed: f32,
+    air_accel: f32,
+    air_max_wishspeed: f32,
+) {
+    let (wish_dir_y, wish_dir_x) = wishdir_yaw.to_radians().sin_cos();
+    let capped = wishspeed.min(air_max_wishspeed);
+    let dot = *vel_x * wish_dir_x + *vel_y * wish_dir_y;
+    let add_speed = capped - dot;
+    if add_speed <= 0.0 {
+        return;
+    }
+    let accel_speed = wishspeed * air_accel * friction * frame_time;
+    let step = accel_speed.min(add_speed);
+    *vel_x += wish_dir_x * step;
+    *vel_y += wish_dir_y * step;
+}
+
+/// Exact 8-way digital air-strafe solver for `sv_quantize_movement_input = 1`.
+/// Evaluates every quantized key in `wire_yaw` through Source 2 `AirAccelerate`,
+/// strictly rejects any key that would brake (`speed_next < speed`), and picks
+/// the best non-braking key aligned with `target_yaw` (or `(0, 0)` if none).
+fn quantized_non_braking_strafe(
+    velocity: Vec3,
+    target_yaw: f32,
+    wire_yaw: f32,
+    physics: super::forecast::Physics,
+) -> (f32, f32) {
+    const KEYS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+    ];
+    let speed = velocity.x.hypot(velocity.y);
+    let (ty_sin, ty_cos) = target_yaw.to_radians().sin_cos();
+    let (wy_sin, wy_cos) = wire_yaw.to_radians().sin_cos();
+    let max_gain = physics.air_accelerate * physics.max_speed * TICK_INTERVAL;
+    let wish_cap = physics.wish_cap.min(physics.max_speed);
+
+    if !speed.is_finite() || speed < WALLBANG_MIN_STRAFE_SPEED {
+        let dir = Vec3::new(ty_cos, ty_sin, 0.0);
+        let (f, l) = super::forecast::movement_for_world(dir, wire_yaw);
+        return super::forecast::quantized_movement(f, l);
+    }
+
+    let mut best_gain_key: Option<((f32, f32), f32)> = None;
+    let mut best_coast_key: Option<((f32, f32), f32)> = None;
+
+    for &(kf, kl) in &KEYS {
+        let klen = kf.hypot(kl);
+        let nf = kf / klen;
+        let nl = kl / klen;
+        let wx = nf * wy_cos - nl * wy_sin;
+        let wy = nf * wy_sin + nl * wy_cos;
+        let dot = velocity.x * wx + velocity.y * wy;
+        let add = (wish_cap - dot).max(0.0);
+        let gain = max_gain.min(add);
+        let nx = velocity.x + wx * gain;
+        let ny = velocity.y + wy * gain;
+        let next_speed = nx.hypot(ny);
+
+        // Hard invariant: never pick a key that brakes against current velocity.
+        if next_speed + 0.01 < speed {
+            continue;
+        }
+        let align = nx * ty_cos + ny * ty_sin;
+        if next_speed > speed + 0.01 {
+            // Reward both real speed gain and steering toward target_yaw.
+            let score = align + (next_speed - speed) * 4.0;
+            if best_gain_key.is_none_or(|(_, best)| score > best) {
+                best_gain_key = Some(((kf, kl), score));
+            }
+        } else {
+            // Zero-loss coasting: prefer the key closest to desired heading.
+            let dir_align = wx * ty_cos + wy * ty_sin;
+            if best_coast_key.is_none_or(|(_, best)| dir_align > best) {
+                best_coast_key = Some(((kf, kl), dir_align));
+            }
+        }
+    }
+
+    best_gain_key
+        .or(best_coast_key)
+        .map_or((0.0, 0.0), |(key, _)| key)
+}
+
+/// 16-substep air-strafe solver (`wallbang-main/test_strafer.cpp` math):
+/// emits `count` optimal analog movement subticks in `wire_yaw` space starting
+/// directly at `when = 0.0` (no wasted anchor slice on raw WASD).
+#[allow(clippy::too_many_arguments)]
+fn wallbang_strafe_steps(
+    seq: i64,
+    velocity: Vec3,
+    real_yaw: f32,
+    raw: (f32, f32),
+    physics: super::forecast::Physics,
+    wire_yaw: f32,
+    max_subticks: usize,
+) -> Vec<(f32, f32, f32)> {
+    let speed_2d = velocity.x.hypot(velocity.y);
+    if !speed_2d.is_finite() || speed_2d < WALLBANG_MIN_STRAFE_SPEED || max_subticks == 0 {
+        return Vec::new();
+    }
+    let count = max_subticks.min(WALLBANG_MAX_SUBTICKS);
+    let player_move = if raw.0 == 0.0 && raw.1 == 0.0 {
+        (1.0f32, 0.0f32)
+    } else {
+        raw
+    };
+    let base_yaw_offset = player_move.1.atan2(player_move.0).to_degrees();
+    let target_yaw = yandere_core::math::normalize_angle(real_yaw + base_yaw_offset);
+    let when_step = 1.0f32 / count as f32;
+    let sub_frame = TICK_INTERVAL * when_step;
+    let counter = {
+        let mut st = WALLBANG_SUBSTEP_COUNTER.lock();
+        if seq > 0 && st.0 == seq {
+            st.1
+        } else {
+            let cur = st.1;
+            *st = (seq, cur.wrapping_add(1));
+            cur
+        }
+    };
+    let mut out = Vec::with_capacity(count);
+    let mut sim_vx = velocity.x;
+    let mut sim_vy = velocity.y;
+    for i in 0..count {
+        let entry_side = (counter.wrapping_add(i) % 2) == 0;
+        let wishdir_yaw = ref_air_strafer(
+            sim_vx,
+            sim_vy,
+            target_yaw,
+            sub_frame,
+            entry_side,
+            physics.max_speed,
+            physics.air_accelerate,
+            physics.wish_cap,
+        );
+        let Some((fwd, left)) =
+            yandere_core::math::correct_movement(1.0, 0.0, wishdir_yaw, wire_yaw)
+        else {
+            break;
+        };
+        let when_frac = i as f32 * when_step;
+        out.push((when_frac, fwd.clamp(-1.0, 1.0), left.clamp(-1.0, 1.0)));
+        ref_air_accel_sim(
+            &mut sim_vx,
+            &mut sim_vy,
+            wishdir_yaw,
+            sub_frame,
+            1.0,
+            physics.max_speed,
+            physics.air_accelerate,
+            physics.wish_cap,
+        );
+    }
+    out
+}
+
+/// Previous command sequence, yaw, and strafe side so overwrite `CreateMove`
+/// replays of the same tick never wipe `mouse_delta` or flip side mid-tick.
+#[cfg(test)]
+static LAST_STRAFE_STATE: Mutex<(i64, f32, f32)> = Mutex::new((-1, f32::NAN, 1.0));
+
+/// Pure side selector with `2cd4c0.c` `window`-based hysteresis:
+/// - Follows deliberate mouse turns (`|mouse_delta| > 0.12°`) immediately.
+/// - Holds `prev_side` inside `±hysteresis` so straight-line bhop carves smooth
+///   arcs instead of snapping left/right at 64 Hz.
+#[cfg(test)]
+fn pick_strafe_side(delta: f32, hysteresis: f32, mouse_delta: f32, prev_side: f32) -> f32 {
+    if delta.abs() <= REVERSE_WINDOW_DEG {
+        if delta < -hysteresis {
+            return -1.0;
+        }
+        if delta > hysteresis {
+            return 1.0;
+        }
+    }
+    if mouse_delta.is_finite() && mouse_delta.abs() > 0.12 {
+        return if mouse_delta < 0.0 { -1.0 } else { 1.0 };
+    }
+    prev_side
+}
 
 pub fn reset_bhop_cycle() {
     super::bhop::reset();
@@ -996,8 +1273,7 @@ pub fn shutdown() {
     super::jumpbug::reset();
     *BINDS.lock() = BindTracker::default();
     *PEDALS.lock() = PedalTracker::default();
-    LAST_STRAFE_SIDE.store(1, Ordering::Relaxed);
-    LAST_STRAFE_YAW.store(f32::NAN.to_bits(), Ordering::Relaxed);
+    *WALLBANG_SUBSTEP_COUNTER.lock() = (-1, 0);
     yandere_core::state::set_movement_activity(false, false, false);
     super::recorder::stop();
     super::autopeek::reset();
@@ -1025,16 +1301,12 @@ fn command_wish_axes(buttons: u64) -> (f32, f32) {
     (f, l)
 }
 
-#[cfg(test)]
-fn wants_air_strafe(autostrafe: bool, assist: bool, buttons: u64) -> bool {
-    if !autostrafe {
-        return false;
+fn wants_air_strafe(autostrafe: bool, assist: bool, raw: (f32, f32)) -> bool {
+    if assist {
+        raw.0 != 0.0 || raw.1 != 0.0
+    } else {
+        autostrafe
     }
-    if !assist {
-        return true;
-    }
-    let (forward, left) = command_wish_axes(buttons);
-    forward != 0.0 || left != 0.0
 }
 
 fn acceleration_scale(acceleration: f32) -> f32 {
@@ -1270,8 +1542,39 @@ fn strafe_substeps_with_budget(
 
 /// 1/64-quantized multi-subtick air-strafe fill from `start_when` to `1.0`.
 /// Supports post-jumpbug / post-bhop partial-tick fills.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn timed_strafe_substeps(
+    velocity: Vec3,
+    real_yaw: f32,
+    raw: (f32, f32),
+    physics: super::forecast::Physics,
+    wire_yaw: f32,
+    budget: AirBudget,
+    accel_scale: f32,
+    turn_percent: f32,
+    start_when: f32,
+    max_steps: usize,
+) -> Vec<(f32, f32, f32)> {
+    timed_strafe_substeps_for_seq(
+        -1,
+        velocity,
+        real_yaw,
+        raw,
+        physics,
+        wire_yaw,
+        budget,
+        accel_scale,
+        turn_percent,
+        start_when,
+        max_steps,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn timed_strafe_substeps_for_seq(
+    seq: i64,
     mut velocity: Vec3,
     real_yaw: f32,
     raw: (f32, f32),
@@ -1289,49 +1592,36 @@ fn timed_strafe_substeps(
     if count == 0 {
         return Vec::new();
     }
-    // Pick strafe side ONCE per tick from initial velocity vs desired heading so
-    // straight-line strafing curves smoothly instead of oscillating ±170° per substep.
-    // On ~180° back-strafing (`S`), follow mouse turn direction or preserve last side
-    // so the turn never snaps or stalls.
-    let prev_yaw = f32::from_bits(LAST_STRAFE_YAW.swap(real_yaw.to_bits(), Ordering::Relaxed));
-    let prev_side = if LAST_STRAFE_SIDE.load(Ordering::Relaxed) < 0 {
-        -1.0f32
-    } else {
-        1.0f32
-    };
+    // Pick strafe side ONCE per unique command sequence with `2cd4c0.c` hysteresis
+    // so overwrite CreateMove replays never wipe `mouse_delta` or flip side mid-tick.
     let locked_side = {
         let speed = velocity.x.hypot(velocity.y);
         if speed >= MIN_STRAFE_SPEED {
-            let wish_yaw = wish_heading_deg(real_yaw, raw.0, raw.1);
-            let vel_yaw = velocity.y.atan2(velocity.x).to_degrees();
-            let mut delta = (wish_yaw - vel_yaw) % FULL_TURN_DEG;
-            if wish_yaw <= vel_yaw && delta <= -HALF_TURN_DEG {
-                delta += FULL_TURN_DEG;
-            } else if wish_yaw > vel_yaw && delta >= HALF_TURN_DEG {
-                delta -= FULL_TURN_DEG;
-            }
-            let side = if delta.abs() <= REVERSE_WINDOW_DEG {
-                if delta < -1e-3 {
-                    -1.0f32
-                } else if delta > 1e-3 {
-                    1.0f32
-                } else {
-                    prev_side
-                }
-            } else if prev_yaw.is_finite() {
-                let mouse_delta = yandere_core::math::angle_diff(real_yaw, prev_yaw);
-                if mouse_delta < -0.05 {
-                    -1.0f32
-                } else if mouse_delta > 0.05 {
-                    1.0f32
-                } else {
-                    prev_side
-                }
+            let mut st = LAST_STRAFE_STATE.lock();
+            if seq > 0 && st.0 == seq {
+                Some(st.2)
             } else {
-                prev_side
-            };
-            LAST_STRAFE_SIDE.store(if side < 0.0 { -1 } else { 1 }, Ordering::Relaxed);
-            Some(side)
+                let mouse_delta = if st.1.is_finite() {
+                    yandere_core::math::angle_diff(real_yaw, st.1)
+                } else {
+                    0.0
+                };
+                let wish_yaw = wish_heading_deg(real_yaw, raw.0, raw.1);
+                let vel_yaw = velocity.y.atan2(velocity.x).to_degrees();
+                let mut delta = (wish_yaw - vel_yaw) % FULL_TURN_DEG;
+                if wish_yaw <= vel_yaw && delta <= -HALF_TURN_DEG {
+                    delta += FULL_TURN_DEG;
+                } else if wish_yaw > vel_yaw && delta >= HALF_TURN_DEG {
+                    delta -= FULL_TURN_DEG;
+                }
+                let tick_accel = physics.air_accelerate * budget.current_speed() * TICK_INTERVAL;
+                let gain = asin_or_zero((physics.wish_cap - tick_accel).max(0.0) / speed);
+                let turn = asin_or_zero(-tick_accel.min(2.0 * physics.wish_cap) / (2.0 * speed));
+                let hysteresis = (2.0 * gain.abs().max(turn.abs())).clamp(4.0, 14.0);
+                let side = pick_strafe_side(delta, hysteresis, mouse_delta, st.2);
+                *st = (seq, real_yaw, side);
+                Some(side)
+            }
         } else {
             None
         }
@@ -1380,6 +1670,27 @@ fn timed_strafe_substeps(
 
 /// Captures raw WASD + real view before AA and publishes the 1/64-quantized air-strafe
 /// trajectory explicitly in the post-AA wire frame after angle ownership is decided.
+/// Encodes timed `(when, fwd, left)` local strafe steps onto pure digital `A (0, +1)`
+/// or `D (0, -1)` base pedals (matching `2cd4c0.c` / `2cd860.c`) so every subtick
+/// `SUBTICK_YAW_DELTA` stays within `[-90, +90]` degrees even under backward AA or `S`.
+fn encode_ad_subtick_steps(steps: &[(f32, f32, f32)]) -> ((f32, f32), Vec<(f32, f32)>) {
+    let Some(&(_, _, first_left)) = steps.first() else {
+        return ((0.0, 1.0), Vec::new());
+    };
+    let use_left = first_left >= 0.0;
+    let base_axes = if use_left { (0.0, 1.0) } else { (0.0, -1.0) };
+    let pedal_yaw = if use_left { 90.0 } else { -90.0 };
+    let yaw_steps = steps
+        .iter()
+        .map(|&(when, fwd, left)| {
+            let theta = left.atan2(fwd).to_degrees();
+            let delta = yandere_core::math::angle_diff(theta, pedal_yaw);
+            (when, delta)
+        })
+        .collect();
+    (base_axes, yaw_steps)
+}
+
 pub struct QuantizedStrafe {
     cmd: UserCmd,
     pawn: usize,
@@ -1395,7 +1706,6 @@ pub struct QuantizedStrafe {
     physics: super::forecast::Physics,
     budget: AirBudget,
     digital: bool,
-    subtick_view: bool,
     fix: bool,
     avoid: bool,
     accel_scale: f32,
@@ -1423,7 +1733,6 @@ impl QuantizedStrafe {
             physics: super::forecast::Physics::default(),
             budget: AirBudget::unmodified(0.0),
             digital: false,
-            subtick_view: false,
             fix: false,
             avoid: false,
             accel_scale: 1.0,
@@ -1436,13 +1745,11 @@ impl QuantizedStrafe {
         let (raw_fwd, raw_left) = PEDALS
             .lock()
             .resolve(cmd.buttons(), extra.last_input_priority);
-        let strafe = if !settings.misc.autostrafe {
-            false
-        } else if !extra.strafe_assist {
-            true
-        } else {
-            raw_fwd != 0.0 || raw_left != 0.0
-        };
+        let strafe = wants_air_strafe(
+            settings.misc.autostrafe,
+            extra.strafe_assist,
+            (raw_fwd, raw_left),
+        );
         // Command-angle owners (AA, silent shots, record playback) always need
         // world-space movement preservation.  Keeping this behind a UI toggle
         // allowed sideways/backwards movement whenever command yaw changed.
@@ -1485,9 +1792,6 @@ impl QuantizedStrafe {
         let digital = crate::cvar::read_command_number("sv_quantize_movement_input")
             .filter(|v| v.is_finite())
             .is_some_and(|v| v >= 0.5);
-        let subtick_view = crate::cvar::read_command_number("sv_subtick_movement_view_angles")
-            .filter(|v| v.is_finite())
-            .is_some_and(|v| v >= 0.5);
         let budget = AirBudget::live(pawn, physics.max_speed);
         STRAFE_MAX_SPEED.store(physics.max_speed.to_bits(), Ordering::Relaxed);
         Self {
@@ -1509,7 +1813,6 @@ impl QuantizedStrafe {
             physics,
             budget,
             digital,
-            subtick_view,
             fix,
             avoid,
             accel_scale,
@@ -1528,9 +1831,8 @@ impl QuantizedStrafe {
         let Some(pawn) = live_pawn().filter(|pawn| pawn.address == self.pawn) else {
             return;
         };
-        if self.cmd.buttons() & (IN_ATTACK | IN_ATTACK2) != 0 {
-            return;
-        }
+        let primary_firing =
+            self.cmd.buttons() & IN_ATTACK != 0 && !crate::combat::rage::is_revolver_cocking();
         let Some(wire_yaw) = self.cmd.view_angles().map(|v| v.yaw) else {
             return;
         };
@@ -1542,7 +1844,8 @@ impl QuantizedStrafe {
             return;
         };
         let pre_grounded = super::bhop::pre_original_grounded() == Some(true);
-        if !self.strafe || flags & FL_ONGROUND != 0 || pre_grounded {
+        let grounded = flags & FL_ONGROUND != 0 || pre_grounded;
+        if primary_firing || !self.strafe || grounded {
             if self.strafe {
                 STRAFE_GROUND_GUARDS.fetch_add(1, Ordering::Relaxed);
             }
@@ -1553,9 +1856,30 @@ impl QuantizedStrafe {
                     self.original_yaw,
                     wire_yaw,
                     self.impulses,
+                    self.digital,
+                    grounded,
                 )
             {
                 STRAFE_FIX.fetch_add(1, Ordering::Relaxed);
+            } else if self.fix
+                && self.digital
+                && yandere_core::math::angle_diff(wire_yaw, self.original_yaw).abs() >= 0.001
+            {
+                // AntiAim already rotated base axes to `wire_yaw`, so `movement_fix`
+                // skipped to avoid double-rotation. Quantize oblique axes on digital servers.
+                let fwd = self.cmd.forward_move();
+                let side = self.cmd.side_move();
+                if fwd.abs() >= 1e-4 || side.abs() >= 1e-4 {
+                    let (qf, qs) = super::forecast::quantized_movement(fwd, side);
+                    if (qf - fwd).abs() > 1e-3 || (qs - side).abs() > 1e-3 {
+                        self.cmd.set_forward_move(qf);
+                        self.cmd.set_side_move(qs);
+                        if grounded {
+                            self.cmd.sync_movement_buttons();
+                        }
+                        STRAFE_FIX.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             return;
         }
@@ -1584,86 +1908,82 @@ impl QuantizedStrafe {
             }
         }
 
-        // Dump `0x2cd860` / `0x2d21f0`: if jumpbug fired this tick, fill post-event
-        // air-strafe subticks starting after the jumpbug transition fraction.
-        let start_when = super::jumpbug::last_event_when().unwrap_or(0.0);
         let existing_subticks = self.cmd.subtick_count().max(0) as usize;
-        let max_steps = 32usize.saturating_sub(existing_subticks);
-        let timed_steps = timed_strafe_substeps(
-            self.velocity,
-            real_yaw,
-            (self.raw_fwd, self.raw_left),
-            self.physics,
-            wire_yaw,
-            self.budget,
-            self.accel_scale,
-            self.turn_percent,
-            start_when,
-            max_steps,
-        );
-        let Some(&(_, final_fwd, final_left)) = timed_steps.last() else {
-            return;
-        };
+        let initial = self.impulses.unwrap_or((0.0, 0.0));
 
         if self.digital {
-            let initial = self.impulses.unwrap_or((0.0, 0.0));
-            // Dump `0x2cdde0` / `0x2cd860`: on `sv_quantize_movement_input 1` +
-            // `sv_subtick_movement_view_angles 1` servers, keep digital forward=1.0
-            // and encode every 1/64-quantized strafe step in `SUBTICK_YAW_DELTA`.
-            if self.subtick_view {
-                let yaw_cap = max_steps.saturating_sub(1);
-                let yaw_steps: Vec<(f32, f32)> = timed_steps
-                    .iter()
-                    .take(yaw_cap)
-                    .map(|&(when, fwd, left)| (when, left.atan2(fwd).to_degrees()))
-                    .collect();
-                if !yaw_steps.is_empty()
-                    && self
+            let subtick_view = crate::cvar::read_command_number("sv_subtick_movement_view_angles")
+                .filter(|v| v.is_finite())
+                .is_some_and(|v| v >= 0.5);
+            if subtick_view {
+                let max_steps = WALLBANG_MAX_SUBTICKS
+                    .min(yandere_core::usercmd::MAX_MOVEMENT_TRAJECTORY_STEPS.saturating_sub(1))
+                    .min(23usize.saturating_sub(existing_subticks));
+                let steps = wallbang_strafe_steps(
+                    self.cmd.command_number(),
+                    self.velocity,
+                    real_yaw,
+                    (self.raw_fwd, self.raw_left),
+                    self.physics,
+                    wire_yaw,
+                    max_steps,
+                );
+                if !steps.is_empty() {
+                    let (base_axes, yaw_steps) = encode_ad_subtick_steps(&steps);
+                    if self
                         .cmd
-                        .timed_quantized_strafe_trajectory(&yaw_steps, (1.0, 0.0), initial)
-                {
-                    STRAFE_ANALOG.fetch_add(1, Ordering::Relaxed);
-                    return;
+                        .timed_quantized_strafe_trajectory(&yaw_steps, base_axes, initial)
+                    {
+                        STRAFE_DIGITAL_EDGES.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                 }
             }
-            let (forward, side) = super::forecast::quantized_movement(final_fwd, final_left);
-            if self.cmd.movement_trajectory(&[(forward, side)], initial) {
-                self.cmd.set_forward_move(forward);
-                self.cmd.set_side_move(side);
-                self.cmd.sync_movement_buttons();
+            let player_move = if self.raw_fwd == 0.0 && self.raw_left == 0.0 {
+                (1.0f32, 0.0f32)
+            } else {
+                (self.raw_fwd, self.raw_left)
+            };
+            let target_yaw = yandere_core::math::normalize_angle(
+                real_yaw + player_move.1.atan2(player_move.0).to_degrees(),
+            );
+            let (fwd, left) =
+                quantized_non_braking_strafe(self.velocity, target_yaw, wire_yaw, self.physics);
+            if self.cmd.movement_trajectory(&[(fwd, left)], initial) {
                 STRAFE_DIGITAL_EDGES.fetch_add(1, Ordering::Relaxed);
             } else {
-                // A full subtick arena is common while jumping and shooting.  The
-                // old path returned here without publishing anything, producing a
-                // dead/random strafe tick.  Base axes are still a valid digital
-                // command, so make the fallback deterministic and remove stale
-                // movement-only events that could overwrite it later.
-                self.cmd
-                    .clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
                 self.cmd.clear_analog_movement_events();
-                self.cmd.set_forward_move(forward);
-                self.cmd.set_side_move(side);
-                self.cmd.sync_movement_buttons();
+                self.cmd.set_forward_move(fwd);
+                self.cmd.set_side_move(left);
                 STRAFE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
 
-        self.cmd.set_forward_move(final_fwd);
-        self.cmd.set_side_move(final_left);
-        self.cmd.sync_movement_buttons();
+        // Full 16-substep continuous analog air-strafe in `wire_yaw` space starting at `when = 0.0`.
+        // Keep `terminal` (`steps.last()`) in base axes (written by `timed_movement_trajectory`)
+        // and never rewrite directional buttons while airborne.
+        let max_steps = WALLBANG_MAX_SUBTICKS
+            .min(yandere_core::usercmd::MAX_MOVEMENT_TRAJECTORY_STEPS)
+            .min(24usize.saturating_sub(existing_subticks));
+        let steps = wallbang_strafe_steps(
+            self.cmd.command_number(),
+            self.velocity,
+            real_yaw,
+            (self.raw_fwd, self.raw_left),
+            self.physics,
+            wire_yaw,
+            max_steps,
+        );
+        if steps.is_empty() {
+            return;
+        }
 
-        let initial = self.impulses.unwrap_or((0.0, 0.0));
-        let analog_steps = &timed_steps[..timed_steps.len().min(STRAFE_SUBSTEPS)];
-        let published = self.cmd.timed_movement_trajectory(analog_steps, initial);
-        if published {
+        if self.cmd.timed_movement_trajectory(&steps, initial) {
             STRAFE_ANALOG.fetch_add(1, Ordering::Relaxed);
         } else {
             STRAFE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            self.cmd
-                .clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
             self.cmd.clear_analog_movement_events();
-            self.cmd.sync_movement_buttons();
         }
     }
 }
@@ -1793,6 +2113,23 @@ fn apply_stop_plan(cmd: UserCmd, plan: StopPlan, initial: (f32, f32)) -> bool {
     }
 }
 
+/// Bound trace work even on servers with zero or very small ground friction.
+fn edge_stop_lookahead_ticks(speed: f32, friction: f32, stop_speed: f32) -> u32 {
+    if ![speed, friction, stop_speed].iter().all(|v| v.is_finite())
+        || speed < 1.0
+        || friction < 0.0
+        || stop_speed < 0.0
+    {
+        return 0;
+    }
+    let loss_per_tick = friction * speed.max(stop_speed) * TICK_INTERVAL;
+    if loss_per_tick <= 0.0 {
+        return MAX_EDGE_LOOKAHEAD_TICKS;
+    }
+    let ticks_needed = (speed / loss_per_tick).ceil().max(2.0);
+    (ticks_needed + 2.0).min(MAX_EDGE_LOOKAHEAD_TICKS as f32) as u32
+}
+
 /// Dump `0x103c60` lines 691-934 -> `0x2d0840`: Edge Stop.
 /// When approaching an edge on the ground (and not jumping or edge-jumping), brakes
 /// using the exact `0x2d0840` subtick-timed counter-strafe.
@@ -1826,10 +2163,7 @@ fn run_edge_stop(cmd: UserCmd, enabled: bool, edgejump_on: bool, initial: (f32, 
     let at_edge = edge_check(pawn, origin, vel, 1.0, mins, maxs, mask, standable);
     let mut approaching = false;
     if !at_edge {
-        let ticks_needed = (speed / (friction * speed.max(stop_speed) * TICK_INTERVAL))
-            .ceil()
-            .max(2.0) as i32;
-        for tick in 2..=(ticks_needed + 2) {
+        for tick in 2..=edge_stop_lookahead_ticks(speed, friction, stop_speed) {
             if edge_check(pawn, origin, vel, tick as f32, mins, maxs, mask, standable) {
                 approaching = true;
                 break;
@@ -1932,8 +2266,15 @@ fn run_fast_ladder(cmd: UserCmd, enabled: bool) -> bool {
 
 /// Dump `0x2d1490` (`autoStopFull` / subtick-accurate Slow Walk):
 /// caps ground velocity to `max_speed * speed.clamp(0.10, 0.80)` using 1/64-quantized
-/// subtick counter-strafe transitions instead of naive axis scaling.
-fn run_slow_walk(cmd: UserCmd, enabled: bool, speed: f32, initial: (f32, f32)) -> bool {
+/// subtick counter-strafe transitions (or base-axis brake/cap when AntiAim is active
+/// so AA rotates the slowed movement cleanly instead of being disabled).
+fn run_slow_walk(
+    cmd: UserCmd,
+    enabled: bool,
+    speed: f32,
+    initial: (f32, f32),
+    antiaim_active: bool,
+) -> bool {
     if !enabled || !speed.is_finite() {
         return false;
     }
@@ -1974,7 +2315,7 @@ fn run_slow_walk(cmd: UserCmd, enabled: bool, speed: f32, initial: (f32, f32)) -
             flip_when,
             accel_move,
             brake_move,
-        }) => {
+        }) if !antiaim_active => {
             let steps = [
                 (0.0, accel_move.0, accel_move.1),
                 (flip_when, brake_move.0, brake_move.1),
@@ -1990,13 +2331,14 @@ fn run_slow_walk(cmd: UserCmd, enabled: bool, speed: f32, initial: (f32, f32)) -
             cmd.sync_movement_buttons();
             true
         }
-        Some(SlowWalkPlan::FullBrake { brake_move }) => {
+        Some(SlowWalkPlan::TimedFlip { brake_move, .. })
+        | Some(SlowWalkPlan::FullBrake { brake_move }) => {
             cmd.clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
             cmd.clear_analog_movement_events();
             cmd.set_forward_move(brake_move.0);
             cmd.set_side_move(brake_move.1);
             cmd.sync_movement_buttons();
-            true
+            !antiaim_active
         }
         None => {
             // Below target speed: cap analog magnitude smoothly so we don't overshoot.
@@ -2029,14 +2371,17 @@ pub fn on_create_move_with_tick(
         yandere_core::state::set_movement_activity(false, false, false);
         return false;
     }
-    let Some((allow_writes, bhop_cfg, autostrafe_cfg, extra)) = state.try_settings().map(|s| {
-        (
-            s.misc.allow_writes,
-            s.misc.bhop,
-            s.misc.autostrafe || s.misc.movement.strafe_assist,
-            s.misc.movement.clone(),
-        )
-    }) else {
+    let Some((allow_writes, bhop_cfg, autostrafe_cfg, antiaim_cfg, extra)) =
+        state.try_settings().map(|s| {
+            (
+                s.misc.allow_writes,
+                s.misc.bhop,
+                s.misc.autostrafe || s.misc.movement.strafe_assist,
+                s.combat.antiaim.enabled,
+                s.misc.movement.clone(),
+            )
+        })
+    else {
         return false;
     };
     if !allow_writes || !mutation::is_allowed() || cmd.base() == 0 {
@@ -2133,14 +2478,20 @@ pub fn on_create_move_with_tick(
         }
     }
 
-    // 4. Slow Walk : exclusive on ground when actively subtick-braking.
-    if run_slow_walk(cmd, slow_walk_on, extra.slow_walk_speed, initial) {
+    // 4. Slow Walk : exclusive on ground only when subtick-flipping without AA.
+    if run_slow_walk(
+        cmd,
+        slow_walk_on,
+        extra.slow_walk_speed,
+        initial,
+        antiaim_cfg,
+    ) {
         yandere_core::state::set_movement_activity(false, false, false);
         return true;
     }
 
     // 5. Edge Stop : exclusive on ground when braking before an edge.
-    if run_edge_stop(cmd, extra.edgestop, extra.edgejump, initial) {
+    if run_edge_stop(cmd, extra.edgestop, edgejump_on, initial) {
         yandere_core::state::set_movement_activity(false, false, false);
         return true;
     }
@@ -2162,6 +2513,41 @@ pub fn on_create_move_with_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strafe_side_hysteresis_prevents_64hz_flipping_and_follows_mouse_turns() {
+        // Inside ±6° hysteresis band with no mouse turn -> holds previous side cleanly.
+        assert_eq!(pick_strafe_side(-2.5, 6.0, 0.0, 1.0), 1.0);
+        assert_eq!(pick_strafe_side(2.5, 6.0, 0.0, -1.0), -1.0);
+        // Past hysteresis band -> flips smoothly toward wish heading.
+        assert_eq!(pick_strafe_side(-8.0, 6.0, 0.0, 1.0), -1.0);
+        assert_eq!(pick_strafe_side(8.0, 6.0, 0.0, -1.0), 1.0);
+        // Deliberate mouse turn overrides hysteresis immediately.
+        assert_eq!(pick_strafe_side(2.0, 6.0, -0.5, 1.0), -1.0);
+        assert_eq!(pick_strafe_side(-2.0, 6.0, 0.5, -1.0), 1.0);
+        // Strong directional input (e.g. A/D) is not hijacked by a small opposite mouse twitch.
+        assert_eq!(pick_strafe_side(90.0, 6.0, -0.25, -1.0), 1.0);
+        assert_eq!(pick_strafe_side(-90.0, 6.0, 0.25, 1.0), -1.0);
+    }
+
+    #[test]
+    fn ad_subtick_encoding_preserves_exact_direction_within_90_deg_for_all_quadrants() {
+        for deg in (-180..=180).step_by(15) {
+            let rad = (deg as f32).to_radians();
+            let (fwd, left) = (rad.cos(), rad.sin());
+            let (base, steps) = encode_ad_subtick_steps(&[(0.0, fwd, left)]);
+            assert!(base == (0.0, 1.0) || base == (0.0, -1.0));
+            let delta = steps[0].1;
+            assert!(
+                delta.abs() <= 90.01,
+                "deg={deg} produced delta={delta} outside [-90, 90]"
+            );
+            let pedal_deg = if base.1 > 0.0 { 90.0 } else { -90.0 };
+            let reconstructed = (pedal_deg + delta).to_radians();
+            assert!((reconstructed.cos() - fwd).abs() < 1e-4);
+            assert!((reconstructed.sin() - left).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn quantize_and_ceil_match_dump_1_64_grid() {
@@ -2266,20 +2652,43 @@ mod tests {
 
     #[test]
     fn assist_uses_command_keys_and_auto_can_follow_view_without_keys() {
-        assert!(!wants_air_strafe(false, false, IN_FORWARD));
-        assert!(!wants_air_strafe(false, true, 0));
-        assert!(!wants_air_strafe(false, true, IN_FORWARD));
-        assert!(wants_air_strafe(true, false, 0));
-        assert!(!wants_air_strafe(true, true, 0));
+        let wants =
+            |auto, assist, buttons| wants_air_strafe(auto, assist, command_wish_axes(buttons));
+        assert!(!wants(false, false, IN_FORWARD));
+        assert!(!wants(false, true, 0));
+        assert!(wants(true, false, 0));
+        assert!(!wants(true, true, 0));
         for key in [IN_FORWARD, IN_BACK, IN_MOVELEFT, IN_MOVERIGHT] {
-            assert!(wants_air_strafe(true, true, key));
+            assert!(wants(false, true, key));
+            assert!(wants(true, true, key));
         }
         assert_eq!(command_wish_axes(IN_BACK | IN_MOVELEFT), (-1.0, 1.0));
         assert_eq!(
             command_wish_axes(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT),
             (0.0, 0.0)
         );
-        assert!(!wants_air_strafe(true, true, IN_FORWARD | IN_BACK));
+        assert!(!wants(true, true, IN_FORWARD | IN_BACK));
+        assert!(!wants(false, true, IN_FORWARD | IN_BACK));
+        let mut pedals = PedalTracker::default();
+        pedals.resolve(IN_FORWARD, true);
+        let raw = pedals.resolve(IN_FORWARD | IN_BACK, true);
+        assert!(wants_air_strafe(false, true, raw));
+    }
+
+    #[test]
+    fn edge_stop_lookahead_is_bounded_for_zero_and_tiny_friction() {
+        assert_eq!(edge_stop_lookahead_ticks(250.0, 5.2, 80.0), 15);
+        for friction in [0.0, f32::MIN_POSITIVE, 1e-6] {
+            assert_eq!(
+                edge_stop_lookahead_ticks(250.0, friction, 80.0),
+                MAX_EDGE_LOOKAHEAD_TICKS
+            );
+        }
+        for invalid in [f32::NAN, f32::INFINITY, -1.0] {
+            assert_eq!(edge_stop_lookahead_ticks(250.0, invalid, 80.0), 0);
+            assert_eq!(edge_stop_lookahead_ticks(invalid, 5.2, 80.0), 0);
+            assert_eq!(edge_stop_lookahead_ticks(250.0, 5.2, invalid), 0);
+        }
     }
 
     #[test]
@@ -2495,7 +2904,15 @@ mod tests {
             recovery: 64.0,
             ..AirBudget::unmodified(250.0)
         };
+        let initial_speed = budget.current_speed();
+        assert_eq!(initial_speed, 140.625);
+        assert_eq!(budget.current_speed(), initial_speed);
+        assert_eq!(budget.stamina, 25.0);
         for _ in 0..32 {
+            // Side selection may observe this budget on a new command but skip
+            // the observation on replay; neither path may advance recovery.
+            let speed = budget.current_speed();
+            assert_eq!(budget.current_speed(), speed);
             budget.next_speed(1.0 / 64.0 / 32.0);
         }
         assert!((budget.stamina - 24.0).abs() < 0.00001);
@@ -2571,9 +2988,13 @@ mod tests {
             "expected >3 u/s gain over 1 tick, got {}",
             vel.x.hypot(vel.y)
         );
-        // Sharp turn with turn_percent = 0.0 (turn_boost = 2.0): never points behind velocity.
+        // Sharp turn with turn_percent = 0.0 (turn_boost = 2.0): exact `2cd4c0.c` zero-loss turn angle.
         let wish = strafe_direction(Vec3::new(260.0, 0.0, 0.0), 60.0, 30.0, 1.8, 0.0).unwrap();
-        assert!(wish.x >= -1e-4, "must not brake on sharp turn: {wish:?}");
+        let next_speed = (260.0 + wish.x * 1.8).hypot(wish.y * 1.8);
+        assert!(
+            next_speed >= 260.0 - 1e-3,
+            "must not lose speed on sharp turn: wish={wish:?} next_speed={next_speed}"
+        );
         assert!(wish.y > 0.99);
     }
 
@@ -2608,6 +3029,96 @@ mod tests {
                 && step.1.abs() <= 1.001
                 && step.2.abs() <= 1.001
         }));
+    }
+
+    #[test]
+    fn quantized_non_braking_strafe_never_loses_speed_across_all_aa_yaws() {
+        let physics = super::super::forecast::Physics::default();
+        let vel = Vec3::new(250.0, 0.0, 0.0);
+        let max_gain = physics.air_accelerate * physics.max_speed * TICK_INTERVAL;
+        for wire_deg in (-180..=180).step_by(5) {
+            for target_deg in [-90.0f32, -30.0, 0.0, 30.0, 90.0, 180.0] {
+                let (kf, kl) =
+                    quantized_non_braking_strafe(vel, target_deg, wire_deg as f32, physics);
+                assert!(kf.abs() <= 1.0 && kl.abs() <= 1.0);
+                if kf == 0.0 && kl == 0.0 {
+                    continue;
+                }
+                let klen = kf.hypot(kl);
+                let (wy_sin, wy_cos) = (wire_deg as f32).to_radians().sin_cos();
+                let wx = (kf / klen) * wy_cos - (kl / klen) * wy_sin;
+                let wy = (kf / klen) * wy_sin + (kl / klen) * wy_cos;
+                let add = (physics.wish_cap - (vel.x * wx + vel.y * wy)).max(0.0);
+                let gain = max_gain.min(add);
+                let next_speed = (vel.x + wx * gain).hypot(vel.y + wy * gain);
+                assert!(
+                    next_speed + 0.01 >= 250.0,
+                    "wire_deg={wire_deg} target={target_deg} picked ({kf},{kl}) -> next_speed={next_speed}"
+                );
+            }
+        }
+        // Under backward AA (180 deg) with +15 deg left target, must pick D (0, -1) and gain speed.
+        let (kf, kl) = quantized_non_braking_strafe(vel, 15.0, 180.0, physics);
+        assert_eq!((kf, kl), (0.0, -1.0));
+    }
+
+    #[test]
+    fn wallbang_strafe_steps_starts_at_zero_and_gains_speed_under_all_aa_yaws() {
+        let physics = super::super::forecast::Physics {
+            gravity: 800.0,
+            air_accelerate: 90.0,
+            wish_cap: 30.0,
+            max_speed: 260.0,
+        };
+        let vel = Vec3::new(260.0, 0.0, 0.0);
+        for wire_deg in (-180..=180).step_by(30) {
+            let steps = wallbang_strafe_steps(
+                100 + wire_deg as i64,
+                vel,
+                0.0,
+                (1.0, 0.0),
+                physics,
+                wire_deg as f32,
+                16,
+            );
+            assert_eq!(steps.len(), 16);
+            assert_eq!(steps[0].0, 0.0);
+            for w in steps.windows(2) {
+                assert!(w[1].0 > w[0].0 && w[1].0 < 1.0);
+            }
+            let (wy_sin, wy_cos) = (wire_deg as f32).to_radians().sin_cos();
+            let dt = TICK_INTERVAL / steps.len() as f32;
+            let mut vx = vel.x;
+            let mut vy = vel.y;
+            for &(_, f, l) in &steps {
+                assert!(f.is_finite() && l.is_finite() && f.abs() <= 1.001 && l.abs() <= 1.001);
+                let len = f.hypot(l);
+                assert!(len > 0.5);
+                let wx = (f / len) * wy_cos - (l / len) * wy_sin;
+                let wy = (f / len) * wy_sin + (l / len) * wy_cos;
+                let add = (physics.wish_cap - (vx * wx + vy * wy)).max(0.0);
+                let gain = (physics.air_accelerate * physics.max_speed * dt).min(add);
+                vx += wx * gain;
+                vy += wy * gain;
+            }
+            let final_speed = vx.hypot(vy);
+            assert!(
+                final_speed > 270.0,
+                "wire_deg={wire_deg} failed to accelerate: {final_speed}"
+            );
+            // Also verify A/D subtick yaw-delta encoding reconstructs every step's exact direction.
+            let (base_axes, yaw_steps) = encode_ad_subtick_steps(&steps);
+            assert!(base_axes == (0.0, 1.0) || base_axes == (0.0, -1.0));
+            assert_eq!(yaw_steps.len(), 16);
+            let pedal_deg = if base_axes.1 > 0.0 { 90.0f32 } else { -90.0f32 };
+            for (&(_, f, l), &(w, d)) in steps.iter().zip(yaw_steps.iter()) {
+                assert!((0.0..1.0).contains(&w) && d.is_finite() && d.abs() <= 180.01);
+                let len = f.hypot(l);
+                let rec = (pedal_deg + d).to_radians();
+                assert!((rec.cos() - f / len).abs() < 1e-3);
+                assert!((rec.sin() - l / len).abs() < 1e-3);
+            }
+        }
     }
 
     #[test]

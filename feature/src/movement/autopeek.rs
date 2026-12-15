@@ -207,17 +207,27 @@ pub fn on_create_move(cmd: UserCmd, state: &GameState, confirmed_rage_shot: bool
         return false;
     };
 
+    let grounded = super::bhop::pre_original_grounded().unwrap_or_else(|| {
+        pawn.flags()
+            .is_some_and(|f| f & yandere_core::usercmd::FL_ONGROUND != 0)
+    });
     if let Some((forward, side)) = compute_return_move(origin, entry.anchor, velocity, view_yaw) {
+        cmd.clear_analog_movement_events();
         cmd.set_forward_move(forward);
         cmd.set_side_move(side);
-        cmd.sync_movement_buttons();
+        if grounded {
+            cmd.sync_movement_buttons();
+        }
         true
     } else {
         entry.returning = false;
         entry.moved_away = false;
+        cmd.clear_analog_movement_events();
         cmd.set_forward_move(0.0);
         cmd.set_side_move(0.0);
-        cmd.sync_movement_buttons();
+        if grounded {
+            cmd.sync_movement_buttons();
+        }
         true
     }
 }

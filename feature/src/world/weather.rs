@@ -145,6 +145,7 @@ struct WeatherState {
     effect: u32,
     active_mode: Option<usize>,
     last_manager: usize,
+    last_map: Option<String>,
     // Four fixed particle paths. RandomState/HashSet touches compiler TLS,
     // which is unavailable on host threads in a manually mapped DLL.
     precached: Vec<&'static str>,
@@ -159,6 +160,7 @@ impl Default for WeatherState {
             effect: INVALID_EFFECT,
             active_mode: None,
             last_manager: 0,
+            last_map: None,
             precached: Vec::new(),
             started_at: Instant::now(),
             last_attempt: None,
@@ -485,7 +487,14 @@ pub fn on_frame(state: &GameState) {
             amb.weather_speed,
         )
     };
-    let wanted = wanted && {
+    let current_map = yandere_core::engine::map_name();
+    let in_map = current_map.is_some();
+    let live_pawn = if in_map {
+        unsafe { yandere_core::pawn::Pawn::local() }
+    } else {
+        None
+    };
+    let wanted = wanted && in_map && live_pawn.is_some() && {
         let Some(snapshot) = state.try_snapshot() else {
             return;
         };
@@ -501,7 +510,12 @@ pub fn on_frame(state: &GameState) {
     let was_wet = RAIN_WETNESS.swap(wet_wanted, Ordering::AcqRel);
     let was_wind = WIND_ACTIVE.swap(wind_wanted, Ordering::AcqRel);
     if (was_wet && !wet_wanted) || (was_wind && !wind_wanted) {
-        restore_shader_state();
+        if in_map && live_pawn.is_some() {
+            restore_shader_state();
+        } else {
+            // Level teardown / disconnect: cached shader maps may already be freed.
+            SHADER_MAPS.lock().clear();
+        }
     }
     WIND_STRENGTH_BITS.store(wind_clamped.to_bits(), Ordering::Relaxed);
     RAIN_DENSITY_BITS.store(
@@ -547,7 +561,11 @@ pub fn on_frame(state: &GameState) {
         ACTIVE_3D.store(false, Ordering::Relaxed);
         return;
     };
-    let manager = unsafe { memory::read_ptr_unchecked(api.manager_global).unwrap_or(0) };
+    let manager = unsafe {
+        memory::read_ptr(api.manager_global)
+            .filter(|&ptr| memory::read_ptr(ptr).is_some())
+            .unwrap_or(0)
+    };
     let (valid, local_address, origin) = {
         let Some(snapshot) = state.try_snapshot() else {
             return;
@@ -560,19 +578,26 @@ pub fn on_frame(state: &GameState) {
     };
     let mut guard = state_lock().lock();
 
-    if manager != guard.last_manager {
+    if manager != guard.last_manager || current_map != guard.last_map {
         SHADER_MAPS.lock().clear();
         guard.effect = INVALID_EFFECT;
         guard.active_mode = None;
         guard.last_manager = manager;
+        guard.last_map = current_map;
         guard.precached.clear();
         guard.last_attempt = None;
         guard.retry_count = 0;
         ACTIVE_EFFECT_ID.store(INVALID_EFFECT, Ordering::Relaxed);
     }
 
-    if !wanted || !valid || local_address == 0 || manager == 0 {
-        destroy_active(api, manager, &mut guard);
+    if !wanted || !valid || !in_map || live_pawn.is_none() || local_address == 0 || manager == 0 {
+        if in_map && live_pawn.is_some() {
+            destroy_active(api, manager, &mut guard);
+        } else {
+            guard.effect = INVALID_EFFECT;
+            guard.active_mode = None;
+            ACTIVE_EFFECT_ID.store(INVALID_EFFECT, Ordering::Relaxed);
+        }
         ACTIVE_3D.store(false, Ordering::Relaxed);
         return;
     }

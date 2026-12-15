@@ -1,11 +1,22 @@
 // Config: selected-target HC feedback braking on ground and in air; no apex gate.
 // No raw offsets: pawn and command accessors own the verified layout.
+use std::sync::atomic::{AtomicBool, Ordering};
 use yandere_core::math::Vec3;
 use yandere_core::pawn::Pawn;
 use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT};
 
+static WAS_AIRBORNE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutoStopOptions {
+    pub ground: bool,
+    pub air: bool,
+    pub between_shots: bool,
+    pub on_land: bool,
+}
+
 const SPEED_EPSILON: f32 = 0.1;
-const FULL_BRAKE_DEFICIT: f32 = 0.25;
+const ACCURATE_SPEED_RATIO: f32 = 0.34;
 const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const REF_MAX_SPEED: f32 = 250.0;
 const DEFAULT_ACCELERATE: f32 = 5.5;
@@ -16,25 +27,36 @@ const MOVETYPE_NOCLIP: u8 = 7;
 const MOVETYPE_OBSERVER: u8 = 8;
 const MOVETYPE_LADDER: u8 = 9;
 
-// Request full counter-strafe when hitchance deficit is significant, and
-// proportional braking when close to the threshold, re-measuring HC next tick.
-fn target_speed(speed: f32, chance: f32, required: f32) -> Option<f32> {
+// Brake smoothly down to the hitchance-allowed accurate speed (default ~34% of
+// weapon max speed) rather than slamming to 0.0 and killing peek momentum.
+fn target_speed_with_floor(
+    speed: f32,
+    chance: f32,
+    required: f32,
+    accurate_floor: f32,
+) -> Option<f32> {
     if !speed.is_finite()
         || !chance.is_finite()
         || !required.is_finite()
+        || !accurate_floor.is_finite()
         || speed <= SPEED_EPSILON
         || required <= 0.0
         || chance >= required
     {
         return None;
     }
-    let deficit = ((required - chance) / required).clamp(0.0, 1.0);
-    if deficit >= FULL_BRAKE_DEFICIT {
-        Some(0.0)
-    } else {
-        let factor = (1.0 - deficit / FULL_BRAKE_DEFICIT).clamp(0.0, 1.0);
-        Some(speed * factor)
+    let floor = accurate_floor.max(0.0);
+    if speed <= floor + SPEED_EPSILON {
+        return None;
     }
+    let deficit = ((required - chance) / required).clamp(0.0, 1.0);
+    let desired = floor + (speed - floor) * (1.0 - deficit).powi(2);
+    Some(desired.clamp(floor, speed))
+}
+
+#[cfg(test)]
+fn target_speed(speed: f32, chance: f32, required: f32) -> Option<f32> {
+    target_speed_with_floor(speed, chance, required, 0.0)
 }
 
 #[cfg(test)]
@@ -98,32 +120,60 @@ fn compute_brake_with_budget(
 }
 
 pub fn apply(cmd: UserCmd, chance: f32, required: f32, ground: bool, air: bool) -> bool {
+    apply_with_options(
+        cmd,
+        chance,
+        required,
+        AutoStopOptions {
+            ground,
+            air,
+            between_shots: false,
+            on_land: false,
+        },
+    )
+}
+
+pub fn apply_with_options(
+    cmd: UserCmd,
+    chance: f32,
+    required: f32,
+    options: AutoStopOptions,
+) -> bool {
     let Some(pawn) = (unsafe { Pawn::local() }).filter(|p| p.alive()) else {
+        WAS_AIRBORNE.store(false, Ordering::Relaxed);
         return false;
     };
     if matches!(
         pawn.move_type(),
         None | Some(MOVETYPE_LADDER | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER)
     ) {
+        WAS_AIRBORNE.store(false, Ordering::Relaxed);
         return false;
     }
     let Some(flags) = pawn.flags() else {
         return false;
     };
     let on_ground = flags & FL_ONGROUND != 0;
-    if (on_ground && !ground) || (!on_ground && !air) {
+    let just_landed = on_ground && WAS_AIRBORNE.swap(!on_ground, Ordering::Relaxed);
+    if !on_ground {
+        WAS_AIRBORNE.store(true, Ordering::Relaxed);
+    }
+    if (on_ground && !options.ground && !(options.on_land && just_landed))
+        || (!on_ground && !options.air)
+    {
+        return false;
+    }
+    // Never autostop when holding knife, grenade, taser, or C4.
+    if super::rage::active_group_index().is_none() {
         return false;
     }
     let Some(weapon) = super::weapon::Weapon::read_for_scan(cmd.client_tick(), false) else {
         return false;
     };
-    if !weapon.ready {
+    if !weapon.ready && !options.between_shots {
         return false;
     }
     let (Some(velocity), Some(angles)) = (pawn.abs_velocity(), cmd.view_angles()) else {
-        return false;
-    };
-    let Some(target) = target_speed(velocity.x.hypot(velocity.y), chance, required) else {
         return false;
     };
     let read = |name, default| {
@@ -136,6 +186,24 @@ pub fn apply(cmd: UserCmd, chance: f32, required: f32, ground: bool, air: bool) 
         crate::movement::AirBudget::live(pawn, physics.max_speed).next_speed(TICK_INTERVAL)
     } else {
         REF_MAX_SPEED
+    };
+    let accurate_floor = if on_ground {
+        (wish_speed * ACCURATE_SPEED_RATIO).min(85.0)
+    } else {
+        0.0
+    };
+    let speed = velocity.x.hypot(velocity.y);
+    let target = if (options.on_land && just_landed) || (!weapon.ready && options.between_shots) {
+        if speed > accurate_floor + SPEED_EPSILON {
+            Some(accurate_floor)
+        } else {
+            None
+        }
+    } else {
+        target_speed_with_floor(speed, chance, required, accurate_floor)
+    };
+    let Some(target) = target else {
+        return false;
     };
     let accel = if on_ground {
         read("sv_accelerate", DEFAULT_ACCELERATE)
@@ -206,10 +274,12 @@ mod tests {
         assert!(compute_brake(Vec3::new(20.0, 0.0, 0.0), 0.0, 30.0, 5.5, 5.2).is_none());
     }
     #[test]
-    fn small_chance_deficit_keeps_more_speed_while_large_deficit_counter_strafes() {
-        let near = target_speed(250.0, 59.0, 60.0).unwrap();
-        let far = target_speed(250.0, 10.0, 60.0).unwrap();
+    fn small_chance_deficit_keeps_more_speed_while_large_deficit_brakes_to_accurate_floor() {
+        let near = target_speed_with_floor(250.0, 59.0, 60.0, 80.0).unwrap();
+        let far = target_speed_with_floor(250.0, 10.0, 60.0, 80.0).unwrap();
         assert!(near > far && near > 200.0);
+        // Never brakes below the weapon's accurate speed floor when already slow enough.
+        assert!(target_speed_with_floor(75.0, 10.0, 60.0, 80.0).is_none());
         assert_eq!(target_speed(250.0, 0.0, 60.0), Some(0.0));
         let (f, s) = compute_brake(Vec3::new(250.0, 0.0, 0.0), 0.0, 0.0, 5.5, 5.2).unwrap();
         assert!((f + 1.0).abs() < 0.0001 && s.abs() < 0.0001);
