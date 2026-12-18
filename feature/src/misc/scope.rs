@@ -1,11 +1,11 @@
-// Config: build 14201 render-only scope-info call; FOV caller is untouched.
-// Offline native caller 11DD9EC consumes result+4 into the renderer's scope flag.
+// Config: build 14202 render-only scope-info call; FOV caller is untouched.
+// Native call 0x11DEE4C consumes output+4 into the renderer's scope flag.
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use yandere_core::{hooks::CallHook, memory, modules, mutation, state::GameState};
 
-const SCOPE_RENDER_CALL_RVA: usize = 0x11DDADC;
+const SCOPE_RENDER_CALL_RVA: usize = 0x11DEE4C;
 const SCOPE_INFO_RVA: usize = 0x8E1960;
 const SCOPE_VISIBLE_OFFSET: usize = 4;
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);

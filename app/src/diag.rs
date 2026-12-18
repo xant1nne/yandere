@@ -1,4 +1,4 @@
-// Минимальный файловый лог для smoke-теста: Desktop\yandere_log.txt.
+// Минимальный файловый лог: Desktop, затем %LOCALAPPDATA%\yandere и TEMP.
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -8,8 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
+static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static DLL_BASE: AtomicUsize = AtomicUsize::new(0);
 static EXCEPTION_LOGGING: AtomicBool = AtomicBool::new(false);
+const VEH_NOT_INSTALLED: usize = 0;
+const VEH_REGISTERED: usize = 1;
+const VEH_FAILED: usize = 2;
+static VEH_STATE: AtomicUsize = AtomicUsize::new(VEH_NOT_INSTALLED);
 
 pub fn set_base(base: usize) {
     DLL_BASE.store(base, Ordering::Relaxed);
@@ -46,6 +51,11 @@ fn modules() -> Vec<(&'static str, usize)> {
         "d3d11.dll\0",
         "dxgi.dll\0",
         "d3dcompiler_47.dll\0",
+        "rendersystemdx11.dll\0",
+        "SDL3.dll\0",
+        "gameoverlayrenderer64.dll\0",
+        "DiscordHook64.dll\0",
+        "RTSSHooks64.dll\0",
         "user32.dll\0",
         "kernel32.dll\0",
         "kernelbase.dll\0",
@@ -159,6 +169,9 @@ struct ExceptionPointers {
 
 /// Векторный обработчик: пишет напрямую в файл, без LOG-мьютекса, чтобы не
 /// zadeadlock'иться, если исключение случилось внутри самого `log`.
+/// Best-effort limitation: форматирование/символизация/перечисление модулей
+/// аллоцируют память до открытия файла, поэтому сбой под heap/loader lock или
+/// одновременный сбой второго потока может зависнуть или потерять запись.
 unsafe extern "system" fn on_exception(pointers: *mut c_void) -> i32 {
     if EXCEPTION_LOGGING
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -224,11 +237,7 @@ unsafe extern "system" fn on_exception(pointers: *mut c_void) -> i32 {
                 raw_stack_trace(pointers.context),
                 module_bases()
             );
-            if let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path())
-            {
+            if let Some(mut file) = open_crash_log() {
                 let _ = file.write_all(line.as_bytes());
                 let _ = file.flush();
             }
@@ -240,23 +249,76 @@ unsafe extern "system" fn on_exception(pointers: *mut c_void) -> i32 {
 pub fn install_exception_logger() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if !INSTALLED.swap(true, Ordering::AcqRel) {
-        unsafe {
-            AddVectoredExceptionHandler(1, on_exception);
-        }
+        let handle = unsafe { AddVectoredExceptionHandler(1, on_exception) };
+        VEH_STATE.store(
+            if handle.is_null() {
+                VEH_FAILED
+            } else {
+                VEH_REGISTERED
+            },
+            Ordering::Release,
+        );
     }
 }
 
-fn log_path() -> PathBuf {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
-        return PathBuf::from("yandere_log.txt");
-    };
-    let profile = PathBuf::from(profile);
-    // Desktop может быть перенаправлен в OneDrive.
-    let onedrive = profile.join("OneDrive").join("Desktop");
-    if onedrive.is_dir() {
-        return onedrive.join("yandere_log.txt");
+/// Ordered preferred locations; never a relative path that depends on the
+/// game's working directory (which may be read-only under a custom Steam setup).
+fn log_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        // Desktop может быть перенаправлен в OneDrive.
+        let onedrive = profile.join("OneDrive").join("Desktop");
+        if onedrive.is_dir() {
+            paths.push(onedrive.join("yandere_log.txt"));
+        }
+        paths.push(profile.join("Desktop").join("yandere_log.txt"));
     }
-    profile.join("Desktop").join("yandere_log.txt")
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(PathBuf::from(local).join("yandere").join("yandere_log.txt"));
+    }
+    paths.push(std::env::temp_dir().join("yandere_log.txt"));
+    paths
+}
+
+fn log_path() -> PathBuf {
+    if let Some(path) = LOG_PATH.get() {
+        return path.clone();
+    }
+    log_candidates()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| std::env::temp_dir().join("yandere_log.txt"))
+}
+
+fn open_log() -> (Option<File>, Option<PathBuf>) {
+    for path in log_candidates() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+            return (Some(file), Some(path));
+        }
+    }
+    (None, None)
+}
+
+/// Best-effort crash path: try the opened log first, then every candidate so a
+/// VEH before `diag::init` (or after all initial opens failed) still reaches a
+/// writable fallback instead of the unwritable first Desktop path.
+fn open_crash_log() -> Option<File> {
+    if let Some(path) = LOG_PATH.get() {
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+            return Some(file);
+        }
+    }
+    log_candidates().into_iter().find_map(|path| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()
+    })
 }
 
 pub fn init() {
@@ -264,14 +326,21 @@ pub fn init() {
     if guard.is_some() {
         return;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path())
-        .ok();
+    let (file, path) = open_log();
+    if let Some(path) = &path {
+        let _ = LOG_PATH.set(path.clone());
+    }
     *guard = file;
     drop(guard);
-    log("=== yandere started ===");
+    let veh = match VEH_STATE.load(Ordering::Acquire) {
+        VEH_REGISTERED => "registered",
+        VEH_FAILED => "failed",
+        _ => "pending",
+    };
+    log(&format!(
+        "=== yandere started === log={} veh={veh}",
+        log_path().display()
+    ));
 }
 
 pub fn log(message: &str) {

@@ -84,6 +84,7 @@ pub struct Dx11 {
     model: Option<crate::model::ModelRenderer>,
     stage_idx: usize,
     last_log: Instant,
+    format: DXGI_FORMAT,
     pub width: u32,
     pub height: u32,
 }
@@ -95,51 +96,85 @@ impl Dx11 {
 
     pub unsafe fn new(swapchain: &IDXGISwapChain) -> Option<Self> {
         crate::trace("dx11: new enter");
-        let device = swapchain.GetDevice::<ID3D11Device>().ok()?;
+        // Keep the public Option signature, but leave a reason-specific trace
+        // for every early exit so a stripped/failing graphics stack is visible
+        // in the loader / payload log instead of a silent None.
+        macro_rules! check {
+            ($expr:expr, $stage:literal) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(error) => {
+                        crate::trace(&format!("dx11: new failed at {}: {error:?}", $stage));
+                        return None;
+                    }
+                }
+            };
+        }
+        macro_rules! some {
+            ($expr:expr, $stage:literal) => {
+                match $expr {
+                    Some(value) => value,
+                    None => {
+                        crate::trace(concat!("dx11: new failed at ", $stage, ": null output"));
+                        return None;
+                    }
+                }
+            };
+        }
+        let device = check!(swapchain.GetDevice::<ID3D11Device>(), "GetDevice");
         crate::trace("dx11: new got device");
-        let context = device.GetImmediateContext().ok()?;
+        let context = check!(device.GetImmediateContext(), "GetImmediateContext");
         crate::trace("dx11: new got context");
-        crate::deep_snow::install_hook(&context);
-        let context1 = context.cast::<ID3D11DeviceContext1>().ok()?;
-        let device1 = device.cast::<ID3D11Device1>().ok()?;
+        let context1 = check!(
+            context.cast::<ID3D11DeviceContext1>(),
+            "cast ID3D11DeviceContext1"
+        );
+        let device1 = check!(device.cast::<ID3D11Device1>(), "cast ID3D11Device1");
         let mut overlay_state = None;
-        device1
-            .CreateDeviceContextState(
+        check!(
+            device1.CreateDeviceContextState(
                 0,
                 &[D3D_FEATURE_LEVEL_11_0],
                 D3D11_SDK_VERSION,
                 &ID3D11Device::IID,
                 None,
                 Some(&mut overlay_state),
-            )
-            .ok()?;
-        let overlay_state = overlay_state?;
+            ),
+            "CreateDeviceContextState"
+        );
+        let overlay_state = some!(overlay_state, "CreateDeviceContextState");
         crate::trace("dx11: isolated context state ready");
-        let back_buffer = swapchain.GetBuffer::<ID3D11Texture2D>(0).ok()?;
+        let back_buffer = check!(
+            swapchain.GetBuffer::<ID3D11Texture2D>(0),
+            "swapchain GetBuffer"
+        );
         crate::trace("dx11: new got backbuffer");
 
         let mut rtv_slot = None;
-        device
-            .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_slot))
-            .ok()?;
-        let rtv = rtv_slot?;
+        check!(
+            device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_slot)),
+            "CreateRenderTargetView"
+        );
+        let rtv = some!(rtv_slot, "CreateRenderTargetView");
         crate::trace("dx11: new got rtv");
 
         let vs_bytes = VS_BYTECODE;
         crate::trace(&format!("dx11: compiled vs, bytes={}", vs_bytes.len()));
         let mut vs_slot = None;
-        device
-            .CreateVertexShader(vs_bytes, None, Some(&mut vs_slot))
-            .ok()?;
-        let vertex_shader = vs_slot?;
+        check!(
+            device.CreateVertexShader(vs_bytes, None, Some(&mut vs_slot)),
+            "CreateVertexShader"
+        );
+        let vertex_shader = some!(vs_slot, "CreateVertexShader");
         crate::trace("dx11: new created vs");
         let ps_bytes = PS_BYTECODE;
         crate::trace(&format!("dx11: compiled ps, bytes={}", ps_bytes.len()));
         let mut ps_slot = None;
-        device
-            .CreatePixelShader(ps_bytes, None, Some(&mut ps_slot))
-            .ok()?;
-        let pixel_shader = ps_slot?;
+        check!(
+            device.CreatePixelShader(ps_bytes, None, Some(&mut ps_slot)),
+            "CreatePixelShader"
+        );
+        let pixel_shader = some!(ps_slot, "CreatePixelShader");
         crate::trace("dx11: new created ps");
 
         let semantic_position = windows::core::PCSTR(b"POSITION\0".as_ptr());
@@ -175,10 +210,11 @@ impl Dx11 {
             },
         ];
         let mut layout_slot = None;
-        device
-            .CreateInputLayout(&elements, vs_bytes, Some(&mut layout_slot))
-            .ok()?;
-        let input_layout = layout_slot?;
+        check!(
+            device.CreateInputLayout(&elements, vs_bytes, Some(&mut layout_slot)),
+            "CreateInputLayout"
+        );
+        let input_layout = some!(layout_slot, "CreateInputLayout");
 
         let buffer_desc = D3D11_BUFFER_DESC {
             ByteWidth: (MAX_VERTICES * std::mem::size_of::<Vertex>()) as u32,
@@ -189,10 +225,11 @@ impl Dx11 {
             StructureByteStride: 0,
         };
         let mut buffer_slot = None;
-        device
-            .CreateBuffer(&buffer_desc, None, Some(&mut buffer_slot))
-            .ok()?;
-        let vertex_buffer = buffer_slot?;
+        check!(
+            device.CreateBuffer(&buffer_desc, None, Some(&mut buffer_slot)),
+            "CreateBuffer"
+        );
+        let vertex_buffer = some!(buffer_slot, "CreateBuffer");
 
         let (atlas_bytes, atlas_w, atlas_h) = crate::font::atlas_rgba();
         let tex_desc = D3D11_TEXTURE2D_DESC {
@@ -216,15 +253,17 @@ impl Dx11 {
             SysMemSlicePitch: 0,
         };
         let mut texture_slot = None;
-        device
-            .CreateTexture2D(&tex_desc, Some(&sub), Some(&mut texture_slot))
-            .ok()?;
-        let atlas_texture = texture_slot?;
+        check!(
+            device.CreateTexture2D(&tex_desc, Some(&sub), Some(&mut texture_slot)),
+            "font atlas CreateTexture2D"
+        );
+        let atlas_texture = some!(texture_slot, "font atlas CreateTexture2D");
         let mut srv_slot = None;
-        device
-            .CreateShaderResourceView(&atlas_texture, None, Some(&mut srv_slot))
-            .ok()?;
-        let atlas = srv_slot?;
+        check!(
+            device.CreateShaderResourceView(&atlas_texture, None, Some(&mut srv_slot)),
+            "font atlas CreateShaderResourceView"
+        );
+        let atlas = some!(srv_slot, "font atlas CreateShaderResourceView");
 
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -239,10 +278,11 @@ impl Dx11 {
             MaxLOD: 0.0,
         };
         let mut sampler_slot = None;
-        device
-            .CreateSamplerState(&sampler_desc, Some(&mut sampler_slot))
-            .ok()?;
-        let sampler = sampler_slot?;
+        check!(
+            device.CreateSamplerState(&sampler_desc, Some(&mut sampler_slot)),
+            "CreateSamplerState"
+        );
+        let sampler = some!(sampler_slot, "CreateSamplerState");
 
         let target = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -262,17 +302,19 @@ impl Dx11 {
             ],
         };
         let mut blend_slot = None;
-        device
-            .CreateBlendState(&blend_desc, Some(&mut blend_slot))
-            .ok()?;
-        let blend = blend_slot?;
+        check!(
+            device.CreateBlendState(&blend_desc, Some(&mut blend_slot)),
+            "CreateBlendState"
+        );
+        let blend = some!(blend_slot, "CreateBlendState");
         let mut premultiplied_desc = blend_desc;
         premultiplied_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
         let mut premultiplied_slot = None;
-        device
-            .CreateBlendState(&premultiplied_desc, Some(&mut premultiplied_slot))
-            .ok()?;
-        let premultiplied_blend = premultiplied_slot?;
+        check!(
+            device.CreateBlendState(&premultiplied_desc, Some(&mut premultiplied_slot)),
+            "premultiplied CreateBlendState"
+        );
+        let premultiplied_blend = some!(premultiplied_slot, "premultiplied CreateBlendState");
 
         let rast_desc = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
@@ -287,10 +329,11 @@ impl Dx11 {
             AntialiasedLineEnable: false.into(),
         };
         let mut rast_slot = None;
-        device
-            .CreateRasterizerState(&rast_desc, Some(&mut rast_slot))
-            .ok()?;
-        let rasterizer = rast_slot?;
+        check!(
+            device.CreateRasterizerState(&rast_desc, Some(&mut rast_slot)),
+            "CreateRasterizerState"
+        );
+        let rasterizer = some!(rast_slot, "CreateRasterizerState");
 
         let ds_desc = D3D11_DEPTH_STENCIL_DESC {
             DepthEnable: false.into(),
@@ -300,13 +343,17 @@ impl Dx11 {
             ..Default::default()
         };
         let mut ds_slot = None;
-        device
-            .CreateDepthStencilState(&ds_desc, Some(&mut ds_slot))
-            .ok()?;
-        let depth_stencil = ds_slot?;
+        check!(
+            device.CreateDepthStencilState(&ds_desc, Some(&mut ds_slot)),
+            "CreateDepthStencilState"
+        );
+        let depth_stencil = some!(ds_slot, "CreateDepthStencilState");
 
         let model = crate::model::ModelRenderer::new(&device);
-        let desc = swapchain.GetDesc().ok()?;
+        let desc = check!(swapchain.GetDesc(), "swapchain GetDesc");
+        // Install only after every fallible initialization step succeeded so a
+        // failed Dx11::new leaves no hook side effect on the context.
+        crate::deep_snow::install_hook(&context);
 
         Some(Self {
             swapchain_id: swapchain.as_raw() as usize,
@@ -331,6 +378,7 @@ impl Dx11 {
             model,
             stage_idx: 0,
             last_log: Instant::now(),
+            format: desc.BufferDesc.Format,
             width: desc.BufferDesc.Width.max(1),
             height: desc.BufferDesc.Height.max(1),
         })
@@ -436,30 +484,72 @@ impl Dx11 {
         self.rtv.take();
     }
 
+    /// Unbind and drop the RTV before ResizeBuffers (the immediate context must
+    /// not retain a reference to the old backbuffer).
+    pub unsafe fn release_backbuffer_for_resize(&mut self) {
+        self.context
+            .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+        self.rtv.take();
+    }
+
     pub unsafe fn recreate(&mut self, swapchain: &IDXGISwapChain) {
         // GetDesc каждый кадр дешёвый; CreateRenderTargetView — нет.
-        // Пересоздаём RTV только когда реально изменился размер backbuffer.
-        let Ok(desc) = swapchain.GetDesc() else {
-            return;
+        // Пересоздаём RTV только когда реально изменился размер или формат backbuffer.
+        // Diagnostic failures are rate-limited to one line per second.
+        let desc = match swapchain.GetDesc() {
+            Ok(desc) => desc,
+            Err(error) => {
+                if self.last_log.elapsed() > Duration::from_secs(1) {
+                    self.last_log = Instant::now();
+                    crate::trace(&format!("dx11: recreate GetDesc failed: {error:?}"));
+                }
+                return;
+            }
         };
         let width = desc.BufferDesc.Width.max(1);
         let height = desc.BufferDesc.Height.max(1);
-        if self.rtv.is_some() && width == self.width && height == self.height {
+        let format = desc.BufferDesc.Format;
+        if self.rtv.is_some()
+            && width == self.width
+            && height == self.height
+            && format == self.format
+        {
             return;
         }
-        let Ok(back_buffer) = swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
-            return;
+        let back_buffer = match swapchain.GetBuffer::<ID3D11Texture2D>(0) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                if self.last_log.elapsed() > Duration::from_secs(1) {
+                    self.last_log = Instant::now();
+                    crate::trace(&format!(
+                        "dx11: recreate GetBuffer failed: {error:?}; device_removed={:?}",
+                        self.device.GetDeviceRemovedReason()
+                    ));
+                }
+                return;
+            }
         };
         let mut slot = None;
-        if self
+        match self
             .device
             .CreateRenderTargetView(&back_buffer, None, Some(&mut slot))
-            .is_ok()
         {
-            if let Some(rtv) = slot {
-                self.rtv = Some(rtv);
-                self.width = width;
-                self.height = height;
+            Ok(()) => {
+                if let Some(rtv) = slot {
+                    self.rtv = Some(rtv);
+                    self.width = width;
+                    self.height = height;
+                    self.format = format;
+                }
+            }
+            Err(error) => {
+                if self.last_log.elapsed() > Duration::from_secs(1) {
+                    self.last_log = Instant::now();
+                    crate::trace(&format!(
+                        "dx11: recreate CreateRenderTargetView failed: {error:?}; format={format:?}; device_removed={:?}",
+                        self.device.GetDeviceRemovedReason()
+                    ));
+                }
             }
         }
     }

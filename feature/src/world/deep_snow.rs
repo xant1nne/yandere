@@ -1,7 +1,7 @@
 // 3D volumetric ground snow heightfield generator.
-// Traces sky-exposed visible world geometry (`MASK_BLOCK_LOS` to skip invisible
-// clip brushes) in 512u tiles on the game thread, stitches 3x3 neighbor borders
-// seamlessly, and publishes smooth 3D drift meshes to `yandere_render::deep_snow`.
+// Traces sky-exposed visible world brushes (`MASK_GROUND`) in 512u tiles on
+// the game thread, stitches 3x3 neighbor borders seamlessly, and publishes
+// smooth 3D drift meshes to `yandere_render::deep_snow`.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -22,8 +22,12 @@ const CONN_STEP: f32 = 18.0;
 const TRACE_BUDGET: Duration = Duration::from_micros(1200);
 const TRACE_CEILING_OFFSET: f32 = 1800.0;
 const TRACE_SPAN: f32 = 3600.0;
-/// Source 2 `CONTENTS_BLOCKLOS` (bit 6): visible solid geometry, skips invisible player-clip brushes.
-const MASK_BLOCK_LOS: u64 = 0x40;
+// CS2 trace masks are layer bits: `CONTENTS_BLOCKLOS` (0x40) is only the
+// AI-visibility layer and misses ordinary `CONTENTS_SOLID` world brushes, so
+// tracing with it hits nothing. `MASK_SOLID` also includes `PLAYERCLIP` and
+// `MONSTER` (players/clip volumes), which can occlude ground or bake floating
+// snow; use world-visible layers only: SOLID | WINDOW | MOVEABLE (0x4003).
+const MASK_GROUND: u64 = 0x4003;
 
 #[derive(Clone, Copy, PartialEq)]
 struct SnowParams {
@@ -253,7 +257,7 @@ fn build_tile_mesh(
 
             let mut t = p.ground * (0.65 + 0.7 * wave);
             t += p.drifts * p.depth * (wall_adj * 0.60 + ledge_adj * 0.45 + wave * 0.25);
-            t = (t * slope_factor).clamp(0.4, p.depth.max(p.ground).min(31.5));
+            t = (t * slope_factor).clamp(0.15, p.depth.max(p.ground).min(31.5));
 
             thick[idx] = t;
             top[idx] = h0 + t;
@@ -430,6 +434,35 @@ fn build_tile_mesh(
     })
 }
 
+/// Live tile/params counters for the periodic runtime diagnostic log.
+pub fn diag_summary() -> String {
+    let Some(st) = STATE.try_lock() else {
+        return "state=busy".to_string();
+    };
+    let tiles = st.tiles.len();
+    let done = st.tiles.values().filter(|t| t.done).count();
+    let hit = st.tiles.values().filter(|t| t.done && t.any_hit).count();
+    let built = st
+        .tiles
+        .values()
+        .filter(|t| t.built_rev == st.shape_rev && t.built_rev != 0)
+        .count();
+    let built_traced = st.tiles.values().map(|t| t.traced).sum::<usize>();
+    format!(
+        "on={} params=(depth={:.1},ground={:.1},drifts={:.2},dist={:.0}) tiles={} done={} hit={} built={} traced={}",
+        st.was_enabled,
+        st.params.depth,
+        st.params.ground,
+        st.params.drifts,
+        st.params.distance,
+        tiles,
+        done,
+        hit,
+        built,
+        built_traced
+    )
+}
+
 /// Runs on the game thread from `FrameStageNotify` (`FRAME_STAGE_NET_UPDATE_END`).
 pub fn on_frame(state: &GameState) {
     let Some(settings) = state.try_settings() else {
@@ -513,7 +546,7 @@ pub fn on_frame(state: &GameState) {
         }
     }
 
-    // Pick nearest unfinished tile and trace visible surfaces (MASK_BLOCK_LOS) within budget.
+    // Pick nearest unfinished tile and trace visible world surfaces (`MASK_GROUND`) within budget.
     let started = Instant::now();
     let skip_pawn = local_pawn.address;
     let trace_top_z = cam_pos.z + TRACE_CEILING_OFFSET;
@@ -547,9 +580,8 @@ pub fn on_frame(state: &GameState) {
             let wy = base_y + (cy as f32 + 0.5) * CELL;
             let from = Vec3::new(wx, wy, trace_top_z);
             let delta = Vec3::new(0.0, 0.0, -TRACE_SPAN);
-            // Trace against MASK_BLOCK_LOS (0x40) so snow rests only on visible world
-            // surfaces and never floats on invisible player-clip brushes.
-            if let Some(res) = trace::trace_checked(from, delta, skip_pawn, MASK_BLOCK_LOS) {
+            // Trace against world-visible layers so snow rests on visible world surfaces.
+            if let Some(res) = trace::trace_checked(from, delta, skip_pawn, MASK_GROUND) {
                 let hit_z = from.z + delta.z * res.fraction;
                 if res.fraction > 0.001
                     && res.fraction < 0.999

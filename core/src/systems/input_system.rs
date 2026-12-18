@@ -5,9 +5,9 @@
 //
 // The native stream is captured before desubtick; its cleared baseline is
 // recaptured before producers. apply() owns the final sync and button/CRC pass.
-use super::usercmd::{NativeMovement, UserCmd};
+use super::usercmd::{NativeMovement, PublishOutcome, UserCmd};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use yandere_config::offsets::{CSGO_INPUT_FORWARD_MOVE, CSGO_INPUT_LEFT_MOVE};
 
@@ -21,6 +21,11 @@ const FRAME_WEAPON_HANDLE: usize = 1132;
 // pointer), which is what the engine reads for analog movement.
 static MIRROR_WRITES: AtomicU64 = AtomicU64::new(0);
 static MIRROR_FAILS: AtomicU64 = AtomicU64::new(0);
+// Reason-specific publication telemetry so one shared failure line no longer
+// hides whether the refusal was seed, metadata, allocation or a write stage.
+static PUBLICATION_COUNTERS: [AtomicU64; PublishOutcome::COUNT] =
+    [const { AtomicU64::new(0) }; PublishOutcome::COUNT];
+static LAST_PUBLICATION: AtomicU8 = AtomicU8::new(PublishOutcome::NoCommand as u8);
 
 /// Command system: owns the command the native CreateMove builder
 /// just produced. Command system: resolves
@@ -135,6 +140,7 @@ impl Input {
     /// button-state PB and the move CRC. One pass per tick.
     pub fn apply(&self, initial: Option<(f32, f32)>) -> ApplyResult {
         let Some(cmd) = self.get() else {
+            self.record_publication(PublishOutcome::NoCommand);
             return ApplyResult {
                 movement: false,
                 crc: false,
@@ -143,14 +149,31 @@ impl Input {
         // Mirror a producer-owned analog stream into the input object before the
         // command is finalized, matching Overlay/input layout:.
         self.mirror_owner_axes(cmd);
-        let movement = match self.native.lock().take() {
-            Some(native) => cmd.publish_movement(native, initial),
-            None => false,
+        let outcome = match self.native.lock().take() {
+            Some(native) => cmd.publish_movement_outcome(native, initial),
+            None => PublishOutcome::NoNativeCapture,
         };
+        self.record_publication(outcome);
         ApplyResult {
-            movement,
+            movement: outcome.published(),
             crc: cmd.finalize_crc(),
         }
+    }
+
+    fn record_publication(&self, outcome: PublishOutcome) {
+        LAST_PUBLICATION.store(outcome as u8, Ordering::Relaxed);
+        PUBLICATION_COUNTERS[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Outcome of the most recent `apply()` call, for reason-specific logging.
+    pub fn last_publication(&self) -> PublishOutcome {
+        PublishOutcome::from_index(LAST_PUBLICATION.load(Ordering::Relaxed))
+            .unwrap_or(PublishOutcome::NoCommand)
+    }
+
+    /// Cumulative outcome counts since payload init, for periodic diagnostics.
+    pub fn publication_counters(&self) -> [u64; PublishOutcome::COUNT] {
+        std::array::from_fn(|index| PUBLICATION_COUNTERS[index].load(Ordering::Relaxed))
     }
 
     /// Overlay/input layout: `g_interfaces->m_csgo_input->forward_move

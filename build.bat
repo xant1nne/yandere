@@ -1,5 +1,6 @@
 @echo off
 REM Config: Windows x64/MSVC; payload has no static TLS; loader embeds payload/runtime and links CRT statically.
+REM Note: the loader launches CS2 without -insecure (LAUNCH_INSECURE=false).
 setlocal EnableExtensions
 cd /d "%~dp0"
 cargo rustc --locked --release -p yandere -- -C prefer-dynamic -C link-arg=/NODEFAULTLIB:LIBCMT || exit /b 1

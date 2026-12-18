@@ -1,11 +1,15 @@
 // Config: selected-target HC feedback braking on ground and in air; no apex gate.
 // No raw offsets: pawn and command accessors own the verified layout.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use yandere_core::math::Vec3;
 use yandere_core::pawn::Pawn;
 use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT};
 
 static WAS_AIRBORNE: AtomicBool = AtomicBool::new(false);
+static APPLIED_GROUND: AtomicU64 = AtomicU64::new(0);
+static APPLIED_AIR: AtomicU64 = AtomicU64::new(0);
+static APPLIED_BETWEEN: AtomicU64 = AtomicU64::new(0);
+static APPLIED_ON_LAND: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AutoStopOptions {
@@ -17,6 +21,7 @@ pub struct AutoStopOptions {
 
 const SPEED_EPSILON: f32 = 0.1;
 const ACCURATE_SPEED_RATIO: f32 = 0.34;
+const MAX_ACCURATE_FLOOR: f32 = 85.0;
 const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const REF_MAX_SPEED: f32 = 250.0;
 const DEFAULT_ACCELERATE: f32 = 5.5;
@@ -26,6 +31,56 @@ const STOP_SPEED: f32 = 80.0;
 const MOVETYPE_NOCLIP: u8 = 7;
 const MOVETYPE_OBSERVER: u8 = 8;
 const MOVETYPE_LADDER: u8 = 9;
+
+/// Minimum speed autostop keeps so braking never becomes a full stop. In the
+/// air there is no friction, so braking to 0 took many ticks and killed all
+/// momentum (weapon pickup kept `weapon.ready == false` with between-shots on).
+fn accurate_floor(on_ground: bool, ground_speed: f32) -> f32 {
+    let base = if on_ground {
+        if ground_speed.is_finite() {
+            ground_speed.max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        REF_MAX_SPEED
+    };
+    (base * ACCURATE_SPEED_RATIO)
+        .min(MAX_ACCURATE_FLOOR)
+        .max(0.0)
+}
+
+pub(crate) fn diagnostics() -> String {
+    format!(
+        "autostop=[ground:{} air:{} between:{} on_land:{}]",
+        APPLIED_GROUND.swap(0, Ordering::Relaxed),
+        APPLIED_AIR.swap(0, Ordering::Relaxed),
+        APPLIED_BETWEEN.swap(0, Ordering::Relaxed),
+        APPLIED_ON_LAND.swap(0, Ordering::Relaxed),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrakeKind {
+    OnLand,
+    Between,
+    Ground,
+    Air,
+}
+
+/// A landing tick with pickup braking counts as `on_land`; other not-ready
+/// between-shots brakes count as `between` on both ground and in air.
+fn brake_kind(on_ground: bool, just_landed: bool, on_land: bool, pickup_brake: bool) -> BrakeKind {
+    if on_ground && on_land && just_landed {
+        BrakeKind::OnLand
+    } else if pickup_brake {
+        BrakeKind::Between
+    } else if on_ground {
+        BrakeKind::Ground
+    } else {
+        BrakeKind::Air
+    }
+}
 
 // Brake smoothly down to the hitchance-allowed accurate speed (default ~34% of
 // weapon max speed) rather than slamming to 0.0 and killing peek momentum.
@@ -151,13 +206,13 @@ pub fn apply_with_options(
         return false;
     }
     let Some(flags) = pawn.flags() else {
+        // Flags unknown: keep the previous airborne edge state instead of
+        // fabricating a landing tick from missing data.
         return false;
     };
     let on_ground = flags & FL_ONGROUND != 0;
-    let just_landed = on_ground && WAS_AIRBORNE.swap(!on_ground, Ordering::Relaxed);
-    if !on_ground {
-        WAS_AIRBORNE.store(true, Ordering::Relaxed);
-    }
+    let was_airborne = WAS_AIRBORNE.swap(!on_ground, Ordering::Relaxed);
+    let just_landed = on_ground && was_airborne;
     if (on_ground && !options.ground && !(options.on_land && just_landed))
         || (!on_ground && !options.air)
     {
@@ -187,20 +242,17 @@ pub fn apply_with_options(
     } else {
         REF_MAX_SPEED
     };
-    let accurate_floor = if on_ground {
-        (wish_speed * ACCURATE_SPEED_RATIO).min(85.0)
-    } else {
-        0.0
-    };
+    let floor = accurate_floor(on_ground, wish_speed);
     let speed = velocity.x.hypot(velocity.y);
-    let target = if (options.on_land && just_landed) || (!weapon.ready && options.between_shots) {
-        if speed > accurate_floor + SPEED_EPSILON {
-            Some(accurate_floor)
+    let pickup_brake = !weapon.ready && options.between_shots;
+    let target = if (options.on_land && just_landed) || pickup_brake {
+        if speed > floor + SPEED_EPSILON {
+            Some(floor)
         } else {
             None
         }
     } else {
-        target_speed_with_floor(speed, chance, required, accurate_floor)
+        target_speed_with_floor(speed, chance, required, floor)
     };
     let Some(target) = target else {
         return false;
@@ -216,30 +268,64 @@ pub fn apply_with_options(
         0.0
     };
     let stop_speed = read("sv_stopspeed", STOP_SPEED);
-    // Dump 0x2d0840: when doing a full ground stop within one tick's accel budget,
-    // emit a 1/64-quantized timed counter-strafe + zero subtick instead of only base axes.
-    if on_ground && target <= 0.0 {
-        if let Some(crate::movement::impls::StopPlan::TimedStop {
-            start_when,
-            stop_when,
-            forward,
-            left,
-        }) = crate::movement::impls::quick_stop_plan(
+    let outcome = if on_ground && target <= 0.0 {
+        // Dump 0x2d0840: when doing a full ground stop within one tick's accel budget,
+        // emit a 1/64-quantized timed counter-strafe + zero subtick instead of only base axes.
+        match crate::movement::impls::quick_stop_plan(
             velocity, angles.yaw, accel, friction, wish_speed, stop_speed, 0.0,
         ) {
-            let initial = crate::movement::capture_tick()
-                .and_then(|t| t.impulses())
-                .unwrap_or((0.0, 0.0));
-            let steps = [(start_when, forward, left), (stop_when, 0.0, 0.0)];
-            if cmd.timed_movement_trajectory(&steps, initial) {
-                let _ = cmd.set_forward_move(0.0);
-                let _ = cmd.set_side_move(0.0);
-                return cmd.sync_movement_buttons();
+            Some(crate::movement::impls::StopPlan::TimedStop {
+                start_when,
+                stop_when,
+                forward,
+                left,
+            }) => {
+                let initial = crate::movement::capture_tick()
+                    .and_then(|t| t.impulses())
+                    .unwrap_or((0.0, 0.0));
+                let steps = [(start_when, forward, left), (stop_when, 0.0, 0.0)];
+                if cmd.timed_movement_trajectory(&steps, initial) {
+                    let _ = cmd.set_forward_move(0.0);
+                    let _ = cmd.set_side_move(0.0);
+                    cmd.sync_movement_buttons()
+                } else {
+                    write_brake(
+                        cmd, velocity, angles.yaw, target, accel, friction, wish_speed, stop_speed,
+                    )
+                }
             }
+            _ => write_brake(
+                cmd, velocity, angles.yaw, target, accel, friction, wish_speed, stop_speed,
+            ),
         }
+    } else {
+        write_brake(
+            cmd, velocity, angles.yaw, target, accel, friction, wish_speed, stop_speed,
+        )
+    };
+    if outcome {
+        match brake_kind(on_ground, just_landed, options.on_land, pickup_brake) {
+            BrakeKind::OnLand => APPLIED_ON_LAND.fetch_add(1, Ordering::Relaxed),
+            BrakeKind::Between => APPLIED_BETWEEN.fetch_add(1, Ordering::Relaxed),
+            BrakeKind::Ground => APPLIED_GROUND.fetch_add(1, Ordering::Relaxed),
+            BrakeKind::Air => APPLIED_AIR.fetch_add(1, Ordering::Relaxed),
+        };
     }
+    outcome
+}
+
+fn write_brake(
+    cmd: UserCmd,
+    velocity: Vec3,
+    yaw: f32,
+    target: f32,
+    accel: f32,
+    friction: f32,
+    wish_speed: f32,
+    stop_speed: f32,
+) -> bool {
     let Some((forward, left)) = compute_brake_with_budget(
-        velocity, angles.yaw, target, accel, friction, wish_speed, stop_speed,
+        velocity, yaw, target, accel, friction, wish_speed, stop_speed,
     ) else {
         return false;
     };
@@ -293,5 +379,34 @@ mod tests {
         assert_eq!(rising, falling);
         assert!((rising.0 + 1.0).abs() < 0.0001);
         assert!(target_speed(250.0, 60.0, 60.0).is_none());
+    }
+
+    #[test]
+    fn air_pickup_brake_keeps_a_nonzero_accurate_floor() {
+        let air_floor = accurate_floor(false, 0.0);
+        assert!((air_floor - 85.0).abs() < 0.0001);
+        // Ground floor scales with live speed budget and is capped at 85.
+        assert!((accurate_floor(true, 250.0) - 85.0).abs() < 0.0001);
+        assert!((accurate_floor(true, 100.0) - 34.0).abs() < 0.0001);
+        assert_eq!(accurate_floor(true, f32::NAN), 0.0);
+        // Not-ready pickup target is the floor, not a full stop.
+        let target = target_speed_with_floor(250.0, 0.0, 60.0, air_floor).unwrap();
+        assert!((target - 85.0).abs() < 0.0001);
+        // Just above the floor the brake is partial, not a full counter-strafe.
+        let (forward, left) =
+            compute_brake(Vec3::new(100.0, 0.0, 0.0), 0.0, air_floor, 12.0, 0.0).unwrap();
+        assert!(forward < 0.0 && forward > -1.0, "forward={forward}");
+        assert!(left.abs() < 0.0001);
+        // At or below the floor no brake is emitted, so momentum is preserved.
+        assert!(target_speed_with_floor(80.0, 0.0, 60.0, air_floor).is_none());
+    }
+
+    #[test]
+    fn applied_counters_classify_landing_pickup_ground_and_air_brakes() {
+        assert_eq!(brake_kind(true, true, true, true), BrakeKind::OnLand);
+        assert_eq!(brake_kind(true, false, false, true), BrakeKind::Between);
+        assert_eq!(brake_kind(false, false, false, true), BrakeKind::Between);
+        assert_eq!(brake_kind(true, false, true, false), BrakeKind::Ground);
+        assert_eq!(brake_kind(false, false, false, false), BrakeKind::Air);
     }
 }

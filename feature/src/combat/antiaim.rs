@@ -19,10 +19,9 @@ pub fn diagnostics() -> String {
         .try_settings()
         .map(|settings| settings.combat.antiaim.clone());
     format!(
-        "aa poses={} aa_cfg={:?} | {}",
+        "aa poses={} aa_cfg={:?}",
         POSES.swap(0, Ordering::Relaxed),
-        config,
-        crate::misc::camera::diagnostics()
+        config
     )
 }
 
@@ -86,7 +85,8 @@ pub fn apply_with_tick_ex(
     };
     crate::misc::camera::request_silent_view();
     // Match neverlose (`usercmd::write_angles`) and wallbang (`antiaim::correct_movement`):
-    // rewrite directional buttons only on the ground so airborne keys keep steering strafe.
+    // rewrite the held directional button word only on the ground so airborne keys keep
+    // steering strafe; corrected axes/rotated subtick events still preserve world movement.
     let grounded = unsafe { Pawn::local() }
         .and_then(|pawn| pawn.flags())
         .is_some_and(|flags| flags & yandere_core::usercmd::FL_ONGROUND != 0);
@@ -111,11 +111,11 @@ pub fn after_rage_shot(cmd: UserCmd, state: &GameState, shot: QAngle) {
         return;
     }
     if !eligible {
-        yandere_core::state::set_combat_status("Hide on-shot: requires AA + Silent Rage");
+        super::report_status("Hide on-shot: requires AA + Silent Rage");
         return;
     }
     if no_spread {
-        yandere_core::state::set_combat_status("Hide on-shot: incompatible with current nospread");
+        super::report_status("Hide on-shot: incompatible with current nospread");
         return;
     }
     if !yandere_core::mutation::is_allowed()
@@ -124,13 +124,13 @@ pub fn after_rage_shot(cmd: UserCmd, state: &GameState, shot: QAngle) {
         return;
     }
     let Some(pose) = desired(cmd, state, true) else {
-        yandere_core::state::set_combat_status("Hide on-shot: AA pose unavailable");
+        super::report_status("Hide on-shot: AA pose unavailable");
         return;
     };
     if cmd.set_onshot_base_angles(shot, pose) {
-        yandere_core::state::set_combat_status("Hide on-shot: angles separated; server unverified");
+        super::report_status("Hide on-shot: angles separated; server unverified");
     } else {
-        yandere_core::state::set_combat_status("Hide on-shot: no matching indexed shot");
+        super::report_status("Hide on-shot: no matching indexed shot");
     }
 }
 

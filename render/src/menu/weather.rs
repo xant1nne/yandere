@@ -7,6 +7,29 @@ use crate::{
 use yandere_config::settings::AmbienceSettings;
 const GAP: f32 = 12.0;
 const TYPES: [&str; 3] = ["Snow", "Rain", "Stars"];
+const SNOW_STRENGTHS: [&str; 4] = ["Dusting", "Light", "Medium", "Ankle-deep"];
+// (drift height, ground depth, drift mounds): from a thin dusting to knee/ankle snow.
+const SNOW_PRESETS: [(f32, f32, f32); 4] = [
+    (1.5, 0.35, 0.25),
+    (4.0, 1.2, 0.45),
+    (8.0, 2.4, 0.65),
+    (13.0, 4.2, 0.85),
+];
+
+fn snow_strength(a: &AmbienceSettings) -> usize {
+    let mut best = 0usize;
+    let mut best_score = f32::MAX;
+    for (index, &(depth, ground, drifts)) in SNOW_PRESETS.iter().enumerate() {
+        let score = (a.deep_snow_depth - depth).abs() / 12.0
+            + (a.deep_snow_ground - ground).abs() / 4.0
+            + (a.deep_snow_drifts - drifts).abs() * 4.0;
+        if score < best_score {
+            best_score = score;
+            best = index;
+        }
+    }
+    best
+}
 
 pub(super) fn draw(
     ui: &mut Ui,
@@ -69,6 +92,13 @@ pub(super) fn draw(
         ui.checkbox(dl, "Enable 3D ground snow", &mut a.deep_snow, s);
         if a.deep_snow {
             ui.text(dl, &crate::deep_snow::diag_summary(), s.text_dim, 0.80);
+            let mut strength = snow_strength(a);
+            if ui.combo(dl, "Snow strength", &mut strength, &SNOW_STRENGTHS, s) {
+                let (depth, ground, drifts) = SNOW_PRESETS[strength.min(SNOW_PRESETS.len() - 1)];
+                a.deep_snow_depth = depth;
+                a.deep_snow_ground = ground;
+                a.deep_snow_drifts = drifts;
+            }
             ui.color_picker(dl, "Snow tint", &mut a.deep_snow_color, s);
             ui.slider_f32(
                 dl,
@@ -193,4 +223,20 @@ pub(super) fn draw(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snow_presets_roundtrip_through_nearest_strength() {
+        for (index, &(depth, ground, drifts)) in SNOW_PRESETS.iter().enumerate() {
+            let mut a = AmbienceSettings::default();
+            a.deep_snow_depth = depth;
+            a.deep_snow_ground = ground;
+            a.deep_snow_drifts = drifts;
+            assert_eq!(snow_strength(&a), index);
+        }
+    }
 }

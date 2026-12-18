@@ -1,4 +1,4 @@
-// Config block: CMD_*/BASE_*/PB_*/HISTORY_* — из config::offsets (build 14201: include/engine/*.h).
+// Config block: CMD_*/BASE_*/PB_*/HISTORY_* — from config::offsets (build 14202: include/engine/*.h; layout comments may predate 14202).
 // Запись сюда делает только feature-слой и только под MutationGuard.
 use crate::math::{QAngle, Vec3};
 use crate::{memory, modules};
@@ -124,10 +124,12 @@ unsafe fn guarded_write<T: Copy>(address: usize, value: T) -> bool {
 
 /// Protobuf has-bits live at +0x10. +0x14 is a cached BYTE SIZE, not a bitmask.
 #[inline]
-fn set_bits(pb: usize, bits: u32) {
+fn try_set_bits(pb: usize, bits: u32) -> bool {
     unsafe {
-        let has = read_command::<u32>(pb + PB_HAS_BITS).unwrap_or(0);
-        guarded_write(pb + PB_HAS_BITS, has | bits);
+        let Some(has) = read_command::<u32>(pb + PB_HAS_BITS) else {
+            return false;
+        };
+        guarded_write(pb + PB_HAS_BITS, has | bits)
     }
 }
 
@@ -148,6 +150,246 @@ unsafe fn read_command_ptr(address: usize) -> Option<usize> {
     let pointer = read_command::<usize>(address)?;
     memory::is_plausible_ptr(pointer).then_some(pointer)
 }
+
+const BACKUP_SUBTICK_STEPS: usize = MAX_SUBTICK_STEPS as usize;
+const BACKUP_HISTORY_ENTRIES: usize = MAX_HISTORY_ENTRIES as usize;
+
+struct SubtickStateBackup {
+    base: usize,
+    count: i32,
+    elements: [usize; BACKUP_SUBTICK_STEPS],
+    steps: [Option<(usize, [u8; SUBTICK_MESSAGE_SIZE])>; BACKUP_SUBTICK_STEPS],
+}
+
+impl SubtickStateBackup {
+    unsafe fn capture(base: usize) -> Self {
+        let mut backup = Self {
+            base,
+            count: -1,
+            elements: [0; BACKUP_SUBTICK_STEPS],
+            steps: [None; BACKUP_SUBTICK_STEPS],
+        };
+        if base == 0 {
+            return backup;
+        }
+        let field = base + BASE_SUBTICK_FIELD;
+        let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
+        backup.count = count;
+        if !(1..=MAX_SUBTICK_STEPS).contains(&count) {
+            return backup;
+        }
+        let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+            return backup;
+        };
+        for i in 0..count as usize {
+            let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                continue;
+            };
+            backup.elements[i] = step;
+            if let Some(bytes) = memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step) {
+                backup.steps[i] = Some((step, bytes));
+            }
+        }
+        backup
+    }
+
+    unsafe fn restore(&self) {
+        if self.base == 0 || !(0..=MAX_SUBTICK_STEPS).contains(&self.count) {
+            return;
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return;
+        };
+        for (step, bytes) in self.steps.iter().flatten() {
+            let _ = guard.write(*step, *bytes);
+        }
+        let field = self.base + BASE_SUBTICK_FIELD;
+        if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+            for (i, &step) in self.elements[..self.count as usize].iter().enumerate() {
+                if step != 0 {
+                    let _ = guard.write(rep + REPEATED_ELEMENTS + i * 8, step);
+                }
+            }
+        }
+        let _ = guard.write(field + REPEATED_COUNT, self.count);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HistoryEntryBackup {
+    entry: usize,
+    angles: usize,
+    value: Option<[f32; 3]>,
+    angles_bits: Option<u32>,
+    entry_bits: Option<u32>,
+}
+
+impl HistoryEntryBackup {
+    const EMPTY: Self = Self {
+        entry: 0,
+        angles: 0,
+        value: None,
+        angles_bits: None,
+        entry_bits: None,
+    };
+}
+
+/// Best-effort command snapshot for the rare paths that publish several related
+/// fields and must not leave half of a shot/movement frame behind on a refused
+/// guarded write. Hot paths still perform no heap allocation.
+struct CommandStateBackup {
+    address: usize,
+    base: usize,
+    cmd_bits: Option<u32>,
+    attack1_history: Option<i32>,
+    cmd_buttons: Option<[u64; 3]>,
+    base_bits: Option<u32>,
+    base_angles: Option<usize>,
+    base_angles_value: Option<[f32; 3]>,
+    base_angles_bits: Option<u32>,
+    forward: Option<f32>,
+    side: Option<f32>,
+    pb_buttons: Option<usize>,
+    pb_buttons_value: Option<[u64; 3]>,
+    pb_buttons_bits: Option<u32>,
+    history: [HistoryEntryBackup; BACKUP_HISTORY_ENTRIES],
+    history_saved: usize,
+    subtick: SubtickStateBackup,
+}
+
+impl CommandStateBackup {
+    unsafe fn capture(cmd: UserCmd) -> Self {
+        let address = cmd.address();
+        let base = cmd.base();
+        let pb_buttons = if base != 0 {
+            read_command_ptr(base + BASE_BUTTON_STATE)
+        } else {
+            None
+        };
+        let base_angles = if base != 0 {
+            read_command_ptr(base + BASE_VIEW_ANGLES)
+        } else {
+            None
+        };
+        let mut history = [HistoryEntryBackup::EMPTY; BACKUP_HISTORY_ENTRIES];
+        let mut history_saved = 0;
+        let count = if address != 0 {
+            read_command::<i32>(address + CMD_HISTORY_COUNT).unwrap_or(-1)
+        } else {
+            -1
+        };
+        if (1..=MAX_HISTORY_ENTRIES).contains(&count) {
+            if let Some(rep) = read_command_ptr(address + CMD_HISTORY_REP) {
+                for index in 0..count as usize {
+                    let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                        continue;
+                    };
+                    let Some(angles) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) else {
+                        continue;
+                    };
+                    history[history_saved] = HistoryEntryBackup {
+                        entry,
+                        angles,
+                        value: read_command::<[f32; 3]>(angles + PB_ANGLE_VALUE),
+                        angles_bits: read_command::<u32>(angles + PB_HAS_BITS),
+                        entry_bits: read_command::<u32>(entry + PB_HAS_BITS),
+                    };
+                    history_saved += 1;
+                }
+            }
+        }
+        Self {
+            address,
+            base,
+            cmd_bits: read_command::<u32>(address + CMD_MESSAGE + PB_HAS_BITS),
+            attack1_history: read_command::<i32>(address + CMD_ATTACK1_HISTORY),
+            cmd_buttons: read_command::<[u64; 3]>(address + CMD_BUTTONS + CMD_BUTTON_VALUE),
+            base_bits: if base != 0 {
+                read_command::<u32>(base + PB_HAS_BITS)
+            } else {
+                None
+            },
+            base_angles,
+            base_angles_value: base_angles
+                .and_then(|pb| read_command::<[f32; 3]>(pb + PB_ANGLE_VALUE)),
+            base_angles_bits: base_angles.and_then(|pb| read_command::<u32>(pb + PB_HAS_BITS)),
+            forward: if base != 0 {
+                read_command::<f32>(base + BASE_FORWARD_MOVE)
+            } else {
+                None
+            },
+            side: if base != 0 {
+                read_command::<f32>(base + BASE_SIDE_MOVE)
+            } else {
+                None
+            },
+            pb_buttons,
+            pb_buttons_value: pb_buttons
+                .and_then(|pb| read_command::<[u64; 3]>(pb + PB_BUTTON_VALUE)),
+            pb_buttons_bits: pb_buttons.and_then(|pb| read_command::<u32>(pb + PB_HAS_BITS)),
+            history,
+            history_saved,
+            subtick: SubtickStateBackup::capture(base),
+        }
+    }
+
+    unsafe fn restore(&self) {
+        if self.address == 0 {
+            return;
+        }
+        let Some(guard) = crate::mutation::acquire() else {
+            return;
+        };
+        self.subtick.restore();
+        for item in &self.history[..self.history_saved] {
+            if let Some(value) = item.value {
+                let _ = guard.write(item.angles + PB_ANGLE_VALUE, value);
+            }
+            if let Some(bits) = item.angles_bits {
+                let _ = guard.write(item.angles + PB_HAS_BITS, bits);
+            }
+            if let Some(bits) = item.entry_bits {
+                let _ = guard.write(item.entry + PB_HAS_BITS, bits);
+            }
+        }
+        if let Some(index) = self.attack1_history {
+            let _ = guard.write(self.address + CMD_ATTACK1_HISTORY, index);
+        }
+        if let Some(buttons) = self.cmd_buttons {
+            let _ = guard.write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons);
+        }
+        if let (Some(pb), Some(buttons)) = (self.pb_buttons, self.pb_buttons_value) {
+            let _ = guard.write(pb + PB_BUTTON_VALUE, buttons);
+        }
+        if let (Some(pb), Some(bits)) = (self.pb_buttons, self.pb_buttons_bits) {
+            let _ = guard.write(pb + PB_HAS_BITS, bits);
+        }
+        if let Some(value) = self.forward {
+            if self.base != 0 {
+                let _ = guard.write(self.base + BASE_FORWARD_MOVE, value);
+            }
+        }
+        if let Some(value) = self.side {
+            if self.base != 0 {
+                let _ = guard.write(self.base + BASE_SIDE_MOVE, value);
+            }
+        }
+        if let (Some(pb), Some(value)) = (self.base_angles, self.base_angles_value) {
+            let _ = guard.write(pb + PB_ANGLE_VALUE, value);
+        }
+        if let (Some(pb), Some(bits)) = (self.base_angles, self.base_angles_bits) {
+            let _ = guard.write(pb + PB_HAS_BITS, bits);
+        }
+        if self.base != 0 {
+            if let Some(bits) = self.base_bits {
+                let _ = guard.write(self.base + PB_HAS_BITS, bits);
+            }
+        }
+        if let Some(bits) = self.cmd_bits {
+            let _ = guard.write(self.address + CMD_MESSAGE + PB_HAS_BITS, bits);
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UserCmd {
     address: usize,
@@ -158,6 +400,91 @@ pub struct NativeMovement {
     forward: f32,
     side: f32,
     analog_signature: u64,
+}
+
+/// Why the last analog publication returned its result. Keep this exhaustive so
+/// the caller can log the refusing stage instead of guessing from a shared bool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PublishOutcome {
+    NoCommand = 0,
+    NoNativeCapture,
+    NonFiniteAxes,
+    MetadataUnreadable,
+    ExistingMoveSubtick,
+    OwnerBaseAxes,
+    NoSeedUnchanged,
+    NoSeedRestored,
+    SyncAppended,
+    SyncRefusedMutation,
+    SyncRefusedCount,
+    SyncRefusedNonFinite,
+    SyncRefusedAppend,
+    SyncRefusedWrite,
+    SyncRefusedSort,
+}
+
+impl PublishOutcome {
+    pub const COUNT: usize = 15;
+
+    #[inline]
+    pub fn published(self) -> bool {
+        matches!(
+            self,
+            Self::ExistingMoveSubtick | Self::OwnerBaseAxes | Self::SyncAppended
+        )
+    }
+
+    #[inline]
+    pub fn is_failure(self) -> bool {
+        !self.published()
+    }
+
+    #[inline]
+    pub fn needs_log(self) -> bool {
+        self.is_failure()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoCommand => "no_command",
+            Self::NoNativeCapture => "no_native_capture",
+            Self::NonFiniteAxes => "non_finite_axes",
+            Self::MetadataUnreadable => "metadata_unreadable",
+            Self::ExistingMoveSubtick => "existing_move_subtick",
+            Self::OwnerBaseAxes => "owner_base_axes",
+            Self::NoSeedUnchanged => "no_seed_unchanged",
+            Self::NoSeedRestored => "no_seed_restored",
+            Self::SyncAppended => "sync_appended",
+            Self::SyncRefusedMutation => "sync_refused_mutation",
+            Self::SyncRefusedCount => "sync_refused_count",
+            Self::SyncRefusedNonFinite => "sync_refused_non_finite",
+            Self::SyncRefusedAppend => "sync_refused_append",
+            Self::SyncRefusedWrite => "sync_refused_write",
+            Self::SyncRefusedSort => "sync_refused_sort",
+        }
+    }
+
+    pub fn from_index(index: u8) -> Option<Self> {
+        Some(match index {
+            0 => Self::NoCommand,
+            1 => Self::NoNativeCapture,
+            2 => Self::NonFiniteAxes,
+            3 => Self::MetadataUnreadable,
+            4 => Self::ExistingMoveSubtick,
+            5 => Self::OwnerBaseAxes,
+            6 => Self::NoSeedUnchanged,
+            7 => Self::NoSeedRestored,
+            8 => Self::SyncAppended,
+            9 => Self::SyncRefusedMutation,
+            10 => Self::SyncRefusedCount,
+            11 => Self::SyncRefusedNonFinite,
+            12 => Self::SyncRefusedAppend,
+            13 => Self::SyncRefusedWrite,
+            14 => Self::SyncRefusedSort,
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -497,11 +824,11 @@ impl UserCmd {
         self.timed_movement_trajectory(&timed[..moves.len()], initial)
     }
 
-    /// Publish explicitly timed `(when, yaw_delta)` quantized air-strafe subticks for
+    /// Publish `(segment_end, target_yaw_offset)` quantized air-strafe subticks for
     /// `sv_quantize_movement_input 1` + `sv_subtick_movement_view_angles 1` servers:
     /// holds the nearest 8-way digital base `(base_fwd, base_side)` while setting
-    /// the subtick movement frame via absolute `SUBTICK_YAW_DELTA` (`has_bits |= 0x40`)
-    /// relative to `base->viewangles.yaw` and restoring `yaw_delta = 0.0` at `LAST_SUBTICK_WHEN`.
+    /// the subtick movement frame through cumulative yaw increments. Each sample
+    /// closes its interval; the final sample must end at 1.0, without a restore slice.
     pub fn timed_quantized_strafe_trajectory(
         self,
         steps: &[(f32, f32)],
@@ -526,15 +853,20 @@ impl UserCmd {
             || base_axes.0.abs() > 1.001
             || base_axes.1.abs() > 1.001
             || steps.iter().any(|(w, y)| {
-                !w.is_finite() || !(0.0..=1.0).contains(w) || !y.is_finite() || y.abs() > 180.1
+                !w.is_finite() || *w <= 0.0 || *w > 1.0 || !y.is_finite() || y.abs() > 180.1
             })
+            || steps.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || steps.last().is_none_or(|step| step.0 != 1.0)
         {
             return false;
         }
+        let Some(guard) = crate::mutation::acquire() else {
+            return false;
+        };
         unsafe {
             let field = self.base() + BASE_SUBTICK_FIELD;
             let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(-1);
-            let extra = steps.len() + 1; // +1 for LAST_SUBTICK_WHEN yaw_delta=0 restore
+            let extra = steps.len() + 1; // zero-duration analog anchor, then segment ends
             if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
                 return false;
             }
@@ -571,117 +903,144 @@ impl UserCmd {
             if count as usize + needed > MAX_SUBTICK_STEPS as usize {
                 return false;
             }
-            for _ in 0..needed {
-                if !self.push_subtick_button(0, 0.0, false) {
-                    guarded_write(field + REPEATED_COUNT, count);
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                for _ in 0..needed {
+                    if !self.push_subtick_button(0, 0.0, false) {
+                        return false;
+                    }
+                }
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(allocated) = (0..needed)
+                    .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                output.extend(allocated);
+                let mut entries = old_entries;
+                entries.extend(output);
+
+                let mut discarded = Vec::new();
+                let mut retained = Vec::new();
+                for &step in &entries[..count as usize] {
+                    let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                    let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                    if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x5f != 0 {
+                        retained.push(step);
+                    } else {
+                        discarded.push(step);
+                    }
+                }
+                if retained.len() + extra > MAX_SUBTICK_STEPS as usize {
                     return false;
                 }
-            }
-            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                guarded_write(field + REPEATED_COUNT, count);
-                return false;
-            };
-            let Some(allocated) = (0..needed)
-                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
-                .collect::<Option<Vec<_>>>()
-            else {
-                guarded_write(field + REPEATED_COUNT, count);
-                return false;
-            };
-            output.extend(allocated);
-            let mut entries = old_entries;
-            entries.extend(output);
+                discarded.retain(|step| !entries[count as usize..].contains(step));
+                for &step in &retained {
+                    let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                    let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                    if !(guard.write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK)
+                        && guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                        && guard.write(step + PB_HAS_BITS, flags & !0x58)
+                        && guard.write(step + PB_CACHED_BITS, 0u32))
+                    {
+                        return false;
+                    }
+                }
+                // Analog deltas establish the pedal at t=0. Yaw increments belong
+                // to interval END points, including t=1; repeating an absolute yaw
+                // here rotates the accumulated wish frame farther on every slice.
+                let anchor = entries[count as usize];
+                if !(guard.write(anchor + SUBTICK_BUTTON, 0u64)
+                    && guard.write(anchor + SUBTICK_PRESSED, false)
+                    && guard.write(anchor + SUBTICK_WHEN, 0.0f32)
+                    && guard.write(
+                        anchor + SUBTICK_ANALOG_FORWARD,
+                        [base_axes.0 - initial.0, base_axes.1 - initial.1],
+                    )
+                    && guard.write(anchor + SUBTICK_PITCH_DELTA, 0.0f32)
+                    && guard.write(anchor + SUBTICK_YAW_DELTA, 0.0f32)
+                    && guard.write(anchor + PB_HAS_BITS, 0x1cu32)
+                    && guard.write(anchor + PB_CACHED_BITS, 0u32))
+                {
+                    return false;
+                }
+                let mut last_yaw = 0.0f32;
+                let mut written = Vec::with_capacity(extra);
+                written.push(anchor);
+                for (i, &(when, target_yaw)) in steps.iter().enumerate() {
+                    let target_yaw = crate::math::normalize_angle(target_yaw);
+                    let step = entries[count as usize + i + 1];
+                    if !(guard.write(step + SUBTICK_BUTTON, 0u64)
+                        && guard.write(step + SUBTICK_PRESSED, false)
+                        && guard.write(step + SUBTICK_WHEN, when)
+                        && guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                        && guard.write(step + SUBTICK_PITCH_DELTA, 0.0f32)
+                        && guard.write(
+                            step + SUBTICK_YAW_DELTA,
+                            crate::math::angle_diff(target_yaw, last_yaw),
+                        )
+                        && guard.write(step + PB_HAS_BITS, 0x44u32)
+                        && guard.write(step + PB_CACHED_BITS, 0u32))
+                    {
+                        return false;
+                    }
+                    last_yaw = target_yaw;
+                    written.push(step);
+                }
 
-            let mut discarded = Vec::new();
-            let mut retained = Vec::new();
-            for &step in &entries[..count as usize] {
-                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
-                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
-                if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x5f != 0 {
-                    retained.push(step);
-                } else {
-                    discarded.push(step);
-                }
-            }
-            if retained.len() + extra > MAX_SUBTICK_STEPS as usize {
-                guarded_write(field + REPEATED_COUNT, count);
-                return false;
-            }
-            discarded.retain(|step| !entries[count as usize..].contains(step));
-            for &step in &retained {
-                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
-                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
-                guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
-                guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-                guarded_write(step + PB_HAS_BITS, flags & !0x58);
-                guarded_write(step + PB_CACHED_BITS, 0u32);
-            }
-            let mut last_yaw = 0.0f32;
-            let mut written = Vec::with_capacity(extra);
-            for (i, &(when, target_yaw)) in steps.iter().enumerate() {
-                let target_yaw = crate::math::normalize_angle(target_yaw);
-                if i > 0 && crate::math::angle_diff(target_yaw, last_yaw).abs() < 1e-4 {
-                    discarded.push(entries[count as usize + i]);
-                    continue;
-                }
-                let step = entries[count as usize + i];
-                last_yaw = target_yaw;
-                guarded_write(step + SUBTICK_BUTTON, 0u64);
-                guarded_write(step + SUBTICK_PRESSED, false);
-                guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
-                guarded_write(step + SUBTICK_YAW_DELTA, target_yaw);
-                if i == 0 {
-                    let df = base_axes.0 - initial.0;
-                    let ds = base_axes.1 - initial.1;
-                    guarded_write(step + SUBTICK_ANALOG_FORWARD, [df, ds]);
-                    let mut flags = 0x4u32;
-                    if df != 0.0 {
-                        flags |= 0x8;
+                retained.extend(written);
+                entries = retained;
+                entries.sort_by(|a, b| {
+                    read_command::<f32>(*a + SUBTICK_WHEN)
+                        .unwrap_or(0.0)
+                        .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
+                });
+                // A retained jump/pitch sample can split a planned air interval.
+                // Give that earlier endpoint the interval's yaw too, then emit only
+                // the remaining increment at its original end. Otherwise the first
+                // half would run with the previous interval's direction.
+                let mut accumulated = 0.0f32;
+                for &step in &entries {
+                    let when = read_command::<f32>(step + SUBTICK_WHEN).unwrap_or(0.0);
+                    let target = if when <= 0.0 {
+                        0.0
+                    } else {
+                        steps
+                            .iter()
+                            .find(|sample| sample.0 >= when)
+                            .map_or(last_yaw, |sample| sample.1)
+                    };
+                    let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                    if !(guard.write(
+                        step + SUBTICK_YAW_DELTA,
+                        crate::math::angle_diff(target, accumulated),
+                    ) && guard.write(step + PB_HAS_BITS, flags | 0x40))
+                    {
+                        return false;
                     }
-                    if ds != 0.0 {
-                        flags |= 0x10;
-                    }
-                    if target_yaw.abs() >= 1e-4 {
-                        flags |= 0x40;
-                    }
-                    guarded_write(step + PB_HAS_BITS, flags);
-                } else {
-                    guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-                    guarded_write(step + PB_HAS_BITS, 0x44u32);
+                    accumulated = target;
                 }
-                guarded_write(step + PB_CACHED_BITS, 0u32);
-                written.push(step);
+                let active_count = entries.len();
+                entries.extend(discarded);
+                for (i, step) in entries.into_iter().enumerate() {
+                    if !guard.write(rep + REPEATED_ELEMENTS + i * 8, step) {
+                        return false;
+                    }
+                }
+                if !guard.write(field + REPEATED_COUNT, active_count as i32) {
+                    return false;
+                }
+                self.set_forward_move(base_axes.0)
+                    && self.set_side_move(base_axes.1)
+                    && self.sync_movement_buttons()
+            })();
+            if !result {
+                backup.restore();
             }
-            let restore = entries[count as usize + steps.len()];
-            if last_yaw.abs() >= 1e-4 {
-                guarded_write(restore + SUBTICK_BUTTON, 0u64);
-                guarded_write(restore + SUBTICK_PRESSED, false);
-                guarded_write(restore + SUBTICK_WHEN, LAST_SUBTICK_WHEN);
-                guarded_write(restore + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-                guarded_write(restore + SUBTICK_YAW_DELTA, 0.0f32);
-                guarded_write(restore + PB_HAS_BITS, 0x44u32);
-                guarded_write(restore + PB_CACHED_BITS, 0u32);
-                written.push(restore);
-            } else {
-                discarded.push(restore);
-            }
-
-            retained.extend(written);
-            entries = retained;
-            entries.sort_by(|a, b| {
-                read_command::<f32>(*a + SUBTICK_WHEN)
-                    .unwrap_or(0.0)
-                    .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
-            });
-            let active_count = entries.len();
-            entries.extend(discarded);
-            for (i, step) in entries.into_iter().enumerate() {
-                guarded_write(rep + REPEATED_ELEMENTS + i * 8, step);
-            }
-            guarded_write(field + REPEATED_COUNT, active_count as i32);
-            self.set_forward_move(base_axes.0)
-                && self.set_side_move(base_axes.1)
-                && self.sync_movement_buttons()
+            result
         }
     }
 
@@ -753,30 +1112,29 @@ impl UserCmd {
             if count as usize + needed > MAX_SUBTICK_STEPS as usize {
                 return false;
             }
-            for _ in 0..needed {
-                if !self.push_subtick_button(0, 0.0, false) {
-                    guarded_write(field + REPEATED_COUNT, count);
-                    return false;
+            let backup = CommandStateBackup::capture(self);
+            let written = (|| -> bool {
+                for _ in 0..needed {
+                    if !self.push_subtick_button(0, 0.0, false) {
+                        return false;
+                    }
                 }
-            }
-            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                guarded_write(field + REPEATED_COUNT, count);
-                return false;
-            };
-            let Some(allocated) = (0..needed)
-                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
-                .collect::<Option<Vec<_>>>()
-            else {
-                guarded_write(field + REPEATED_COUNT, count);
-                return false;
-            };
-            output.extend(allocated);
-            let mut entries = old_entries;
-            entries.extend(output);
-            let written =
-                self.write_timed_movement_trajectory(rep, entries, count as usize, moves, initial);
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(allocated) = (0..needed)
+                    .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + (count as usize + i) * 8))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                output.extend(allocated);
+                let mut entries = old_entries;
+                entries.extend(output);
+                self.write_timed_movement_trajectory(rep, entries, count as usize, moves, initial)
+            })();
             if !written {
-                guarded_write(field + REPEATED_COUNT, count);
+                backup.restore();
             }
             written
         }
@@ -819,71 +1177,88 @@ impl UserCmd {
         // Replace movement-owned events on repeated prediction of the same command.
         // Keep action buttons, pitch and unknown fields; retain unused arena objects
         // after the active range so the native repeated-field allocator can reuse them.
-        let mut discarded = Vec::new();
-        let mut retained = Vec::new();
-        for &step in &entries[..count] {
-            let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
-            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
-            if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x1f != 0 {
-                retained.push(step);
-            } else {
-                discarded.push(step);
+        let backup = CommandStateBackup::capture(self);
+        let written = (|| -> bool {
+            let mut discarded = Vec::new();
+            let mut retained = Vec::new();
+            for &step in &entries[..count] {
+                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                if button & !MOVEMENT_DIRECTION_MASK != 0 || flags & !0x1f != 0 {
+                    retained.push(step);
+                } else {
+                    discarded.push(step);
+                }
             }
+            if retained.len() + moves.len() > MAX_SUBTICK_STEPS as usize {
+                return false;
+            }
+            // Reused movement messages must not also survive after the active range:
+            // the native allocator could otherwise hand out a still-active message.
+            discarded.retain(|step| !entries[count..].contains(step));
+            for &step in &retained {
+                let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                if !(guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK)
+                    && guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                    && guarded_write(step + PB_HAS_BITS, flags & !0x18)
+                    && guarded_write(step + PB_CACHED_BITS, 0u32))
+                {
+                    return false;
+                }
+            }
+            let mut previous = initial;
+            for (i, &(when, f, s)) in moves.iter().enumerate() {
+                let step = entries[count as usize + i];
+                if !(guarded_write(step + SUBTICK_BUTTON, 0u64)
+                    && guarded_write(step + SUBTICK_PRESSED, false)
+                    && guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN))
+                    && guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                    && guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32)
+                    && guarded_write(step + PB_CACHED_BITS, 0u32)
+                    && guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32)
+                    && guarded_write(
+                        step + SUBTICK_ANALOG_FORWARD,
+                        [f - previous.0, s - previous.1],
+                    )
+                    && guarded_write(
+                        step + PB_HAS_BITS,
+                        SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+                    ))
+                {
+                    return false;
+                }
+                previous = (f, s);
+            }
+            retained.extend_from_slice(&entries[count..]);
+            entries = retained;
+            let anchor = entries.remove(entries.len() - moves.len());
+            entries.insert(0, anchor);
+            entries.sort_by(|a, b| {
+                read_command::<f32>(*a + SUBTICK_WHEN)
+                    .unwrap_or(0.0)
+                    .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
+            });
+            let active_count = entries.len();
+            entries.extend(discarded);
+            for (i, step) in entries.into_iter().enumerate() {
+                if !guarded_write(rep + REPEATED_ELEMENTS + i * 8, step) {
+                    return false;
+                }
+            }
+            if !guarded_write(
+                self.base() + BASE_SUBTICK_FIELD + REPEATED_COUNT,
+                active_count as i32,
+            ) {
+                return false;
+            }
+            let terminal = *moves.last().unwrap();
+            self.set_forward_move(terminal.1) && self.set_side_move(terminal.2)
+        })();
+        if !written {
+            backup.restore();
         }
-        if retained.len() + moves.len() > MAX_SUBTICK_STEPS as usize {
-            return false;
-        }
-        // Reused movement messages must not also survive after the active range:
-        // the native allocator could otherwise hand out a still-active message.
-        discarded.retain(|step| !entries[count..].contains(step));
-        for &step in &retained {
-            let flags = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(0);
-            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
-            guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
-            guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-            guarded_write(step + PB_HAS_BITS, flags & !0x18);
-            guarded_write(step + PB_CACHED_BITS, 0u32);
-        }
-        let mut previous = initial;
-        for (i, &(when, f, s)) in moves.iter().enumerate() {
-            let step = entries[count as usize + i];
-            guarded_write(step + SUBTICK_BUTTON, 0u64);
-            guarded_write(step + SUBTICK_PRESSED, false);
-            guarded_write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
-            guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-            guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32);
-            guarded_write(step + PB_CACHED_BITS, 0u32);
-            guarded_write(step + SUBTICK_YAW_DELTA, 0.0f32);
-            guarded_write(
-                step + SUBTICK_ANALOG_FORWARD,
-                [f - previous.0, s - previous.1],
-            );
-            guarded_write(
-                step + PB_HAS_BITS,
-                SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
-            );
-            previous = (f, s);
-        }
-        retained.extend_from_slice(&entries[count..]);
-        entries = retained;
-        let anchor = entries.remove(entries.len() - moves.len());
-        entries.insert(0, anchor);
-        entries.sort_by(|a, b| {
-            read_command::<f32>(*a + SUBTICK_WHEN)
-                .unwrap_or(0.0)
-                .total_cmp(&read_command::<f32>(*b + SUBTICK_WHEN).unwrap_or(0.0))
-        });
-        let active_count = entries.len();
-        entries.extend(discarded);
-        for (i, step) in entries.into_iter().enumerate() {
-            guarded_write(rep + REPEATED_ELEMENTS + i * 8, step);
-        }
-        guarded_write(
-            self.base() + BASE_SUBTICK_FIELD + REPEATED_COUNT,
-            active_count as i32,
-        );
-        let terminal = *moves.last().unwrap();
-        self.set_forward_move(terminal.1) && self.set_side_move(terminal.2)
+        written
     }
     /// Only these fields enter the native move-CRC payload.
     pub fn crc_state(self) -> Option<([u64; 3], [u32; 3])> {
@@ -1066,10 +1441,11 @@ impl UserCmd {
             return;
         };
         unsafe {
+            let mut ok = true;
             for i in 0..3 {
                 let address = self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8;
                 if let Some(value) = read_command::<u64>(address) {
-                    guard.write(address, value & !bits);
+                    ok &= guard.write(address, value & !bits);
                 }
             }
             let base = self.base();
@@ -1079,11 +1455,13 @@ impl UserCmd {
             if let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) {
                 for i in 0..3 {
                     if let Some(value) = read_command::<u64>(pb + PB_BUTTON_VALUE + i * 8) {
-                        guard.write(pb + PB_BUTTON_VALUE + i * 8, value & !bits);
+                        ok &= guard.write(pb + PB_BUTTON_VALUE + i * 8, value & !bits);
                     }
                 }
-                set_bits(pb, 7);
-                set_bits(base, BASE_BITS_BUTTON_PB);
+                if ok {
+                    ok &= try_set_bits(pb, 7);
+                    ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
+                }
             }
             let field = base + BASE_SUBTICK_FIELD;
             let count = read_command::<i32>(field + REPEATED_COUNT).unwrap_or(0);
@@ -1100,14 +1478,19 @@ impl UserCmd {
                 if let Some(button) = read_command::<u64>(step + SUBTICK_BUTTON) {
                     if button & bits != 0 {
                         let remaining = button & !bits;
-                        guard.write(step + SUBTICK_BUTTON, remaining);
-                        if remaining == 0 {
-                            guard.write(step + SUBTICK_PRESSED, false);
+                        let wrote = guard.write(step + SUBTICK_BUTTON, remaining);
+                        ok &= wrote;
+                        if wrote {
+                            if remaining == 0 {
+                                ok &= guard.write(step + SUBTICK_PRESSED, false);
+                            }
+                            ok &= try_set_bits(step, 3);
                         }
-                        set_bits(step, 3);
                     }
                 }
             }
+            // Void API retained for callers; write failures are best-effort.
+            let _ = ok;
         }
     }
 
@@ -1238,11 +1621,16 @@ impl UserCmd {
     /// CS2 `sv_legacy_jump 0` modern jump: clears `IN_JUMP` on `CInButtonState` and
     /// appends a clean press+release subtick pair (`0.0` -> `0.999`) on the landing tick.
     pub fn push_subtick_jump_pair(self) -> bool {
+        let backup = unsafe { CommandStateBackup::capture(self) };
         self.clear_button_events(IN_JUMP);
         let scroll = self.set_scroll_button(IN_JUMP, true);
         let pressed = self.append_subtick_button(IN_JUMP, 0.0, true);
         let released = self.append_subtick_button(IN_JUMP, 0.999, false);
-        scroll && pressed && released
+        let ok = scroll && pressed && released;
+        if !ok {
+            unsafe { backup.restore() };
+        }
+        ok
     }
 
     /// air predicted landing uses `(false, Some((true, when)))` so an early prediction
@@ -1261,79 +1649,86 @@ impl UserCmd {
             if base == 0 {
                 return false;
             }
-            let field = base + BASE_SUBTICK_FIELD;
-            let mut step = 0usize;
-            if let Some((_, when)) = edge {
-                let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
-                    return false;
-                };
-                if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
-                    return false;
-                }
-                if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
-                    for i in 0..count as usize {
-                        let Some(candidate) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8)
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                let field = base + BASE_SUBTICK_FIELD;
+                let mut step = 0usize;
+                if let Some((_, when)) = edge {
+                    let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
+                        return false;
+                    };
+                    if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                        return false;
+                    }
+                    if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                        for i in 0..count as usize {
+                            let Some(candidate) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8)
+                            else {
+                                return false;
+                            };
+                            if read_command::<u64>(candidate + SUBTICK_BUTTON) == Some(IN_JUMP)
+                                && read_command::<u32>(candidate + PB_HAS_BITS)
+                                    .is_some_and(|v| v & !7 == 0)
+                            {
+                                step = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if step == 0 {
+                        let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
+                            return false;
+                        };
+                        if !self.push_subtick_button(0, when, false) {
+                            return false;
+                        }
+                        let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                            return false;
+                        };
+                        let Some(allocated) =
+                            read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
                         else {
                             return false;
                         };
-                        if read_command::<u64>(candidate + SUBTICK_BUTTON) == Some(IN_JUMP)
-                            && read_command::<u32>(candidate + PB_HAS_BITS)
-                                .is_some_and(|v| v & !7 == 0)
-                        {
-                            step = candidate;
-                            break;
+                        step = allocated;
+                    }
+                }
+                self.clear_button_events(IN_JUMP);
+                if !self.set_button(IN_JUMP, held) {
+                    return false;
+                }
+                if let Some((pressed, when)) = edge {
+                    let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                        return false;
+                    };
+                    for address in [
+                        self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
+                        pb + PB_BUTTON_VALUE + 8,
+                    ] {
+                        let Some(value) = read_command::<u64>(address) else {
+                            return false;
+                        };
+                        if !guard.write(address, value | IN_JUMP) {
+                            return false;
                         }
                     }
-                }
-                if step == 0 {
-                    let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
-                        return false;
-                    };
-                    if !self.push_subtick_button(0, when, false) {
-                        return false;
-                    }
-                    let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                        return false;
-                    };
-                    let Some(allocated) =
-                        read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
-                    else {
-                        return false;
-                    };
-                    step = allocated;
-                }
-            }
-            self.clear_button_events(IN_JUMP);
-            if !self.set_button(IN_JUMP, held) {
-                return false;
-            }
-            if let Some((pressed, when)) = edge {
-                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
-                    return false;
-                };
-                for address in [
-                    self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
-                    pb + PB_BUTTON_VALUE + 8,
-                ] {
-                    let Some(value) = read_command::<u64>(address) else {
-                        return false;
-                    };
-                    if !guard.write(address, value | IN_JUMP) {
+                    if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
+                        || !guard.write(step + SUBTICK_PRESSED, pressed)
+                        || !guard.write(step + SUBTICK_WHEN, when)
+                        || !guard.write(step + PB_HAS_BITS, 7u32)
+                        || !guard.write(step + PB_CACHED_BITS, 0u32)
+                        || !guard.write(base + PB_CACHED_BITS, 0u32)
+                    {
                         return false;
                     }
                 }
-                if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
-                    || !guard.write(step + SUBTICK_PRESSED, pressed)
-                    || !guard.write(step + SUBTICK_WHEN, when)
-                    || !guard.write(step + PB_HAS_BITS, 7u32)
-                    || !guard.write(step + PB_CACHED_BITS, 0u32)
-                    || !guard.write(base + PB_CACHED_BITS, 0u32)
-                {
-                    return false;
-                }
+                self.sort_subtick_events(&guard)
+            })();
+            if !result {
+                backup.restore();
             }
+            result
         }
-        self.sort_subtick_events(&guard)
     }
 
     pub fn write_jump_cycle(self, down: bool, changed: bool, when: f32, repress: bool) -> bool {
@@ -1380,118 +1775,125 @@ impl UserCmd {
             } else {
                 None
             };
-            let field = self.base() + BASE_SUBTICK_FIELD;
-            let needed = if changed { 1 + usize::from(repress) } else { 0 };
-            let mut steps = [0usize; 2];
-            let mut reserved = 0;
-            let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
-                return false;
-            };
-            if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
-                return false;
-            }
-            if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
-                for i in 0..count as usize {
-                    if reserved == needed {
-                        break;
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                let field = self.base() + BASE_SUBTICK_FIELD;
+                let needed = if changed { 1 + usize::from(repress) } else { 0 };
+                let mut steps = [0usize; 2];
+                let mut reserved = 0;
+                let Some(count) = read_command::<i32>(field + REPEATED_COUNT) else {
+                    return false;
+                };
+                if !(0..=MAX_SUBTICK_STEPS).contains(&count) {
+                    return false;
+                }
+                if let Some(rep) = read_command_ptr(field + REPEATED_REP) {
+                    for i in 0..count as usize {
+                        if reserved == needed {
+                            break;
+                        }
+                        let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                            return false;
+                        };
+                        let bits = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(u32::MAX);
+                        let reusable = bits & !7 == 0
+                            || (native_held.is_some()
+                                && bits & !(7 | SUBTICK_ANALOG_BITS) == 0
+                                && read_command::<[f32; 2]>(step + SUBTICK_ANALOG_FORWARD)
+                                    == Some([0.0; 2]));
+                        if read_command::<u64>(step + SUBTICK_BUTTON) == Some(IN_JUMP) && reusable {
+                            steps[reserved] = step;
+                            reserved += 1;
+                        }
                     }
-                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + i * 8) else {
+                }
+                while reserved < needed {
+                    let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
                         return false;
                     };
-                    let bits = read_command::<u32>(step + PB_HAS_BITS).unwrap_or(u32::MAX);
-                    let reusable = bits & !7 == 0
-                        || (native_held.is_some()
-                            && bits & !(7 | SUBTICK_ANALOG_BITS) == 0
-                            && read_command::<[f32; 2]>(step + SUBTICK_ANALOG_FORWARD)
-                                == Some([0.0; 2]));
-                    if read_command::<u64>(step + SUBTICK_BUTTON) == Some(IN_JUMP) && reusable {
-                        steps[reserved] = step;
-                        reserved += 1;
+                    if !self.push_subtick_button(0, when, false) {
+                        return false;
                     }
+                    let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                        return false;
+                    };
+                    let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                    else {
+                        return false;
+                    };
+                    steps[reserved] = step;
+                    reserved += 1;
                 }
-            }
-            while reserved < needed {
-                let Some(index) = read_command::<i32>(field + REPEATED_COUNT) else {
-                    return false;
-                };
-                if !self.push_subtick_button(0, when, false) {
+                self.clear_button_events(IN_JUMP);
+                if !self.set_button(IN_JUMP, native_held.unwrap_or(down)) {
                     return false;
                 }
-                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                    return false;
-                };
-                let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
-                else {
-                    return false;
-                };
-                steps[reserved] = step;
-                reserved += 1;
-            }
-            self.clear_button_events(IN_JUMP);
-            if !self.set_button(IN_JUMP, native_held.unwrap_or(down)) {
-                return false;
-            }
-            if let Some(masks) = native_masks {
-                let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
-                    return false;
-                };
-                for i in 1..3 {
+                if let Some(masks) = native_masks {
+                    let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                        return false;
+                    };
+                    for i in 1..3 {
+                        for address in [
+                            self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8,
+                            pb + PB_BUTTON_VALUE + i * 8,
+                        ] {
+                            let Some(value) = read_command::<u64>(address) else {
+                                return false;
+                            };
+                            if !guard.write(address, (value & !IN_JUMP) | (masks[i] & IN_JUMP)) {
+                                return false;
+                            }
+                        }
+                    }
+                } else if changed {
+                    let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
+                        return false;
+                    };
                     for address in [
-                        self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + i * 8,
-                        pb + PB_BUTTON_VALUE + i * 8,
+                        self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
+                        pb + PB_BUTTON_VALUE + 8,
                     ] {
                         let Some(value) = read_command::<u64>(address) else {
                             return false;
                         };
-                        if !guard.write(address, (value & !IN_JUMP) | (masks[i] & IN_JUMP)) {
+                        if !guard.write(address, value | IN_JUMP) {
                             return false;
                         }
                     }
                 }
-            } else if changed {
-                let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
-                    return false;
-                };
-                for address in [
-                    self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8,
-                    pb + PB_BUTTON_VALUE + 8,
-                ] {
-                    let Some(value) = read_command::<u64>(address) else {
-                        return false;
-                    };
-                    if !guard.write(address, value | IN_JUMP) {
+                for (i, &step) in steps[..needed].iter().enumerate() {
+                    let release = repress && i == 0;
+                    if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
+                        || !guard.write(step + SUBTICK_PRESSED, !release && down)
+                        || !guard.write(
+                            step + SUBTICK_WHEN,
+                            if release {
+                                (when - 1.0 / 64.0).max(0.0)
+                            } else {
+                                when
+                            },
+                        )
+                        || !guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                        || !guard.write(
+                            step + PB_HAS_BITS,
+                            if native_held.is_some() {
+                                7 | SUBTICK_ANALOG_BITS
+                            } else {
+                                7
+                            },
+                        )
+                        || !guard.write(step + PB_CACHED_BITS, 0u32)
+                    {
                         return false;
                     }
                 }
+                self.sort_subtick_events(&guard)
+            })();
+            if !result {
+                backup.restore();
             }
-            for (i, &step) in steps[..needed].iter().enumerate() {
-                let release = repress && i == 0;
-                if !guard.write(step + SUBTICK_BUTTON, IN_JUMP)
-                    || !guard.write(step + SUBTICK_PRESSED, !release && down)
-                    || !guard.write(
-                        step + SUBTICK_WHEN,
-                        if release {
-                            (when - 1.0 / 64.0).max(0.0)
-                        } else {
-                            when
-                        },
-                    )
-                    || !guard.write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
-                    || !guard.write(
-                        step + PB_HAS_BITS,
-                        if native_held.is_some() {
-                            7 | SUBTICK_ANALOG_BITS
-                        } else {
-                            7
-                        },
-                    )
-                    || !guard.write(step + PB_CACHED_BITS, 0u32)
-                {
-                    return false;
-                }
-            }
+            result
         }
-        self.sort_subtick_events(&guard)
     }
 
     pub fn push_subtick_button(self, button: u64, when: f32, pressed: bool) -> bool {
@@ -1518,8 +1920,13 @@ impl UserCmd {
             return false;
         }
         if allow_reuse {
+            let backup = unsafe { SubtickStateBackup::capture(self.base()) };
             if let Some(written) = self.reuse_button_subtick(button, when, pressed, &guard) {
-                return written && self.sort_subtick_events(&guard);
+                if !written || !self.sort_subtick_events(&guard) {
+                    unsafe { backup.restore() };
+                    return false;
+                }
+                return true;
             }
         }
         if !initialize_subtick() {
@@ -1556,28 +1963,41 @@ impl UserCmd {
                 };
                 step
             };
-            // One guarded OS copy checks the whole live arena message. Avoid
-            // two VirtualQuery walks per reused step on every airborne command.
-            if memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step).is_none() {
+            // One guarded OS copy checks the whole live arena message and keeps
+            // its previous bytes for best-effort rollback. Avoid two VirtualQuery
+            // walks per reused step on every airborne command.
+            let Some(old_step) = memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step) else {
+                return false;
+            };
+            // Preserve the protobuf header/arena, clear the reused payload and flags.
+            // Publish the repeated count only after every payload write succeeded.
+            let wrote_step = guard.write(step + SUBTICK_BUTTON, [0u8; 32])
+                && guard.write(
+                    step + PB_HAS_BITS,
+                    SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
+                )
+                && guard.write(step + SUBTICK_BUTTON, button)
+                && guard.write(step + SUBTICK_PRESSED, pressed)
+                && guard.write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN));
+            if !wrote_step {
+                let _ = guard.write(step, old_step);
+                if !reuse {
+                    let _ = guard.write(field + REPEATED_COUNT, count);
+                }
                 return false;
             }
             if reuse && !guard.write(field + REPEATED_COUNT, count + 1) {
-                return false;
-            }
-            // Preserve the protobuf header/arena, clear the reused payload and flags.
-            guard.write(step + SUBTICK_BUTTON, [0u8; 32]);
-            guard.write(
-                step + PB_HAS_BITS,
-                SUBTICK_BUTTON_BITS | SUBTICK_ANALOG_BITS,
-            );
-            guard.write(step + SUBTICK_BUTTON, button);
-            guard.write(step + SUBTICK_PRESSED, pressed);
-            if !guard.write(step + SUBTICK_WHEN, when.clamp(0.0, LAST_SUBTICK_WHEN)) {
+                let _ = guard.write(step, old_step);
                 return false;
             }
             // Trajectory allocation (button=0) relies on appended indices and
             // sorts after filling all steps. Standalone actions sort here.
-            button == 0 || self.sort_subtick_events(&guard)
+            if button != 0 && !self.sort_subtick_events(&guard) {
+                let _ = guard.write(step, old_step);
+                let _ = guard.write(field + REPEATED_COUNT, count);
+                return false;
+            }
+            true
         }
     }
 
@@ -1693,26 +2113,47 @@ impl UserCmd {
     /// input.cpp:23-106: a stream with no move fields needs a when=0 sync,
     /// including unchanged axes. Producer-owned button/analog steps are retained.
     pub fn publish_movement(self, native: NativeMovement, initial: Option<(f32, f32)>) -> bool {
+        self.publish_movement_outcome(native, initial).published()
+    }
+
+    /// Same publication path as `publish_movement`, returning the exact stage
+    /// outcome for reason-specific diagnostics. `bool` callers keep the old API.
+    pub fn publish_movement_outcome(
+        self,
+        native: NativeMovement,
+        initial: Option<(f32, f32)>,
+    ) -> PublishOutcome {
         let axes = (self.forward_move(), self.side_move());
         if ![axes.0, axes.1].iter().all(|value| value.is_finite()) {
-            return false;
+            return PublishOutcome::NonFiniteAxes;
         }
         let Some(has_moves) = self.has_move_subticks() else {
-            return false;
+            return PublishOutcome::MetadataUnreadable;
         };
         if has_moves {
-            return true;
+            return PublishOutcome::ExistingMoveSubtick;
         }
         let Some(initial) = initial else {
             if self.is_base_movement_owner() {
-                return true;
+                return PublishOutcome::OwnerBaseAxes;
             }
-            self.set_forward_move(native.forward);
-            self.set_side_move(native.side);
-            self.sync_movement_buttons();
-            return false;
+            if crate::mutation::acquire().is_none() {
+                return PublishOutcome::SyncRefusedMutation;
+            }
+            let changed = axes.0 != native.forward || axes.1 != native.side;
+            let forward_ok = self.set_forward_move(native.forward);
+            let side_ok = self.set_side_move(native.side);
+            let buttons_ok = self.sync_movement_buttons();
+            if !(forward_ok && side_ok && buttons_ok) {
+                return PublishOutcome::SyncRefusedWrite;
+            }
+            return if changed {
+                PublishOutcome::NoSeedRestored
+            } else {
+                PublishOutcome::NoSeedUnchanged
+            };
         };
-        self.append_movement_sync(initial)
+        self.append_movement_sync_outcome(initial)
     }
 
     fn has_move_subticks(self) -> Option<bool> {
@@ -1741,33 +2182,42 @@ impl UserCmd {
     }
 
     fn append_movement_sync(self, initial: (f32, f32)) -> bool {
+        self.append_movement_sync_outcome(initial).published()
+    }
+
+    fn append_movement_sync_outcome(self, initial: (f32, f32)) -> PublishOutcome {
         let Some(guard) = crate::mutation::acquire() else {
-            return false;
+            return PublishOutcome::SyncRefusedMutation;
         };
         let count = self.subtick_count();
-        if !(0..MAX_SUBTICK_STEPS).contains(&count)
-            || ![initial.0, initial.1, self.forward_move(), self.side_move()]
-                .iter()
-                .all(|v| v.is_finite())
+        if !(0..MAX_SUBTICK_STEPS).contains(&count) {
+            return PublishOutcome::SyncRefusedCount;
+        }
+        if ![initial.0, initial.1, self.forward_move(), self.side_move()]
+            .iter()
+            .all(|v| v.is_finite())
         {
-            return false;
+            return PublishOutcome::SyncRefusedNonFinite;
         }
         if !self.append_subtick_button(0, 0.0, false) {
-            return false;
+            return PublishOutcome::SyncRefusedAppend;
         }
         unsafe {
             let field = self.base() + BASE_SUBTICK_FIELD;
             let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                return false;
+                return PublishOutcome::SyncRefusedWrite;
             };
             let Some(step) = read_command_ptr(rep + REPEATED_ELEMENTS + count as usize * 8) else {
-                return false;
+                return PublishOutcome::SyncRefusedWrite;
             };
             if !self.write_movement_sync(step, initial, &guard) {
-                return false;
+                return PublishOutcome::SyncRefusedWrite;
             }
         }
-        self.sort_subtick_events(&guard)
+        if !self.sort_subtick_events(&guard) {
+            return PublishOutcome::SyncRefusedSort;
+        }
+        PublishOutcome::SyncAppended
     }
 
     fn write_movement_sync(
@@ -1800,7 +2250,8 @@ impl UserCmd {
     /// - If `subtick_moves_size > 0` and no analog step exists yet, emits a `when=0`
     ///   analog sync step against `initial` impulses so WASD isn't lost.
     /// - Sorts all subtick steps by `when`.
-    /// - Zeroes `base.forwardmove` and `base.leftmove` whenever `subtick_moves_size > 0`.
+    /// - Leaves base `forward_move`/`side_move` untouched (never zeroes them after
+    ///   publishing subtick moves; only `touch_base` marks the base as present).
     pub fn finalize_subtick_cmd(self, initial: Option<(f32, f32)>) {
         self.finalize_subtick_movement(initial, false);
     }
@@ -1899,7 +2350,7 @@ impl UserCmd {
                     return false;
                 };
                 let Some(when) = read_command::<f32>(step + SUBTICK_WHEN)
-                    .filter(|when| when.is_finite() && (0.0..1.0).contains(when))
+                    .filter(|when| when.is_finite() && (0.0..=1.0).contains(when))
                 else {
                     return false;
                 };
@@ -1946,17 +2397,32 @@ impl UserCmd {
         self.set_antiaim_angles_with_fix(angles, true)
     }
 
+    /// Kept for callers that control movement correction separately from history.
+    /// `fix_movement == false` skips axis/rotation correction but still owns all
+    /// existing non-shooting history samples, matching ordinary AA.
     pub fn set_antiaim_angles_with_fix(self, angles: QAngle, fix_movement: bool) -> bool {
-        self.set_antiaim_angles_grounded(angles, fix_movement, true)
+        self.set_antiaim_angles_grounded_with_fix(angles, true, true, fix_movement)
     }
 
     /// Ground-aware AA pose writer (neverlose `usercmd::write_angles` / wallbang `antiaim::correct_movement`):
-    /// directional buttons are only rewritten while grounded; airborne keys must stay as pressed.
+    /// while airborne the held directional button words are left as pressed; corrected
+    /// forward/side axes and rotated subtick events are still written so world movement
+    /// is preserved.
     pub fn set_antiaim_angles_grounded(
         self,
         angles: QAngle,
         history: bool,
         grounded: bool,
+    ) -> bool {
+        self.set_antiaim_angles_grounded_with_fix(angles, history, grounded, true)
+    }
+
+    fn set_antiaim_angles_grounded_with_fix(
+        self,
+        angles: QAngle,
+        history: bool,
+        grounded: bool,
+        fix_movement: bool,
     ) -> bool {
         unsafe {
             let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
@@ -1990,7 +2456,7 @@ impl UserCmd {
                 }
             }
         }
-        self.write_view_angles_ex(angles, history, grounded)
+        self.write_view_angles_ex(angles, history, grounded, fix_movement)
     }
 
     /// Read-only final input-history sample for command lifecycle diagnostics.
@@ -2020,13 +2486,20 @@ impl UserCmd {
             return false;
         }
         unsafe {
-            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
+            let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
+                return false;
+            };
             if count == 0 {
                 // Fresh commands can have no indexed sample. Publish the same
                 // base aim plus an actual attack edge, not an invalid history index.
-                return self.set_base_view_angles(angles)
+                let backup = CommandStateBackup::capture(self);
+                let result = self.set_base_view_angles(angles)
                     && self.press_button(IN_ATTACK)
                     && self.push_subtick_button(IN_ATTACK, 0.0, true);
+                if !result {
+                    backup.restore();
+                }
+                return result;
             }
             if !(1..=MAX_HISTORY_ENTRIES).contains(&count) {
                 return false;
@@ -2049,30 +2522,40 @@ impl UserCmd {
             let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
                 return false;
             };
-            if !guarded_write(self.address + CMD_ATTACK1_HISTORY, index) {
-                return false;
-            }
-            if !self.set_shot_view_angles(angles) {
-                guarded_write(self.address + CMD_ATTACK1_HISTORY, current);
-                return false;
-            }
-            let Some(mut buttons) =
+            let Some(previous_buttons) =
                 read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)
             else {
                 return false;
             };
-            for value in &mut buttons {
-                *value |= IN_ATTACK;
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                if !guarded_write(self.address + CMD_ATTACK1_HISTORY, index) {
+                    return false;
+                }
+                if !self.set_shot_view_angles(angles) {
+                    return false;
+                }
+                let mut buttons = previous_buttons;
+                for value in &mut buttons {
+                    *value |= IN_ATTACK;
+                }
+                if !guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
+                    || !guarded_write(pb + PB_BUTTON_VALUE, buttons)
+                {
+                    return false;
+                }
+                if !try_set_bits(self.address + CMD_MESSAGE, 0x20)
+                    || !try_set_bits(pb, 7)
+                    || !try_set_bits(self.base(), BASE_BITS_BUTTON_PB)
+                {
+                    return false;
+                }
+                true
+            })();
+            if !result {
+                backup.restore();
             }
-            if !guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
-                || !guarded_write(pb + PB_BUTTON_VALUE, buttons)
-            {
-                return false;
-            }
-            set_bits(self.address + CMD_MESSAGE, 0x20);
-            set_bits(pb, 7);
-            set_bits(self.base(), BASE_BITS_BUTTON_PB);
-            true
+            result
         }
     }
 
@@ -2098,7 +2581,7 @@ impl UserCmd {
             let Some(pb) = read_command_ptr(self.base() + BASE_BUTTON_STATE) else {
                 return false;
             };
-            let Some(mut buttons) =
+            let Some(old_buttons) =
                 read_command::<[u64; 3]>(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE)
             else {
                 return false;
@@ -2109,37 +2592,91 @@ impl UserCmd {
                     return false;
                 };
                 for (index, pointers) in entries[..count as usize].iter_mut().enumerate() {
-                    if let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) {
-                        if let Some(angles) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) {
-                            *pointers = (entry, angles);
+                    let last = index + 1 == count as usize;
+                    let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8) else {
+                        if last {
+                            return false;
+                        }
+                        continue;
+                    };
+                    match read_command_ptr(entry + HISTORY_VIEW_ANGLES) {
+                        Some(message) => *pointers = (entry, message),
+                        None if last => return false,
+                        None => {}
+                    }
+                }
+            }
+            let Some(old_cmd_bits) = read_command::<u32>(self.address + CMD_MESSAGE + PB_HAS_BITS)
+            else {
+                return false;
+            };
+            let Some(old_pb_bits) = read_command::<u32>(pb + PB_HAS_BITS) else {
+                return false;
+            };
+            let Some(old_base_bits) = read_command::<u32>(self.base() + PB_HAS_BITS) else {
+                return false;
+            };
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                if count > 0 {
+                    for &(entry, message) in &entries[..count as usize] {
+                        if entry == 0 {
+                            continue;
+                        }
+                        if !guard.write(message + PB_ANGLE_VALUE, [angles.pitch, angles.yaw]) {
+                            return false;
                         }
                     }
-                }
-                for &(entry, message) in &entries[..count as usize] {
-                    if entry == 0 {
-                        continue;
+                    for &(entry, message) in &entries[..count as usize] {
+                        if entry == 0 {
+                            continue;
+                        }
+                        let Some(msg_bits) = read_command::<u32>(message + PB_HAS_BITS) else {
+                            return false;
+                        };
+                        if !guard.write(message + PB_HAS_BITS, msg_bits | 3) {
+                            return false;
+                        }
+                        let Some(entry_bits) = read_command::<u32>(entry + PB_HAS_BITS) else {
+                            return false;
+                        };
+                        if !guard.write(entry + PB_HAS_BITS, entry_bits | HISTORY_BITS_VIEW_ANGLES)
+                        {
+                            return false;
+                        }
                     }
-                    if !guard.write(message + PB_ANGLE_VALUE, [angles.pitch, angles.yaw]) {
+                    if !guard.write(self.address + CMD_ATTACK1_HISTORY, count - 1) {
                         return false;
                     }
-                    set_bits(message, 3);
-                    set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
+                    if !guard.write(
+                        self.address + CMD_MESSAGE + PB_HAS_BITS,
+                        old_cmd_bits | 0x20,
+                    ) {
+                        return false;
+                    }
                 }
-                if !guard.write(self.address + CMD_ATTACK1_HISTORY, count - 1) {
+                let mut buttons = old_buttons;
+                buttons[0] |= IN_ATTACK;
+                buttons[1] |= IN_ATTACK;
+                if !guard.write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
+                    || !guard.write(pb + PB_BUTTON_VALUE, buttons)
+                {
                     return false;
                 }
-                set_bits(self.address + CMD_MESSAGE, 0x20);
+                if !guard.write(pb + PB_HAS_BITS, old_pb_bits | 7)
+                    || !guard.write(
+                        self.base() + PB_HAS_BITS,
+                        old_base_bits | BASE_BITS_BUTTON_PB,
+                    )
+                {
+                    return false;
+                }
+                true
+            })();
+            if !result {
+                backup.restore();
             }
-            buttons[0] |= IN_ATTACK;
-            buttons[1] |= IN_ATTACK;
-            if !guard.write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, buttons)
-                || !guard.write(pb + PB_BUTTON_VALUE, buttons)
-            {
-                return false;
-            }
-            set_bits(pb, 7);
-            set_bits(self.base(), BASE_BITS_BUTTON_PB);
-            true
+            result
         }
     }
 
@@ -2222,43 +2759,58 @@ impl UserCmd {
         }
     }
 
-    /// Changes only the indexed primary-shot sample; unrelated subtick input is preserved.
+    /// Updates the base angles (and, through `set_base_view_angles`, the
+    /// native movement correction and button sync), then writes the indexed
+    /// primary-shot history sample. On failure, best-effort rollback restores
+    /// the previous base angles, history sample, movement axes and buttons.
     pub fn set_shot_view_angles(self, angles: QAngle) -> bool {
-        unsafe {
-            let Some(index) = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY) else {
-                return false;
-            };
-            let history_angles = if index == -1 {
-                None
-            } else {
-                let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
-                if index < 0 || index >= count || count > MAX_HISTORY_ENTRIES {
+        let backup = unsafe { CommandStateBackup::capture(self) };
+        let result = unsafe {
+            (|| -> bool {
+                let Some(index) = read_command::<i32>(self.address + CMD_ATTACK1_HISTORY) else {
+                    return false;
+                };
+                let history_angles = if index == -1 {
+                    None
+                } else {
+                    let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
+                        return false;
+                    };
+                    if index < 0 || index >= count || count > MAX_HISTORY_ENTRIES {
+                        return false;
+                    }
+                    let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                        return false;
+                    };
+                    let Some(entry) =
+                        read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
+                    else {
+                        return false;
+                    };
+                    let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) else {
+                        return false;
+                    };
+                    Some((entry, pb))
+                };
+                if !self.set_base_view_angles(angles) {
                     return false;
                 }
-                let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
-                    return false;
-                };
-                let Some(entry) = read_command_ptr(rep + REPEATED_ELEMENTS + index as usize * 8)
-                else {
-                    return false;
-                };
-                let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) else {
-                    return false;
-                };
-                Some((entry, pb))
-            };
-            if !self.set_base_view_angles(angles) {
-                return false;
-            }
-            if let Some((entry, pb)) = history_angles {
-                if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]) {
-                    return false;
+                if let Some((entry, pb)) = history_angles {
+                    if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll])
+                    {
+                        return false;
+                    }
+                    if !try_set_bits(pb, 7) || !try_set_bits(entry, HISTORY_BITS_VIEW_ANGLES) {
+                        return false;
+                    }
                 }
-                set_bits(pb, 7);
-                set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
-            }
-            true
+                true
+            })()
+        };
+        if !result {
+            unsafe { backup.restore() };
         }
+        result
     }
 
     /// Leaves an existing indexed shot unchanged while selecting a different base pose.
@@ -2320,20 +2872,37 @@ impl UserCmd {
             let Some(pb) = read_command_ptr(base + BASE_VIEW_ANGLES) else {
                 return false;
             };
-            set_bits(pb, 7);
+            // Write the value first; set has-bits only after the guarded write
+            // succeeds. A failed value write leaves metadata untouched; if the
+            // second has-bit fails, the first one is restored best-effort.
+            let Some(previous_bits) = read_command::<u32>(pb + PB_HAS_BITS) else {
+                return false;
+            };
             if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]) {
                 return false;
             }
-            set_bits(base, BASE_BITS_VIEW_ANGLES);
+            if !try_set_bits(pb, 7) {
+                return false;
+            }
+            if !try_set_bits(base, BASE_BITS_VIEW_ANGLES) {
+                let _ = guarded_write(pb + PB_HAS_BITS, previous_bits);
+                return false;
+            }
             true
         }
     }
 
     fn write_view_angles(self, angles: QAngle, history: bool) -> bool {
-        self.write_view_angles_ex(angles, history, true)
+        self.write_view_angles_ex(angles, history, true, true)
     }
 
-    fn write_view_angles_ex(self, angles: QAngle, history: bool, sync_buttons: bool) -> bool {
+    fn write_view_angles_ex(
+        self,
+        angles: QAngle,
+        history: bool,
+        sync_buttons: bool,
+        fix_movement: bool,
+    ) -> bool {
         if ![angles.pitch, angles.yaw, angles.roll]
             .iter()
             .all(|v| v.is_finite())
@@ -2345,41 +2914,68 @@ impl UserCmd {
             if base == 0 {
                 return false;
             }
-            let old = self.view_angles();
-            if old.is_none() {
+            let Some(old) = self.view_angles() else {
+                return false;
+            };
+            let Some(pb) = read_command_ptr(base + BASE_VIEW_ANGLES) else {
+                return false;
+            };
+            if read_command::<u32>(pb + PB_HAS_BITS).is_none() {
                 return false;
             }
-            let mut ok = false;
-            if let Some(pb) = read_command_ptr(base + BASE_VIEW_ANGLES) {
-                set_bits(pb, 7);
-                ok |= guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]);
-            }
-            if !ok {
-                return false;
-            }
-            set_bits(base, BASE_BITS_VIEW_ANGLES);
-
-            let count = read_command::<i32>(self.address + CMD_HISTORY_COUNT).unwrap_or(0);
-            if history && count > 0 {
-                if let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) {
-                    for index in 0..count.min(MAX_HISTORY_ENTRIES) {
-                        let Some(entry) = read_command_ptr(rep + 8 + index as usize * 8) else {
-                            continue;
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                // Guarded value write first; presence bits only after it succeeds.
+                if !guarded_write(pb + PB_ANGLE_VALUE, [angles.pitch, angles.yaw, angles.roll]) {
+                    return false;
+                }
+                if !try_set_bits(pb, 7) || !try_set_bits(base, BASE_BITS_VIEW_ANGLES) {
+                    return false;
+                }
+                if history {
+                    let Some(count) = read_command::<i32>(self.address + CMD_HISTORY_COUNT) else {
+                        return false;
+                    };
+                    if !(0..=MAX_HISTORY_ENTRIES).contains(&count) {
+                        return false;
+                    }
+                    if count > 0 {
+                        let Some(rep) = read_command_ptr(self.address + CMD_HISTORY_REP) else {
+                            return false;
                         };
-                        if let Some(pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES) {
-                            set_bits(entry, HISTORY_BITS_VIEW_ANGLES);
-                            set_bits(pb, 7);
-                            ok &= guarded_write(
-                                pb + PB_ANGLE_VALUE,
+                        for index in 0..count as usize {
+                            let Some(entry) = read_command_ptr(rep + 8 + index as usize * 8) else {
+                                continue;
+                            };
+                            let Some(history_pb) = read_command_ptr(entry + HISTORY_VIEW_ANGLES)
+                            else {
+                                continue;
+                            };
+                            let Some(previous_history_bits) =
+                                read_command::<u32>(history_pb + PB_HAS_BITS)
+                            else {
+                                return false;
+                            };
+                            if read_command::<u32>(entry + PB_HAS_BITS).is_none() {
+                                return false;
+                            }
+                            if !guarded_write(
+                                history_pb + PB_ANGLE_VALUE,
                                 [angles.pitch, angles.yaw, angles.roll],
-                            );
+                            ) {
+                                return false;
+                            }
+                            if !try_set_bits(entry, HISTORY_BITS_VIEW_ANGLES)
+                                || !try_set_bits(history_pb, 7)
+                            {
+                                let _ =
+                                    guarded_write(history_pb + PB_HAS_BITS, previous_history_bits);
+                                return false;
+                            }
                         }
                     }
                 }
-            }
-
-            if ok {
-                if let Some(old) = old {
+                if fix_movement {
                     if let Some((forward, side)) = crate::math::correct_movement(
                         self.forward_move(),
                         self.side_move(),
@@ -2387,16 +2983,21 @@ impl UserCmd {
                         angles.yaw,
                     ) {
                         let limit = forward.abs().max(side.abs()).max(1.0);
-                        ok &= self.set_forward_move(forward / limit);
-                        ok &= self.set_side_move(side / limit);
-                        ok &= self.rotate_movement_events(old.yaw, angles.yaw);
-                        if sync_buttons {
-                            ok &= self.sync_movement_buttons();
+                        if !self.set_forward_move(forward / limit)
+                            || !self.set_side_move(side / limit)
+                            || !self.rotate_movement_events(old.yaw, angles.yaw)
+                            || (sync_buttons && !self.sync_movement_buttons())
+                        {
+                            return false;
                         }
                     }
                 }
+                true
+            })();
+            if !result {
+                backup.restore();
             }
-            ok
+            result
         }
     }
 
@@ -2412,11 +3013,11 @@ impl UserCmd {
                 return false;
             }
             let value = movement_buttons(self.buttons(), forward, side);
-            let ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value)
+            let mut ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value)
                 && guarded_write(pb + PB_BUTTON_VALUE, value);
             if ok {
-                set_bits(pb, 1);
-                set_bits(self.base(), BASE_BITS_BUTTON_PB);
+                ok &= try_set_bits(pb, 1);
+                ok &= try_set_bits(self.base(), BASE_BITS_BUTTON_PB);
             }
             ok
         }
@@ -2443,9 +3044,7 @@ impl UserCmd {
             if !guarded_write(address, values) || !guarded_write(pb + PB_BUTTON_VALUE, values) {
                 return false;
             }
-            set_bits(pb, 7);
-            set_bits(base, BASE_BITS_BUTTON_PB);
-            true
+            try_set_bits(pb, 7) && try_set_bits(base, BASE_BITS_BUTTON_PB)
         }
     }
 
@@ -2470,23 +3069,30 @@ impl UserCmd {
             if !(0..=MAX_STEPS - 2).contains(&count) {
                 return false;
             }
-            // Allocate both messages before touching the trajectory. Allocation failure
-            // leaves only harmless button=0 entries in the arena-owned repeated field.
-            if !self.push_subtick_button(0, 0.0, false)
-                || !self.push_subtick_button(0, LAST_WHEN, false)
-            {
-                return false;
+            // Allocate both messages before touching the trajectory. Any failure
+            // restores the previous count/step bytes best-effort.
+            let backup = CommandStateBackup::capture(self);
+            let written = (|| -> bool {
+                if !self.push_subtick_button(0, 0.0, false)
+                    || !self.push_subtick_button(0, LAST_WHEN, false)
+                {
+                    return false;
+                }
+                let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
+                    return false;
+                };
+                let Some(entries) = (0..count + 2)
+                    .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + i as usize * 8))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                self.write_quantized_frame(rep, entries, yaw)
+            })();
+            if !written {
+                backup.restore();
             }
-            let Some(rep) = read_command_ptr(field + REPEATED_REP) else {
-                return false;
-            };
-            let Some(entries) = (0..count + 2)
-                .map(|i| read_command_ptr(rep + REPEATED_ELEMENTS + i as usize * 8))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            self.write_quantized_frame(rep, entries, yaw)
+            written
         }
     }
 
@@ -2495,49 +3101,63 @@ impl UserCmd {
         if entries.len() < 2 || entries.len() > 32 || !yaw.is_finite() {
             return false;
         }
-        let count = entries.len() - 2;
-        let anchor = entries[count as usize];
-        let restore = entries[count as usize + 1];
-        for &step in &entries[..count as usize] {
-            let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
-                return false;
-            };
-            let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
-            if flags & 1 != 0 && button & MOVEMENT_DIRECTION_MASK != 0 {
-                guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK);
+        let backup = CommandStateBackup::capture(self);
+        let written = (|| -> bool {
+            let count = entries.len() - 2;
+            let anchor = entries[count as usize];
+            let restore = entries[count as usize + 1];
+            for &step in &entries[..count as usize] {
+                let Some(flags) = read_command::<u32>(step + PB_HAS_BITS) else {
+                    return false;
+                };
+                let button = read_command::<u64>(step + SUBTICK_BUTTON).unwrap_or(0);
+                if flags & 1 != 0
+                    && button & MOVEMENT_DIRECTION_MASK != 0
+                    && !guarded_write(step + SUBTICK_BUTTON, button & !MOVEMENT_DIRECTION_MASK)
+                {
+                    return false;
+                }
+                if flags & 0x18 != 0
+                    && !(guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2])
+                        && guarded_write(step + PB_HAS_BITS, flags & !0x18))
+                {
+                    return false;
+                }
+                if !guarded_write(step + PB_CACHED_BITS, 0u32) {
+                    return false;
+                }
             }
-            if flags & 0x18 != 0 {
-                guarded_write(step + SUBTICK_ANALOG_FORWARD, [0.0f32; 2]);
-                guarded_write(step + PB_HAS_BITS, flags & !0x18);
+            for (step, delta) in [(anchor, yaw), (restore, 0.0)] {
+                if !(guarded_write(step + SUBTICK_YAW_DELTA, delta)
+                    && guarded_write(step + PB_HAS_BITS, 0x44u32)
+                    && guarded_write(step + PB_CACHED_BITS, 0u32))
+                {
+                    return false;
+                }
             }
-            guarded_write(step + PB_CACHED_BITS, 0u32);
+            entries.remove(count as usize);
+            entries.insert(0, anchor);
+            // Stable ordering keeps existing equal-time button events in their order.
+            entries.sort_by(|a, b| {
+                let time = |step: usize| {
+                    read_command::<f32>(step + SUBTICK_WHEN)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, LAST_WHEN)
+                };
+                time(*a).total_cmp(&time(*b))
+            });
+            for (i, step) in entries.into_iter().enumerate() {
+                if !guarded_write(rep + REPEATED_ELEMENTS + i * 8, step) {
+                    return false;
+                }
+            }
+            self.set_forward_move(1.0) && self.set_side_move(0.0) && self.sync_movement_buttons()
+        })();
+        if !written {
+            backup.restore();
         }
-        for (step, delta) in [(anchor, yaw), (restore, 0.0)] {
-            if !guarded_write(step + SUBTICK_YAW_DELTA, delta)
-                || !guarded_write(step + PB_HAS_BITS, 0x44u32)
-            {
-                return false;
-            }
-            guarded_write(step + PB_CACHED_BITS, 0u32);
-        }
-        entries.remove(count as usize);
-        entries.insert(0, anchor);
-        // Stable ordering keeps existing equal-time button events in their order.
-        entries.sort_by(|a, b| {
-            let time = |step: usize| {
-                read_command::<f32>(step + SUBTICK_WHEN)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0)
-                    .clamp(0.0, LAST_WHEN)
-            };
-            time(*a).total_cmp(&time(*b))
-        });
-        for (i, step) in entries.into_iter().enumerate() {
-            if !guarded_write(rep + REPEATED_ELEMENTS + i * 8, step) {
-                return false;
-            }
-        }
-        self.set_forward_move(1.0) && self.set_side_move(0.0) && self.sync_movement_buttons()
+        written
     }
 
     fn rotate_movement_events(self, old_yaw: f32, new_yaw: f32) -> bool {
@@ -2604,7 +3224,9 @@ impl UserCmd {
                     if !guarded_write(step + SUBTICK_ANALOG_FORWARD, [f, s]) {
                         return false;
                     }
-                    set_bits(step, 0x18);
+                    if !try_set_bits(step, 0x18) {
+                        return false;
+                    }
                     if directions != 0 {
                         let retained = buttons & !MOVEMENT_DIRECTION_MASK;
                         if !guarded_write(step + SUBTICK_BUTTON, retained) {
@@ -2615,7 +3237,9 @@ impl UserCmd {
                             return false;
                         }
                     }
-                    guarded_write(step + PB_CACHED_BITS, 0u32);
+                    if !guarded_write(step + PB_CACHED_BITS, 0u32) {
+                        return false;
+                    }
                 }
             }
             true
@@ -2632,16 +3256,26 @@ impl UserCmd {
         unsafe {
             let old = self.buttons();
             let changed = old ^ value;
-            let mut ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value);
-            ok |= guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8, changed);
             let base = self.base();
+            let pb = if base != 0 {
+                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                pb
+            } else {
+                0
+            };
+            let mut ok = guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE, value);
+            ok &= guarded_write(self.address + CMD_BUTTONS + CMD_BUTTON_VALUE + 8, changed);
             if base != 0 {
-                if let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) {
-                    set_bits(pb, 0x1);
-                    ok |= guarded_write(pb + PB_BUTTON_VALUE, value);
-                    guarded_write(pb + PB_BUTTON_VALUE + 8, changed);
+                ok &= guarded_write(pb + PB_BUTTON_VALUE, value);
+                ok &= guarded_write(pb + PB_BUTTON_VALUE + 8, changed);
+                if ok {
+                    ok &= try_set_bits(pb, 0x1);
                 }
-                set_bits(base, BASE_BITS_BUTTON_PB);
+                if ok {
+                    ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
+                }
             }
             ok
         }
@@ -2672,7 +3306,9 @@ impl UserCmd {
                     return false;
                 }
             }
-            set_bits(pb, 7);
+            if !try_set_bits(pb, 7) {
+                return false;
+            }
         }
         true
     }
@@ -2707,7 +3343,10 @@ impl UserCmd {
             let mut ok = true;
             let base = self.base();
             let pb = if base != 0 {
-                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                pb
             } else {
                 0
             };
@@ -2728,10 +3367,10 @@ impl UserCmd {
                     ok &= guard.write(address + index * 8, value);
                 }
             }
-            if pb != 0 {
-                set_bits(pb, 7);
+            if ok && pb != 0 {
+                ok &= try_set_bits(pb, 7);
                 if base != 0 {
-                    set_bits(base, BASE_BITS_BUTTON_PB);
+                    ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
                 }
             }
             ok
@@ -2748,7 +3387,10 @@ impl UserCmd {
             let mut ok = true;
             let base = self.base();
             let pb = if base != 0 {
-                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                pb
             } else {
                 0
             };
@@ -2769,10 +3411,10 @@ impl UserCmd {
                     ok &= guard.write(address + index * 8, value);
                 }
             }
-            if pb != 0 {
-                set_bits(pb, 7);
+            if ok && pb != 0 {
+                ok &= try_set_bits(pb, 7);
                 if base != 0 {
-                    set_bits(base, BASE_BITS_BUTTON_PB);
+                    ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
                 }
             }
             ok
@@ -2784,53 +3426,63 @@ impl UserCmd {
     /// `buttons[1]` (`changed = down != was_down`), clears `buttons[2]` for `bit`,
     /// and drops subtick steps for `bit` when `!down`.
     pub fn set_button_transition(self, bit: u64, down: bool, was_down: bool) -> bool {
-        if !down {
-            self.clear_button_events(bit);
-        }
         let Some(guard) = crate::mutation::acquire() else {
             return false;
         };
+        let backup = unsafe { CommandStateBackup::capture(self) };
+        if !down {
+            self.clear_button_events(bit);
+        }
         unsafe {
-            let mut ok = true;
-            let base = self.base();
-            let pb = if base != 0 {
-                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
-            } else {
-                0
-            };
-            let changed_flag = down != was_down;
-            for address in [
-                self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
-                pb + PB_BUTTON_VALUE,
-            ] {
-                if address == PB_BUTTON_VALUE {
-                    continue;
-                }
-                let old_held = read_command::<u64>(address).unwrap_or(0);
-                let old_changed = read_command::<u64>(address + 8).unwrap_or(0);
-                let old_scroll = read_command::<u64>(address + 16).unwrap_or(0);
-                let new_held = if down {
-                    old_held | bit
+            let result = (|| -> bool {
+                let mut ok = true;
+                let base = self.base();
+                let pb = if base != 0 {
+                    let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                        return false;
+                    };
+                    pb
                 } else {
-                    old_held & !bit
+                    0
                 };
-                let new_changed = if changed_flag {
-                    old_changed | bit
-                } else {
-                    old_changed & !bit
-                };
-                let new_scroll = old_scroll & !bit;
-                ok &= guard.write(address, new_held);
-                ok &= guard.write(address + 8, new_changed);
-                ok &= guard.write(address + 16, new_scroll);
-            }
-            if pb != 0 {
-                set_bits(pb, 7);
-                if base != 0 {
-                    set_bits(base, BASE_BITS_BUTTON_PB);
+                let changed_flag = down != was_down;
+                for address in [
+                    self.address + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                    pb + PB_BUTTON_VALUE,
+                ] {
+                    if address == PB_BUTTON_VALUE {
+                        continue;
+                    }
+                    let old_held = read_command::<u64>(address).unwrap_or(0);
+                    let old_changed = read_command::<u64>(address + 8).unwrap_or(0);
+                    let old_scroll = read_command::<u64>(address + 16).unwrap_or(0);
+                    let new_held = if down {
+                        old_held | bit
+                    } else {
+                        old_held & !bit
+                    };
+                    let new_changed = if changed_flag {
+                        old_changed | bit
+                    } else {
+                        old_changed & !bit
+                    };
+                    let new_scroll = old_scroll & !bit;
+                    ok &= guard.write(address, new_held);
+                    ok &= guard.write(address + 8, new_changed);
+                    ok &= guard.write(address + 16, new_scroll);
                 }
+                if ok && pb != 0 {
+                    ok &= try_set_bits(pb, 7);
+                    if base != 0 {
+                        ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
+                    }
+                }
+                ok
+            })();
+            if !result {
+                backup.restore();
             }
-            ok
+            result
         }
     }
 
@@ -2845,7 +3497,10 @@ impl UserCmd {
             let mut ok = true;
             let base = self.base();
             let pb = if base != 0 {
-                read_command_ptr(base + BASE_BUTTON_STATE).unwrap_or(0)
+                let Some(pb) = read_command_ptr(base + BASE_BUTTON_STATE) else {
+                    return false;
+                };
+                pb
             } else {
                 0
             };
@@ -2866,10 +3521,10 @@ impl UserCmd {
                     ok &= guard.write(address + index * 8, value);
                 }
             }
-            if pb != 0 {
-                set_bits(pb, 7);
+            if ok && pb != 0 {
+                ok &= try_set_bits(pb, 7);
                 if base != 0 {
-                    set_bits(base, BASE_BITS_BUTTON_PB);
+                    ok &= try_set_bits(base, BASE_BITS_BUTTON_PB);
                 }
             }
             ok
@@ -2884,11 +3539,12 @@ impl UserCmd {
     pub fn set_forward_move(self, value: f32) -> bool {
         unsafe {
             let base = self.base();
-            if base == 0 || !self.touch_base() {
+            if base == 0 {
                 return false;
             }
-            set_bits(base, BASE_BITS_FORWARD_MOVE);
             guarded_write(base + BASE_FORWARD_MOVE, value)
+                && self.touch_base()
+                && try_set_bits(base, BASE_BITS_FORWARD_MOVE)
         }
     }
 
@@ -2900,11 +3556,12 @@ impl UserCmd {
     pub fn set_side_move(self, value: f32) -> bool {
         unsafe {
             let base = self.base();
-            if base == 0 || !self.touch_base() {
+            if base == 0 {
                 return false;
             }
-            set_bits(base, BASE_BITS_SIDE_MOVE);
             guarded_write(base + BASE_SIDE_MOVE, value)
+                && self.touch_base()
+                && try_set_bits(base, BASE_BITS_SIDE_MOVE)
         }
     }
 
@@ -2919,8 +3576,7 @@ impl UserCmd {
             if base == 0 {
                 return false;
             }
-            set_bits(base, BASE_BITS_UP_MOVE);
-            guarded_write(base + BASE_UP_MOVE, value)
+            guarded_write(base + BASE_UP_MOVE, value) && try_set_bits(base, BASE_BITS_UP_MOVE)
         }
     }
 
@@ -2940,8 +3596,11 @@ impl UserCmd {
             if base == 0 {
                 return false;
             }
-            set_bits(base, BASE_BITS_MOUSE_DX | BASE_BITS_MOUSE_DY);
-            guarded_write(base + BASE_MOUSE_DX, dx) & guarded_write(base + BASE_MOUSE_DY, dy)
+            if !guarded_write(base + BASE_MOUSE_DX, dx) || !guarded_write(base + BASE_MOUSE_DY, dy)
+            {
+                return false;
+            }
+            try_set_bits(base, BASE_BITS_MOUSE_DX) & try_set_bits(base, BASE_BITS_MOUSE_DY)
         }
     }
 
@@ -2956,8 +3615,7 @@ impl UserCmd {
             if base == 0 {
                 return false;
             }
-            set_bits(base, 0x20);
-            guarded_write(base + BASE_CLIENT_TICK, tick)
+            guarded_write(base + BASE_CLIENT_TICK, tick) && try_set_bits(base, 0x20)
         }
     }
 
@@ -3024,6 +3682,96 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn subtick_backup_restores_count_elements_and_step_bytes() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut base = [0u64; 32];
+        let mut rep = [2usize, 0, 0];
+        let mut step_a = [0u64; 8];
+        let mut step_b = [0u64; 8];
+        let base_address = base.as_mut_ptr() as usize;
+        let step_a_address = step_a.as_mut_ptr() as usize;
+        let step_b_address = step_b.as_mut_ptr() as usize;
+        let field = base_address + BASE_SUBTICK_FIELD;
+        let original_a = [0xAAu8; SUBTICK_MESSAGE_SIZE];
+        let original_b = [0xBBu8; SUBTICK_MESSAGE_SIZE];
+        unsafe {
+            rep[1] = step_a_address;
+            rep[2] = step_b_address;
+            memory::write(field + REPEATED_COUNT, 2i32);
+            memory::write(field + REPEATED_REP, rep.as_mut_ptr() as usize);
+            memory::write(step_a_address, original_a);
+            memory::write(step_b_address, original_b);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let backup = SubtickStateBackup::capture(base_address);
+            memory::write(step_a_address, [0u8; SUBTICK_MESSAGE_SIZE]);
+            memory::write(
+                rep.as_mut_ptr() as usize + REPEATED_ELEMENTS,
+                step_b_address,
+            );
+            memory::write(field + REPEATED_COUNT, 1i32);
+            backup.restore();
+            assert_eq!(memory::read::<i32>(field + REPEATED_COUNT), Some(2));
+            assert_eq!(
+                memory::read::<usize>(rep.as_ptr() as usize + REPEATED_ELEMENTS),
+                Some(step_a_address)
+            );
+            assert_eq!(
+                memory::read::<usize>(rep.as_ptr() as usize + REPEATED_ELEMENTS + 8),
+                Some(step_b_address)
+            );
+            assert_eq!(
+                memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step_a_address),
+                Some(original_a)
+            );
+            assert_eq!(
+                memory::read::<[u8; SUBTICK_MESSAGE_SIZE]>(step_b_address),
+                Some(original_b)
+            );
+            memory::write(field + REPEATED_COUNT, 0i32);
+            let zero_backup = SubtickStateBackup::capture(base_address);
+            memory::write(field + REPEATED_COUNT, 1i32);
+            zero_backup.restore();
+            assert_eq!(memory::read::<i32>(field + REPEATED_COUNT), Some(0));
+        }
+    }
+
+    #[test]
+    fn subtick_backup_with_out_of_range_count_does_not_restore_or_panic() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut base = [0u64; 32];
+        let mut rep = [0usize; 2];
+        let base_address = base.as_mut_ptr() as usize;
+        let field = base_address + BASE_SUBTICK_FIELD;
+        unsafe {
+            memory::write(field + REPEATED_COUNT, MAX_SUBTICK_STEPS + 1);
+            memory::write(field + REPEATED_REP, rep.as_mut_ptr() as usize);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let backup = SubtickStateBackup::capture(base_address);
+            memory::write(field + REPEATED_COUNT, 0i32);
+            backup.restore();
+            assert_eq!(memory::read::<i32>(field + REPEATED_COUNT), Some(0));
+        }
+    }
+
     #[test]
     fn ring_cursor_wraps_and_rejects_stale_or_unbuilt_commands() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
@@ -3367,6 +4115,70 @@ mod tests {
         );
         assert_eq!(cmd.forward_move(), 1.0);
     }
+
+    #[test]
+    fn publication_outcomes_name_the_refusing_stage() {
+        let _serial = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let address = command.as_mut_ptr() as usize;
+        let b = base.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(address + CMD_BASE_CMD, b);
+            memory::write(b + BASE_BUTTON_STATE, buttons.as_mut_ptr() as usize);
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mutation::set_allowed(false);
+                BASE_MOVEMENT_OWNER.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+        crate::mutation::set_allowed(false);
+        let cmd = unsafe { UserCmd::from_raw(address).unwrap() };
+        let native = cmd.capture_native_movement().unwrap();
+        assert_eq!(
+            cmd.publish_movement_outcome(native, Some((0.0, 0.0))),
+            PublishOutcome::SyncRefusedMutation
+        );
+        crate::mutation::set_allowed(true);
+        assert_eq!(
+            cmd.publish_movement_outcome(native, None),
+            PublishOutcome::NoSeedUnchanged
+        );
+        unsafe {
+            memory::write(b + BASE_FORWARD_MOVE, f32::NAN);
+        }
+        assert_eq!(
+            cmd.publish_movement_outcome(native, None),
+            PublishOutcome::NonFiniteAxes
+        );
+        unsafe {
+            memory::write(b + BASE_FORWARD_MOVE, 1.0f32);
+        }
+        assert_eq!(
+            cmd.publish_movement_outcome(native, None),
+            PublishOutcome::NoSeedRestored
+        );
+        assert_eq!((cmd.forward_move(), cmd.side_move()), (0.0, 0.0));
+        assert!(cmd.set_forward_move(1.0));
+        cmd.mark_base_movement_owner();
+        assert_eq!(
+            cmd.publish_movement_outcome(native, None),
+            PublishOutcome::OwnerBaseAxes
+        );
+        cmd.clear_base_movement_owner();
+        assert!(cmd.set_forward_move(1.0));
+        assert!(!cmd.publish_movement(native, None));
+        assert_eq!((cmd.forward_move(), cmd.side_move()), (0.0, 0.0));
+        assert!(PublishOutcome::NoSeedUnchanged.is_failure());
+        assert!(!PublishOutcome::NoSeedRestored.published());
+        assert!(PublishOutcome::NoSeedRestored.needs_log());
+    }
 }
 
 #[cfg(test)]
@@ -3449,6 +4261,116 @@ mod shot_history_tests {
             assert_eq!(cmd.subtick_count(), 1);
         });
     }
+    #[test]
+    fn failed_primary_shot_without_history_rolls_back_partial_writes() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 32];
+        let mut base = [0u64; 32];
+        let mut buttons = [0u64; 8];
+        let mut angles = [0u64; 8];
+        let command_ptr = command.as_mut_ptr() as usize;
+        let base_ptr = base.as_mut_ptr() as usize;
+        let buttons_ptr = buttons.as_mut_ptr() as usize;
+        let angles_ptr = angles.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(command_ptr + CMD_BASE_CMD, base_ptr);
+            memory::write(base_ptr + BASE_BUTTON_STATE, buttons_ptr);
+            memory::write(base_ptr + BASE_VIEW_ANGLES, angles_ptr);
+            memory::write(angles_ptr + PB_ANGLE_VALUE, [12.0f32, 17.0, 2.0]);
+            memory::write(angles_ptr + PB_HAS_BITS, 0u32);
+            memory::write(base_ptr + BASE_FORWARD_MOVE, 0.5f32);
+            memory::write(base_ptr + BASE_SIDE_MOVE, -0.25f32);
+            memory::write(base_ptr + PB_HAS_BITS, 0u32);
+            memory::write(command_ptr + CMD_MESSAGE + PB_HAS_BITS, 0u32);
+            memory::write(
+                command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE,
+                [IN_JUMP, 0, IN_DUCK],
+            );
+            memory::write(buttons_ptr + PB_BUTTON_VALUE, [IN_JUMP, 0, IN_DUCK]);
+            memory::write(buttons_ptr + PB_HAS_BITS, 0u32);
+            memory::write(command_ptr + CMD_HISTORY_COUNT, 0i32);
+            memory::write(command_ptr + CMD_ATTACK1_HISTORY, -1i32);
+            memory::write(base_ptr + BASE_SUBTICK_FIELD + REPEATED_COUNT, 0i32);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            let cmd = UserCmd::from_raw(command_ptr).unwrap();
+            // No engine build in tests: the subtick push is refused after base
+            // angles and button words were already written, exercising rollback.
+            assert!(!cmd.set_primary_shot(QAngle::new(4.0, 5.0, 0.0)));
+            assert_eq!(cmd.view_angles(), Some(QAngle::new(12.0, 17.0, 2.0)));
+            assert_eq!(cmd.forward_move(), 0.5);
+            assert_eq!(cmd.side_move(), -0.25);
+            assert_eq!(
+                memory::read::<[u64; 3]>(command_ptr + CMD_BUTTONS + CMD_BUTTON_VALUE),
+                Some([IN_JUMP, 0, IN_DUCK])
+            );
+            assert_eq!(
+                memory::read::<[u64; 3]>(buttons_ptr + PB_BUTTON_VALUE),
+                Some([IN_JUMP, 0, IN_DUCK])
+            );
+            assert_eq!(memory::read::<u32>(angles_ptr + PB_HAS_BITS), Some(0));
+            assert_eq!(memory::read::<u32>(base_ptr + PB_HAS_BITS), Some(0));
+            assert_eq!(memory::read::<u32>(buttons_ptr + PB_HAS_BITS), Some(0));
+            assert_eq!(
+                memory::read::<u32>(command_ptr + CMD_MESSAGE + PB_HAS_BITS),
+                Some(0)
+            );
+            assert_eq!(
+                memory::read::<i32>(command_ptr + CMD_ATTACK1_HISTORY),
+                Some(-1)
+            );
+        }
+    }
+
+    #[test]
+    fn view_angle_writer_rejects_out_of_range_history_count_without_mutation() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_subtick(|cmd, _, _| unsafe {
+            let mut base_angles = [0u64; 8];
+            let mut entry = [0u64; 16];
+            let mut history_angles = [0u64; 8];
+            let mut rep = [0usize; MAX_HISTORY_ENTRIES as usize + 1];
+            let entry_address = entry.as_mut_ptr() as usize;
+            let history_angles_address = history_angles.as_mut_ptr() as usize;
+            let base_angles_address = base_angles.as_mut_ptr() as usize;
+            rep[1] = entry_address;
+            memory::write(cmd.base() + BASE_VIEW_ANGLES, base_angles_address);
+            memory::write(base_angles_address + PB_ANGLE_VALUE, [12.0f32, 17.0, 2.0]);
+            memory::write(base_angles_address + PB_HAS_BITS, 0u32);
+            memory::write(entry_address + PB_HAS_BITS, 0u32);
+            memory::write(entry_address + HISTORY_VIEW_ANGLES, history_angles_address);
+            memory::write(history_angles_address + PB_ANGLE_VALUE, [1.0f32, 2.0, 3.0]);
+            memory::write(history_angles_address + PB_HAS_BITS, 0u32);
+            memory::write(cmd.address() + CMD_HISTORY_COUNT, MAX_HISTORY_ENTRIES + 1);
+            memory::write(cmd.address() + CMD_HISTORY_REP, rep.as_mut_ptr() as usize);
+            assert!(!cmd.set_view_angles(QAngle::new(4.0, 5.0, 0.0)));
+            assert_eq!(cmd.view_angles(), Some(QAngle::new(12.0, 17.0, 2.0)));
+            assert_eq!(
+                memory::read::<u32>(base_angles_address + PB_HAS_BITS),
+                Some(0)
+            );
+            assert_eq!(
+                memory::read::<[f32; 3]>(history_angles_address + PB_ANGLE_VALUE),
+                Some([1.0, 2.0, 3.0])
+            );
+            assert_eq!(memory::read::<u32>(entry_address + PB_HAS_BITS), Some(0));
+            assert_eq!(
+                memory::read::<u32>(history_angles_address + PB_HAS_BITS),
+                Some(0)
+            );
+        });
+    }
+
     #[test]
     fn ordinary_aa_updates_base_and_history_preserves_jump_and_rejects_indexed_shots() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
@@ -4014,19 +4936,21 @@ mod shot_history_tests {
     }
 
     #[test]
-    fn timed_quantized_strafe_writes_absolute_yaw_deltas_and_restores_zero() {
+    fn timed_quantized_strafe_replays_cumulative_yaw_at_segment_ends() {
         let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut command = [0u64; 32];
         let mut base = [0u64; 32];
         let mut buttons = [0u64; 8];
-        let mut steps = [[0u64; 8]; 4];
+        let mut steps = [[0u64; 8]; 5];
         let entries = steps
             .iter_mut()
             .map(|s| s.as_mut_ptr() as usize)
             .collect::<Vec<_>>();
-        let mut rep = [4usize, entries[0], entries[1], entries[2], entries[3]];
+        let mut rep = [
+            5usize, entries[0], entries[1], entries[2], entries[3], entries[4],
+        ];
         let address = command.as_mut_ptr() as usize;
         let base_address = base.as_mut_ptr() as usize;
         unsafe {
@@ -4035,7 +4959,7 @@ mod shot_history_tests {
                 base_address + BASE_BUTTON_STATE,
                 buttons.as_mut_ptr() as usize,
             );
-            memory::write(base_address + BASE_SUBTICK_FIELD + REPEATED_COUNT, 4i32);
+            memory::write(base_address + BASE_SUBTICK_FIELD + REPEATED_COUNT, 5i32);
             memory::write(
                 base_address + BASE_SUBTICK_FIELD + REPEATED_REP,
                 rep.as_mut_ptr() as usize,
@@ -4044,6 +4968,11 @@ mod shot_history_tests {
                 memory::write(step + PB_HAS_BITS, 0x44u32);
                 memory::write(step + SUBTICK_BUTTON, 0u64);
             }
+            let jump = entries[4];
+            memory::write(jump + PB_HAS_BITS, SUBTICK_BUTTON_BITS);
+            memory::write(jump + SUBTICK_BUTTON, IN_JUMP);
+            memory::write(jump + SUBTICK_PRESSED, true);
+            memory::write(jump + SUBTICK_WHEN, 0.125f32);
             struct Reset;
             impl Drop for Reset {
                 fn drop(&mut self) {
@@ -4053,10 +4982,12 @@ mod shot_history_tests {
             crate::mutation::set_allowed(true);
             let _reset = Reset;
             let cmd = UserCmd::from_raw(address).unwrap();
-            let yaw_steps = [(0.0f32, -30.0f32), (0.25, -25.0), (0.5, -20.0)];
+            // Engine replay accumulates yaw; each sample closes its interval.
+            // Equal consecutive targets still need their interval boundary.
+            let yaw_steps = [(0.25f32, -30.0f32), (0.5, -30.0), (1.0, -20.0)];
             assert!(cmd.timed_quantized_strafe_trajectory(&yaw_steps, (0.0, 1.0), (0.0, 0.0)));
-            assert_eq!(cmd.subtick_count(), 4);
-            let written: Vec<(f32, f32)> = rep[1..=4]
+            assert_eq!(cmd.subtick_count(), 5);
+            let written: Vec<(f32, f32)> = rep[1..=5]
                 .iter()
                 .map(|&p| {
                     (
@@ -4065,13 +4996,32 @@ mod shot_history_tests {
                     )
                 })
                 .collect();
-            assert_eq!(written[0], (0.0, -30.0));
-            assert_eq!(written[1], (0.25, -25.0));
-            assert_eq!(written[2], (0.5, -20.0));
-            assert_eq!(written[3], (LAST_SUBTICK_WHEN, 0.0));
+            assert_eq!(written[0], (0.0, 0.0));
+            assert_eq!(
+                written.iter().map(|sample| sample.0).collect::<Vec<_>>(),
+                vec![0.0, 0.125, 0.25, 0.5, 1.0]
+            );
+            let mut accumulated_yaw = 0.0f32;
+            let mut previous_when = 0.0f32;
+            let mut elapsed = 0.0f32;
+            for &(when, delta) in &written[1..] {
+                let expected_yaw = yaw_steps.iter().find(|sample| sample.0 >= when).unwrap().1;
+                accumulated_yaw = crate::math::normalize_angle(accumulated_yaw + delta);
+                assert!((crate::math::angle_diff(accumulated_yaw, expected_yaw)).abs() < 1e-4);
+                elapsed += when - previous_when;
+                previous_when = when;
+            }
+            assert_eq!(
+                elapsed, 1.0,
+                "the last air interval must not fall back to base yaw"
+            );
             assert_eq!(cmd.forward_move(), 0.0);
             assert_eq!(cmd.side_move(), 1.0);
             assert_eq!(cmd.buttons(), IN_MOVELEFT);
+            assert_eq!(memory::read::<u64>(jump + SUBTICK_BUTTON), Some(IN_JUMP));
+            assert_eq!(memory::read::<f32>(jump + SUBTICK_WHEN), Some(0.125));
+            assert!(cmd.timed_quantized_strafe_trajectory(&yaw_steps, (0.0, 1.0), (0.0, 0.0)));
+            assert_eq!(cmd.subtick_count(), 5, "replay must reuse its timeline");
         }
     }
 
@@ -4301,6 +5251,47 @@ mod shot_history_tests {
                 );
             }
             assert_ne!(cmd.buttons() & IN_JUMP, 0);
+        }
+    }
+
+    #[test]
+    fn base_view_angles_only_writes_value_and_presence_bits() {
+        let _mutation_test = crate::mutation::TEST_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut command = [0u64; 16];
+        let mut base = [0u64; 16];
+        let mut angles = [0u64; 8];
+        let command_ptr = command.as_mut_ptr() as usize;
+        let base_ptr = base.as_mut_ptr() as usize;
+        let angles_ptr = angles.as_mut_ptr() as usize;
+        unsafe {
+            memory::write(command_ptr + CMD_BASE_CMD, base_ptr);
+            memory::write(base_ptr + BASE_VIEW_ANGLES, angles_ptr);
+            let cmd = UserCmd::from_raw(command_ptr).unwrap();
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::mutation::set_allowed(false);
+                }
+            }
+            crate::mutation::set_allowed(true);
+            let _reset = Reset;
+            assert!(cmd.write_base_view_angles_only(QAngle::new(12.0, 34.0, 0.0)));
+            assert_eq!(
+                memory::read::<[f32; 3]>(angles_ptr + PB_ANGLE_VALUE),
+                Some([12.0, 34.0, 0.0])
+            );
+            assert_eq!(
+                memory::read::<u32>(angles_ptr + PB_HAS_BITS).unwrap() & 7,
+                7
+            );
+            assert_ne!(
+                memory::read::<u32>(base_ptr + BASE_HAS_BITS).unwrap() & BASE_BITS_VIEW_ANGLES,
+                0
+            );
+            assert!(!cmd.write_base_view_angles_only(QAngle::new(f32::NAN, 0.0, 0.0)));
+            assert_eq!(cmd.view_angles(), Some(QAngle::new(12.0, 34.0, 0.0)));
         }
     }
 }

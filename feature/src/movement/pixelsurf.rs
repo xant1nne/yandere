@@ -17,12 +17,17 @@ const MAX_SURFACE_NORMAL_Z: f32 = 0.7;
 
 const GROUND_TRACE_LENGTH: f32 = 2048.0;
 const GROUND_OFFSET: f32 = 8.0;
-const FORECAST_TICKS: usize = 3;
+const FORECAST_TICKS: usize = 2;
+const FORECAST_PLANE_TOLERANCE: f32 = SCAN_STEP + 0.25;
+const FORECAST_PENETRATION_SLOP: f32 = 0.01;
+const SAME_SURFACE_PLANE_TOLERANCE: f32 = 0.5;
+const MAX_COMMAND_YAW_DELTA: f32 = 22.5;
 const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const TRACE_MASK: u64 = 0x1c3003;
+const MIN_FORECAST_TANGENT_SPEED: f32 = 30.0;
 
 const SLIP_MIN_Z: f32 = -8.293333;
-const SLIP_MAX_Z: f32 = -5.628950;
+const SLIP_MAX_Z: f32 = -5.628_95;
 
 /// `pixel_surf_entry.hpp::pixel_hold_side_keep`: the tangent side stays sticky
 /// across commands of the same wall while it is within this many degrees of the
@@ -52,6 +57,12 @@ fn finite_vec3(value: Vec3) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct SolidBox {
+    min: Vec3,
+    max: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct SurfaceHit {
     point: Vec3,
     normal: Vec3,
@@ -75,8 +86,7 @@ fn classify_surface_hit(
         || !finite_vec3(normal)
         || !fraction.is_finite()
         || !(0.0..1.0).contains(&fraction)
-        || normal.x.hypot(normal.y) < 0.1
-        || normal.z.abs() >= MAX_SURFACE_NORMAL_Z
+        || classify_normal(normal) != NormalClass::Wall
     {
         return None;
     }
@@ -86,6 +96,138 @@ fn classify_surface_hit(
         normal,
         distance,
     })
+}
+
+/// Normal classification used by the pure geometry layer and the native scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalClass {
+    Wall,
+    Floor,
+    Ceiling,
+    Degenerate,
+}
+
+fn classify_normal(normal: Vec3) -> NormalClass {
+    if !finite_vec3(normal) || normal.length() < 1e-4 {
+        return NormalClass::Degenerate;
+    }
+    // Thresholds are defined on a unit normal; do not trust callers' length.
+    let normal = normal.normalized();
+    if normal.z >= MAX_SURFACE_NORMAL_Z {
+        return NormalClass::Floor;
+    }
+    if normal.z <= -MAX_SURFACE_NORMAL_Z {
+        return NormalClass::Ceiling;
+    }
+    if normal.x.hypot(normal.y) < 0.1 {
+        return NormalClass::Degenerate;
+    }
+    NormalClass::Wall
+}
+
+/// Pure swept-hull geometry: sweeps an AABB hull (`mins..maxs` at `origin`)
+/// along `delta` against finite solid boxes (Minkowski expansion + slab test),
+/// classifies each contact and returns the best surfable wall candidate.
+/// Used by deterministic geometry fixtures; live scans use the native hull trace.
+#[allow(dead_code)]
+fn sweep_hull_boxes(
+    origin: Vec3,
+    delta: Vec3,
+    mins: Vec3,
+    maxs: Vec3,
+    boxes: &[SolidBox],
+) -> Option<SurfaceHit> {
+    if !finite_vec3(origin)
+        || !finite_vec3(delta)
+        || !finite_vec3(mins)
+        || !finite_vec3(maxs)
+        || mins.x > maxs.x
+        || mins.y > maxs.y
+        || mins.z > maxs.z
+    {
+        return None;
+    }
+    let mut best: Option<SurfaceHit> = None;
+    let o = [origin.x, origin.y, origin.z];
+    let d = [delta.x, delta.y, delta.z];
+    for solid in boxes {
+        if !finite_vec3(solid.min)
+            || !finite_vec3(solid.max)
+            || solid.min.x > solid.max.x
+            || solid.min.y > solid.max.y
+            || solid.min.z > solid.max.z
+        {
+            continue;
+        }
+        let lo = [
+            solid.min.x - maxs.x,
+            solid.min.y - maxs.y,
+            solid.min.z - maxs.z,
+        ];
+        let hi = [
+            solid.max.x - mins.x,
+            solid.max.y - mins.y,
+            solid.max.z - mins.z,
+        ];
+        let mut t_min = 0.0f32;
+        let mut t_max = 1.0f32;
+        let mut entry: Option<(usize, bool)> = None;
+        let mut valid = true;
+        for axis in 0..3 {
+            if d[axis].abs() < 1e-6 {
+                if o[axis] < lo[axis] || o[axis] > hi[axis] {
+                    valid = false;
+                    break;
+                }
+            } else {
+                let inv = 1.0 / d[axis];
+                let mut t1 = (lo[axis] - o[axis]) * inv;
+                let mut t2 = (hi[axis] - o[axis]) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                // Accept an exact face contact at t=0 when the hull starts on
+                // the boundary moving inward; strictly-inside origins keep
+                // `entry == None` below (overlap is reported as no surf hit).
+                if t1 > t_min || (t1 == t_min && t1 >= 0.0) {
+                    t_min = t1;
+                    entry = Some((axis, d[axis] > 0.0));
+                }
+                if t2 < t_max {
+                    t_max = t2;
+                }
+                if t_min > t_max {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        let Some((axis, positive)) = entry else {
+            continue; // started inside the expanded box
+        };
+        if !valid || t_min < 0.0 || t_min >= 1.0 {
+            continue;
+        }
+        let point = origin.add(delta.scale(t_min));
+        let normal = match (axis, positive) {
+            (0, true) => Vec3::new(-1.0, 0.0, 0.0),
+            (0, false) => Vec3::new(1.0, 0.0, 0.0),
+            (1, true) => Vec3::new(0.0, -1.0, 0.0),
+            (1, false) => Vec3::new(0.0, 1.0, 0.0),
+            (2, true) => Vec3::new(0.0, 0.0, -1.0),
+            _ => Vec3::new(0.0, 0.0, 1.0),
+        };
+        if classify_normal(normal) != NormalClass::Wall {
+            continue;
+        }
+        if let Some(hit) = classify_surface_hit(origin, point, normal, t_min, false) {
+            best = match best {
+                Some(current) => choose_surface_hit(&[current, hit]),
+                None => Some(hit),
+            };
+        }
+    }
+    best
 }
 
 fn choose_surface_hit(hits: &[SurfaceHit]) -> Option<SurfaceHit> {
@@ -99,7 +241,150 @@ fn choose_surface_hit(hits: &[SurfaceHit]) -> Option<SurfaceHit> {
     })
 }
 
-#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct ContactPlane {
+    normal: Vec3,
+    point: Vec3,
+}
+
+/// Wall tangent speed at a point on the wall: the velocity component in the
+/// contact plane, including vertical motion along sloped walls.
+fn tangent_speed(normal: Vec3, velocity: Vec3) -> Option<f32> {
+    if classify_normal(normal) != NormalClass::Wall || !finite_vec3(velocity) {
+        return None;
+    }
+    let unit = normal.normalized();
+    if unit.length_sqr() < 0.99 {
+        return None;
+    }
+    let tangent = velocity.sub(unit.scale(velocity.dot(unit)));
+    let speed = tangent.length();
+    speed.is_finite().then_some(speed)
+}
+
+/// Pure forecast gate: the contact plane must still be reachable on every
+/// predicted tick (rejects one-frame contacts) and the tangential speed along
+/// the wall must stay above `MIN_FORECAST_TANGENT_SPEED` without falling from
+/// the previous tick (rejects walls that would stall or lose surf speed).
+fn forecast_ok(
+    origin: Vec3,
+    velocity: Vec3,
+    gravity: f32,
+    plane: ContactPlane,
+    dt: f32,
+    ticks: usize,
+    tolerance: f32,
+) -> bool {
+    if ticks == 0 {
+        return false;
+    }
+    let Some(initial) = tangent_speed(plane.normal, velocity) else {
+        return false;
+    };
+    if initial < MIN_FORECAST_TANGENT_SPEED {
+        return false;
+    }
+    let mut previous_speed = initial;
+    for tick in 1..=ticks {
+        let Some(point) = forecast_contact(origin, velocity, gravity, plane, dt, tick, tolerance)
+        else {
+            return false;
+        };
+        let Some(speed) = tangent_speed(plane.normal, point.velocity) else {
+            return false;
+        };
+        if speed < MIN_FORECAST_TANGENT_SPEED || speed + 1e-3 < previous_speed {
+            return false;
+        }
+        previous_speed = speed;
+    }
+    true
+}
+
+fn same_surface(a: &SurfaceCandidate, b: &SurfaceCandidate) -> bool {
+    let na = a.normal.normalized();
+    let nb = b.normal.normalized();
+    if na.length_sqr() < 0.99 || nb.length_sqr() < 0.99 || na.dot(nb) <= 0.99 {
+        return false;
+    }
+    // Parallel planes at different offsets are different surfaces.
+    let offset = a.point.sub(b.point).dot(na).abs();
+    offset.is_finite() && offset <= SAME_SURFACE_PLANE_TOLERANCE
+}
+
+/// Maps the chosen world heading onto the nearest W/A/S/D key and returns the
+/// command yaw so `command_yaw + key_angle == target_yaw` while keeping the
+/// command within 22.5 degrees of the camera. A sticky `previous` key that
+/// would exceed that bound (encode_world_wish holds up to 35 degrees) falls
+/// back to the nearest key.
+fn command_wish(
+    target_yaw: f32,
+    view_yaw: f32,
+    previous: i32,
+) -> Option<(super::forecast::WishEncoding, f32)> {
+    let sticky = super::forecast::encode_world_wish(target_yaw, view_yaw, previous)?;
+    let key = if sticky.yaw_delta.abs() > MAX_COMMAND_YAW_DELTA + 1e-4 {
+        super::forecast::encode_world_wish(target_yaw, view_yaw, -1)?
+    } else {
+        sticky
+    };
+    Some((key, normalize_angle(view_yaw + key.yaw_delta)))
+}
+
+fn persistent_surface(
+    samples: &[Option<SurfaceCandidate>; FORECAST_TICKS],
+) -> Option<SurfaceCandidate> {
+    match (
+        samples.first().copied().flatten(),
+        samples.get(1).copied().flatten(),
+    ) {
+        (Some(first), Some(second)) if same_surface(&first, &second) => Some(first),
+        _ => None,
+    }
+}
+
+/// Scans the same center point propagated along the airborne forecast arc for
+/// `FORECAST_TICKS` future samples. Returns the samples, probes consumed and
+/// how many of the samples found a surf wall.
+fn forecast_samples(
+    origin: Vec3,
+    velocity: Vec3,
+    gravity: f32,
+    pawn_address: usize,
+    view_yaw: f32,
+    slipping: bool,
+    turn_angle: f32,
+    previous: Option<HoldLock>,
+) -> ([Option<SurfaceCandidate>; FORECAST_TICKS], u64, u64) {
+    let mut samples: [Option<SurfaceCandidate>; FORECAST_TICKS] = [None; FORECAST_TICKS];
+    let mut probes = 0u64;
+    let mut found = 0u64;
+    for tick in 1..=FORECAST_TICKS {
+        let t = TICK_INTERVAL * tick as f32;
+        let predicted_origin = Vec3::new(
+            origin.x + velocity.x * t,
+            origin.y + velocity.y * t,
+            origin.z + velocity.z * t - 0.5 * gravity * t * t,
+        );
+        let predicted_vel = Vec3::new(velocity.x, velocity.y, velocity.z - gravity * t);
+        let candidate = scan_surfaces(
+            predicted_origin,
+            pawn_address,
+            view_yaw,
+            predicted_vel,
+            slipping,
+            turn_angle,
+            previous,
+        );
+        probes = probes.saturating_add(candidate.probes as u64);
+        if candidate.found {
+            found = found.saturating_add(1);
+            samples[tick - 1] = Some(candidate);
+        }
+    }
+    (samples, probes, found)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ForecastPoint {
     origin: Vec3,
@@ -108,14 +393,16 @@ struct ForecastPoint {
 }
 
 /// Bounded, deterministic kinematic forecast used by the geometry tests. It
-/// deliberately models only gravity and a fixed contact plane; acceleration,
-/// clipping and command encoding belong to later layers.
+/// deliberately models only gravity and a fixed contact plane; the live trace
+/// normal points outward toward the player, so the signed outside distance
+/// `(predicted - point) · normal` must stay on the approach side (`>= 0` within
+/// `FORECAST_PENETRATION_SLOP`) and within the reachable scan range on every
+/// predicted tick.
 fn forecast_contact(
     origin: Vec3,
     velocity: Vec3,
     gravity: f32,
-    normal: Vec3,
-    plane_point: Vec3,
+    plane: ContactPlane,
     dt: f32,
     ticks: usize,
     tolerance: f32,
@@ -123,8 +410,8 @@ fn forecast_contact(
     if ticks == 0
         || !finite_vec3(origin)
         || !finite_vec3(velocity)
-        || !finite_vec3(normal)
-        || !finite_vec3(plane_point)
+        || !finite_vec3(plane.normal)
+        || !finite_vec3(plane.point)
         || !gravity.is_finite()
         || !dt.is_finite()
         || dt <= 0.0
@@ -133,7 +420,7 @@ fn forecast_contact(
     {
         return None;
     }
-    let unit = normal.normalized();
+    let unit = plane.normal.normalized();
     if unit.length_sqr() < 0.99 {
         return None;
     }
@@ -142,13 +429,19 @@ fn forecast_contact(
         .add(velocity.scale(t))
         .add(Vec3::new(0.0, 0.0, -0.5 * gravity * t * t));
     let predicted_velocity = velocity.add(Vec3::new(0.0, 0.0, -gravity * t));
-    let plane_distance = predicted.sub(plane_point).dot(unit).abs();
-    (plane_distance <= tolerance && finite_vec3(predicted) && finite_vec3(predicted_velocity))
-        .then_some(ForecastPoint {
-            origin: predicted,
-            velocity: predicted_velocity,
-            plane_distance,
-        })
+    // Positive = still outside the wall on the approach side. Live trace
+    // normals point outward toward the hull, so the probe direction gives
+    // `normal · direction < 0` and contact geometry projects positive here.
+    let plane_distance = predicted.sub(plane.point).dot(unit);
+    (plane_distance >= -FORECAST_PENETRATION_SLOP
+        && plane_distance <= tolerance
+        && finite_vec3(predicted)
+        && finite_vec3(predicted_velocity))
+    .then_some(ForecastPoint {
+        origin: predicted,
+        velocity: predicted_velocity,
+        plane_distance,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,8 +450,12 @@ struct SurfaceCandidate {
     distance: f32,
     /// World-space hit normal of the nearest scanned wall (valid when `found`).
     normal: Vec3,
+    /// Hull contact point used by the kinematic forecast plane.
+    point: Vec3,
     surface_side: bool,
     found: bool,
+    /// Native probes consumed by the scan that produced this candidate.
+    probes: u32,
 }
 
 impl Default for SurfaceCandidate {
@@ -167,8 +464,10 @@ impl Default for SurfaceCandidate {
             target_yaw: 0.0,
             distance: f32::MAX,
             normal: Vec3::new(0.0, 0.0, 0.0),
+            point: Vec3::new(0.0, 0.0, 0.0),
             surface_side: false,
             found: false,
+            probes: 0,
         }
     }
 }
@@ -189,6 +488,7 @@ struct PixelSurfState {
     last_z: f32,
     active_this_tick: bool,
     hold: HoldLock,
+    key: i32,
 }
 
 impl PixelSurfState {
@@ -198,6 +498,7 @@ impl PixelSurfState {
         self.last_z = 0.0;
         self.active_this_tick = false;
         self.hold = HoldLock::default();
+        self.key = -1;
     }
 }
 
@@ -211,15 +512,26 @@ static STATE: Mutex<PixelSurfState> = Mutex::new(PixelSurfState {
         side: false,
         valid: false,
     },
+    key: -1,
 });
 
 /// Live pixelsurf counters so a surf test is measurable: how many bound ticks
-/// ran, how many found a wall, how many wrote angles, and how many were refused.
+/// ran, how many probes/candidates/forecasts were evaluated, how many wrote
+/// angles, were refused, or handed control back to the regular pipeline.
+/// Semantics are per evaluation, not strictly per tick: `candidate` counts each
+/// current/forecast/ground hit, `found` counts forecast-accepted candidates
+/// that produced a chosen wall, and `forecast_reject` can increment twice in a
+/// tick when both the current-wall forecast and the ground fallback reject.
 static PS_TICKS: AtomicU64 = AtomicU64::new(0);
+static PS_PROBES: AtomicU64 = AtomicU64::new(0);
+static PS_CANDIDATE: AtomicU64 = AtomicU64::new(0);
 static PS_FOUND: AtomicU64 = AtomicU64::new(0);
+static PS_FORECAST_OK: AtomicU64 = AtomicU64::new(0);
+static PS_FORECAST_REJECT: AtomicU64 = AtomicU64::new(0);
 static PS_WRITES: AtomicU64 = AtomicU64::new(0);
 static PS_FAILS: AtomicU64 = AtomicU64::new(0);
 static PS_SILENT: AtomicU64 = AtomicU64::new(0);
+static PS_HANDBACK: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn normalize_angle(mut angle: f32) -> f32 {
@@ -237,12 +549,25 @@ pub fn turn_angle_for_speed(speed: f32, slipping: bool) -> f32 {
     if speed < 60.0 {
         return 10.0;
     }
-    let ratio = (if slipping { 30.006001 } else { 29.933001 }) / speed;
+    let ratio = (if slipping { 30.006 } else { 29.933 }) / speed;
     ratio.clamp(-1.0, 1.0).asin() * RAD_TO_DEG
 }
 
 pub fn reset_detection() {
     STATE.lock().reset_detection();
+}
+
+/// Clears active/hold/key state when the command pipeline short-circuits before
+/// `on_create_move` can run, and counts the hand-back once if we were active.
+pub fn reset_for_skipped_tick() {
+    crate::misc::camera::cancel_silent_view();
+    let was_active = {
+        let mut state = STATE.lock();
+        let was_active = state.active_this_tick;
+        state.reset_detection();
+        was_active
+    };
+    note_handback(was_active);
 }
 
 pub fn active_this_tick() -> bool {
@@ -251,12 +576,17 @@ pub fn active_this_tick() -> bool {
 
 pub(super) fn diagnostics() -> String {
     format!(
-        "pixel_surf=[ticks:{} found:{} wrote:{} fail:{} silent:{}]",
+        "pixel_surf=[ticks:{} probes:{} candidate:{} found:{} forecast_ok:{} forecast_reject:{} wrote:{} fail:{} silent:{} handback:{}]",
         PS_TICKS.swap(0, Ordering::Relaxed),
+        PS_PROBES.swap(0, Ordering::Relaxed),
+        PS_CANDIDATE.swap(0, Ordering::Relaxed),
         PS_FOUND.swap(0, Ordering::Relaxed),
+        PS_FORECAST_OK.swap(0, Ordering::Relaxed),
+        PS_FORECAST_REJECT.swap(0, Ordering::Relaxed),
         PS_WRITES.swap(0, Ordering::Relaxed),
         PS_FAILS.swap(0, Ordering::Relaxed),
         PS_SILENT.swap(0, Ordering::Relaxed),
+        PS_HANDBACK.swap(0, Ordering::Relaxed),
     )
 }
 
@@ -378,7 +708,9 @@ fn scan_surfaces(
     let (mins, maxs) = super::bhop::engine_hull_bounds(pawn_address, raw_bounds);
     let mask = super::bhop::pawn_interact_mask(pawn_address);
     let mut nearest: Option<SurfaceHit> = None;
+    let mut probes = 0u32;
     let mut probe_dir = |direction: Vec3| {
+        probes = probes.saturating_add(1);
         let delta = Vec3::new(direction.x * SCAN_STEP, direction.y * SCAN_STEP, 0.0);
         let Some(hit) =
             trace::player_bbox_trace_with_mask(scan_origin, delta, mins, maxs, pawn_address, mask)
@@ -409,11 +741,13 @@ fn scan_surfaces(
     for direction in DIRECTIONS {
         probe_dir(direction);
     }
+    best.probes = probes;
     let Some(nearest) = nearest else {
         return best;
     };
     let best_normal = nearest.normal;
     best.distance = nearest.distance;
+    best.point = nearest.point;
     best.found = true;
     match hold_heading(
         best_normal,
@@ -434,21 +768,32 @@ fn scan_surfaces(
     best
 }
 
+#[inline]
+fn note_handback(was_active: bool) {
+    if was_active {
+        PS_HANDBACK.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Runs the pixelsurf controller for one `CreateMove` tick.
 /// Returns `true` if pixelsurf took control of movement/angles this tick.
 pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &MutationGuard) -> bool {
-    {
+    let was_active = {
         let mut state = STATE.lock();
+        let was_active = state.active_this_tick;
         state.active_this_tick = false;
         if !enabled {
             state.reset_detection();
+            note_handback(was_active);
             return false;
         }
-    }
+        was_active
+    };
     PS_TICKS.fetch_add(1, Ordering::Relaxed);
 
     let Some(pawn) = (unsafe { Pawn::local() }) else {
         reset_detection();
+        note_handback(was_active);
         return false;
     };
     let health = pawn.health().unwrap_or(0);
@@ -456,23 +801,28 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     let grounded = super::bhop::pre_original_grounded().unwrap_or(flags & FL_ONGROUND != 0);
     if health <= 0 || grounded {
         reset_detection();
+        note_handback(was_active);
         return false;
     }
     if blocked_move_type(pawn.move_type()) {
         reset_detection();
+        note_handback(was_active);
         return false;
     }
 
     let Some(origin) = pawn.origin() else {
         reset_detection();
+        note_handback(was_active);
         return false;
     };
     let Some(velocity) = pawn.velocity() else {
         reset_detection();
+        note_handback(was_active);
         return false;
     };
     if !finite_vec3(origin) || !finite_vec3(velocity) {
         reset_detection();
+        note_handback(was_active);
         return false;
     }
     let Some(angles) = crate::misc::camera::real_view()
@@ -480,14 +830,17 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         .or_else(|| cmd.view_angles())
     else {
         reset_detection();
+        note_handback(was_active);
         return false;
     };
     if !angles.pitch.is_finite() || !angles.yaw.is_finite() || !angles.roll.is_finite() {
         reset_detection();
+        note_handback(was_active);
         return false;
     }
     if !trace::available() {
         reset_detection();
+        note_handback(was_active);
         return false;
     }
 
@@ -496,11 +849,12 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     let current_yaw = normalize_angle(angles.yaw);
     let slipping = velocity.z >= SLIP_MIN_Z && velocity.z <= SLIP_MAX_Z;
     let turn_angle = turn_angle_for_speed(speed, slipping);
-    let previous = {
+    let (previous, previous_key) = {
         let state = STATE.lock();
-        state.hold.valid.then_some(state.hold)
+        (state.hold.valid.then_some(state.hold), state.key)
     };
 
+    let mut probes = 0u64;
     let mut best = scan_surfaces(
         origin,
         pawn.address,
@@ -510,48 +864,97 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         turn_angle,
         previous,
     );
+    probes += best.probes as u64;
+    if best.found {
+        PS_CANDIDATE.fetch_add(1, Ordering::Relaxed);
+    }
 
-    if !best.found {
-        // Multi-tick kinematic lookahead along the player's actual airborne arc so
-        // pixel surf locks onto an upcoming wall/ledge right before arrival.
-        let gravity = super::impls::strafe_physics(pawn).gravity;
-        for tick in 1..=FORECAST_TICKS {
-            let t = TICK_INTERVAL * tick as f32;
-            let predicted_origin = Vec3::new(
-                origin.x + velocity.x * t,
-                origin.y + velocity.y * t,
-                origin.z + velocity.z * t - 0.5 * gravity * t * t,
-            );
-            let predicted_vel = Vec3::new(velocity.x, velocity.y, velocity.z - gravity * t);
-            let candidate = scan_surfaces(
-                predicted_origin,
-                pawn.address,
-                current_yaw,
-                predicted_vel,
-                slipping,
-                turn_angle,
-                previous,
-            );
-            if candidate.found {
-                best = candidate;
-                break;
-            }
+    // Bounded two-tick kinematic lookahead along the actual airborne arc. Every
+    // chosen wall — including one already found by the current scan — must
+    // persist on both future ticks, keep the same surface, and retain tangential
+    // speed along the wall.
+    let gravity = super::impls::strafe_physics(pawn).gravity;
+    let (samples, sample_probes, sample_found) = forecast_samples(
+        origin,
+        velocity,
+        gravity,
+        pawn.address,
+        current_yaw,
+        slipping,
+        turn_angle,
+        previous,
+    );
+    probes += sample_probes;
+    PS_CANDIDATE.fetch_add(sample_found, Ordering::Relaxed);
+    let persistent = persistent_surface(&samples);
+    if best.found {
+        let plane = ContactPlane {
+            normal: best.normal,
+            point: best.point,
+        };
+        let accepted = persistent.is_some_and(|first| {
+            same_surface(&best, &first)
+                && forecast_ok(
+                    origin,
+                    velocity,
+                    gravity,
+                    plane,
+                    TICK_INTERVAL,
+                    FORECAST_TICKS,
+                    FORECAST_PLANE_TOLERANCE,
+                )
+        });
+        if accepted {
+            PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
+            PS_FOUND.fetch_add(1, Ordering::Relaxed);
+        } else {
+            PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
+            best = SurfaceCandidate::default();
         }
+    } else if let Some(first) = persistent {
+        let plane = ContactPlane {
+            normal: first.normal,
+            point: first.point,
+        };
+        if forecast_ok(
+            origin,
+            velocity,
+            gravity,
+            plane,
+            TICK_INTERVAL,
+            FORECAST_TICKS,
+            FORECAST_PLANE_TOLERANCE,
+        ) {
+            best = first;
+            PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
+            PS_FOUND.fetch_add(1, Ordering::Relaxed);
+        } else {
+            PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if samples.iter().any(Option::is_some) {
+        // Samples existed but did not form a persistent same-surface contact.
+        PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
     }
 
     if !best.found {
+        // Continuity probe for the same tick: keep the current airborne
+        // velocity/gravity forecast and prior hold lock while moving the scan
+        // origin to the ground offset; this is not a grounded simulation claim.
         let ground_delta = Vec3::new(0.0, 0.0, -GROUND_TRACE_LENGTH);
         if let Some(ground_trace) =
             trace::trace_checked(origin, ground_delta, pawn.address, TRACE_MASK)
         {
-            if ground_trace.fraction < 1.0 && !ground_trace.all_solid {
+            if ground_trace.fraction < 1.0
+                && !ground_trace.all_solid
+                && classify_normal(ground_trace.normal) == NormalClass::Floor
+            {
                 let ground_distance = GROUND_TRACE_LENGTH * ground_trace.fraction;
                 let grounded_origin = Vec3::new(
                     origin.x,
                     origin.y,
                     origin.z - ground_distance + GROUND_OFFSET,
                 );
-                best = scan_surfaces(
+                let ground_candidate = scan_surfaces(
                     grounded_origin,
                     pawn.address,
                     current_yaw,
@@ -560,9 +963,49 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
                     turn_angle,
                     previous,
                 );
+                probes += ground_candidate.probes as u64;
+                if ground_candidate.found {
+                    PS_CANDIDATE.fetch_add(1, Ordering::Relaxed);
+                    let (ground_samples, ground_probes, ground_found) = forecast_samples(
+                        grounded_origin,
+                        velocity,
+                        gravity,
+                        pawn.address,
+                        current_yaw,
+                        slipping,
+                        turn_angle,
+                        previous,
+                    );
+                    probes += ground_probes;
+                    PS_CANDIDATE.fetch_add(ground_found, Ordering::Relaxed);
+                    let ground_persistent = persistent_surface(&ground_samples);
+                    let plane = ContactPlane {
+                        normal: ground_candidate.normal,
+                        point: ground_candidate.point,
+                    };
+                    if ground_persistent.is_some_and(|first| {
+                        same_surface(&ground_candidate, &first)
+                            && forecast_ok(
+                                grounded_origin,
+                                velocity,
+                                gravity,
+                                plane,
+                                TICK_INTERVAL,
+                                FORECAST_TICKS,
+                                FORECAST_PLANE_TOLERANCE,
+                            )
+                    }) {
+                        best = ground_candidate;
+                        PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
+                        PS_FOUND.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
     }
+    PS_PROBES.fetch_add(probes, Ordering::Relaxed);
 
     let dropping = velocity.z <= -NOTIFY_REARM_SPEED;
     if !best.found {
@@ -574,19 +1017,95 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         state.last_z = velocity.z;
         // The wall lock only survives while a wall keeps being scanned.
         state.hold = HoldLock::default();
+        state.key = -1;
+        drop(state);
+        note_handback(was_active);
         return false;
     }
 
-    {
+    let Some((encoding, command_yaw)) = command_wish(best.target_yaw, current_yaw, previous_key)
+    else {
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
         let mut state = STATE.lock();
-        state.surf_ticks += 1;
+        state.active_this_tick = false;
+        state.hold = HoldLock::default();
+        state.key = -1;
+        drop(state);
+        note_handback(was_active);
+        return false;
+    };
+
+    // Compute the notification transition without committing it; state is only
+    // advanced after every command write succeeds.
+    let (next_surf_ticks, next_notified) = {
+        let state = STATE.lock();
+        let surf_ticks = state.surf_ticks + 1;
         let horizontal = velocity.z.abs() <= NOTIFY_HORIZONTAL_Z;
         let entered_from_fall = state.last_z <= -NOTIFY_FALL_SPEED;
-        if !state.notified
-            && (entered_from_fall || horizontal || state.surf_ticks >= NOTIFY_SURF_TICKS)
-        {
-            state.notified = true;
+        let notified =
+            state.notified || entered_from_fall || horizontal || surf_ticks >= NOTIFY_SURF_TICKS;
+        (surf_ticks, notified)
+    };
+
+    let previous_angles = cmd.view_angles();
+    let target_angles = QAngle::new(current_pitch, command_yaw, 0.0);
+    if !cmd.write_base_view_angles_only(target_angles) {
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
+        let mut state = STATE.lock();
+        state.active_this_tick = false;
+        state.hold = HoldLock::default();
+        state.key = -1;
+        drop(state);
+        note_handback(was_active);
+        return false;
+    }
+    let previous_forward = cmd.forward_move();
+    let previous_side = cmd.side_move();
+    let mut movement_ok = cmd.clear_analog_movement_events();
+    movement_ok &= cmd.set_forward_move(encoding.forward);
+    movement_ok &= cmd.set_side_move(encoding.left);
+    let movement_buttons = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
+    // Replace only directional bits/events; jump, crouch and other user input
+    // edges stay untouched.
+    cmd.clear_button_events(movement_buttons);
+    for (bit, active) in [
+        (IN_FORWARD, encoding.forward > 0.0),
+        (IN_BACK, encoding.forward < 0.0),
+        (IN_MOVELEFT, encoding.left > 0.0),
+        (IN_MOVERIGHT, encoding.left < 0.0),
+    ] {
+        if active {
+            movement_ok &= cmd.set_button(bit, true);
         }
+    }
+    if !movement_ok {
+        // Best-effort rollback of the fields we can restore; never report
+        // exclusive ownership after a partial command write. Rollback write
+        // failures are not observable through the void/boolean usercmd API and
+        // are not counted separately (the tick is already reported as failed;
+        // directional button bits/subtick events cleared above are not restored
+        // and button-event cleanup itself is void/best-effort).
+        let _ = cmd.set_forward_move(previous_forward);
+        let _ = cmd.set_side_move(previous_side);
+        if let Some(previous_angles) = previous_angles {
+            let _ = cmd.write_base_view_angles_only(previous_angles);
+        }
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
+        let mut state = STATE.lock();
+        state.active_this_tick = false;
+        state.hold = HoldLock::default();
+        state.key = -1;
+        drop(state);
+        note_handback(was_active);
+        return false;
+    }
+    // The base axes are the whole steer. Keep the Command pipeline: finalize from
+    // zeroing them or swapping in the native analog stream this tick.
+    cmd.mark_base_movement_owner();
+    {
+        let mut state = STATE.lock();
+        state.surf_ticks = next_surf_ticks;
+        state.notified = next_notified;
         state.last_z = velocity.z;
         state.active_this_tick = true;
         state.hold = HoldLock {
@@ -594,39 +1113,12 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
             side: best.surface_side,
             valid: true,
         };
+        state.key = encoding.index;
     }
-
-    let target_angles = QAngle::new(current_pitch, best.target_yaw, 0.0);
     if silent {
         crate::misc::camera::request_silent_view();
         PS_SILENT.fetch_add(1, Ordering::Relaxed);
     }
-    PS_FOUND.fetch_add(1, Ordering::Relaxed);
-    if !cmd.write_base_view_angles_only(target_angles) {
-        PS_FAILS.fetch_add(1, Ordering::Relaxed);
-        let mut state = STATE.lock();
-        state.active_this_tick = false;
-        state.hold = HoldLock::default();
-        return false;
-    }
-    cmd.clear_analog_movement_events();
-    let move_right = best.surface_side ^ slipping;
-    cmd.set_forward_move(0.0);
-    cmd.set_side_move(if move_right { -1.0 } else { 1.0 });
-
-    let movement_buttons = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
-    cmd.clear_button_events(movement_buttons);
-    cmd.set_button(
-        if move_right {
-            IN_MOVERIGHT
-        } else {
-            IN_MOVELEFT
-        },
-        true,
-    );
-    // The base axes are the whole steer. Keep the Command pipeline: finalize from
-    // zeroing them or swapping in the native analog stream this tick.
-    cmd.mark_base_movement_owner();
 
     PS_WRITES.fetch_add(1, Ordering::Relaxed);
     true
@@ -717,16 +1209,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(choose_surface_hit(&[far, near]), Some(near));
+        // Equal distance: prefer the surface whose unit normal has the larger
+        // horizontal component (flatter wall over a more sloped one).
+        let sloped = classify_surface_hit(
+            Vec3::default(),
+            Vec3::new(0.8, 0.0, 0.6),
+            Vec3::new(0.8, 0.0, 0.6),
+            0.5,
+            false,
+        )
+        .unwrap();
+        assert!((sloped.distance - 1.0).abs() < 1e-4);
+        assert_eq!(choose_surface_hit(&[sloped, near]), Some(near));
     }
 
     #[test]
     fn forecast_keeps_tangent_contact_and_rejects_a_large_gap() {
+        // Live trace convention: outward normal points toward the hull/player.
+        let wall = ContactPlane {
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            point: Vec3::new(0.0, 0.0, 0.0),
+        };
         let contact = forecast_contact(
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(0.0, 100.0, 0.0),
             800.0,
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 0.0),
+            wall,
             1.0 / 64.0,
             2,
             0.01,
@@ -734,17 +1242,32 @@ mod tests {
         .expect("tangent contact");
         assert!(contact.origin.y > 3.0);
         assert!(contact.velocity.z < 0.0);
-        assert!(contact.plane_distance <= 0.01);
+        assert!(contact.plane_distance.abs() <= 0.01);
 
+        let gap = ContactPlane {
+            point: Vec3::new(2.0, 0.0, 0.0),
+            ..wall
+        };
         assert!(forecast_contact(
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(0.0, 100.0, 0.0),
             800.0,
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(2.0, 0.0, 0.0),
+            gap,
             1.0 / 64.0,
             2,
             0.01,
+        )
+        .is_none());
+        // Crossing to the far side of the plane is penetration, not contact,
+        // even inside the live scan-range tolerance.
+        assert!(forecast_contact(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 50.0, 0.0),
+            800.0,
+            gap,
+            1.0 / 64.0,
+            2,
+            FORECAST_PLANE_TOLERANCE,
         )
         .is_none());
     }
@@ -756,8 +1279,8 @@ mod tests {
         let slip = turn_angle_for_speed(250.0, true);
         let normal = turn_angle_for_speed(250.0, false);
         assert!(slip > normal);
-        assert!((slip - (30.006001_f32 / 250.0).asin() * RAD_TO_DEG).abs() < 1e-4);
-        assert!((normal - (29.933001_f32 / 250.0).asin() * RAD_TO_DEG).abs() < 1e-4);
+        assert!((slip - (30.006_f32 / 250.0).asin() * RAD_TO_DEG).abs() < 1e-4);
+        assert!((normal - (29.933_f32 / 250.0).asin() * RAD_TO_DEG).abs() < 1e-4);
     }
 
     #[test]
@@ -810,5 +1333,261 @@ mod tests {
             None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn swept_hull_geometry_hits_corners_and_rejects_floors_ceilings_and_gaps() {
+        let mins = Vec3::new(-8.0, -8.0, -8.0);
+        let maxs = Vec3::new(8.0, 8.0, 8.0);
+        let corner = SolidBox {
+            min: Vec3::new(10.0, 5.0, 0.0),
+            max: Vec3::new(20.0, 15.0, 20.0),
+        };
+        let origin = Vec3::new(0.0, 0.0, 10.0);
+        let hit = sweep_hull_boxes(origin, Vec3::new(4.0, 0.0, 0.0), mins, maxs, &[corner])
+            .expect("swept hull catches a wall corner even when a point ray misses");
+        assert!((hit.distance - 2.0).abs() < 1e-4);
+        assert!((hit.point.x - 2.0).abs() < 1e-4);
+        assert!(hit.normal.dot(Vec3::new(-1.0, 0.0, 0.0)) > 0.999);
+
+        // Short sweep stops before the expanded corner wall.
+        assert!(
+            sweep_hull_boxes(origin, Vec3::new(1.0, 0.0, 0.0), mins, maxs, &[corner]).is_none()
+        );
+        // Narrow hull passes through the gap beside the corner.
+        let narrow_min = Vec3::new(-2.0, -2.0, -2.0);
+        let narrow_max = Vec3::new(2.0, 2.0, 2.0);
+        assert!(sweep_hull_boxes(
+            origin,
+            Vec3::new(30.0, 0.0, 0.0),
+            narrow_min,
+            narrow_max,
+            &[corner]
+        )
+        .is_none());
+
+        let floor = SolidBox {
+            min: Vec3::new(-10.0, -10.0, -10.0),
+            max: Vec3::new(10.0, 10.0, 0.0),
+        };
+        assert!(
+            sweep_hull_boxes(origin, Vec3::new(0.0, 0.0, -20.0), mins, maxs, &[floor]).is_none()
+        );
+        let ceiling = SolidBox {
+            min: Vec3::new(-10.0, -10.0, 20.0),
+            max: Vec3::new(10.0, 10.0, 30.0),
+        };
+        assert!(
+            sweep_hull_boxes(origin, Vec3::new(0.0, 0.0, 20.0), mins, maxs, &[ceiling]).is_none()
+        );
+    }
+
+    #[test]
+    fn forecast_gate_requires_persistent_contact_and_tangent_speed() {
+        let dt = TICK_INTERVAL;
+        // Live trace convention: wall on +X, outward normal -X.
+        let wall = ContactPlane {
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            point: Vec3::new(0.0, 0.0, 0.0),
+        };
+        // Velocity runs along the +Y wall tangent: contact persists and keeps speed.
+        assert!(forecast_ok(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            800.0,
+            wall,
+            dt,
+            FORECAST_TICKS,
+            0.01,
+        ));
+        // Low tangential speed would stall the surf and is rejected.
+        assert!(!forecast_ok(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            800.0,
+            wall,
+            dt,
+            FORECAST_TICKS,
+            0.01,
+        ));
+        // Upward tangent motion loses speed under gravity over the forecast.
+        assert!(!forecast_ok(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 80.0),
+            800.0,
+            wall,
+            dt,
+            FORECAST_TICKS,
+            0.01,
+        ));
+        // Live scan geometry: hull center x=0, wall face contact at x=2 with
+        // outward normal -X is 2 units outside the hull and inside live range.
+        let live_wall = ContactPlane {
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            point: Vec3::new(2.0, 0.0, 0.0),
+        };
+        let live_contact = forecast_contact(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            800.0,
+            live_wall,
+            dt,
+            1,
+            FORECAST_PLANE_TOLERANCE,
+        )
+        .expect("outside approach side accepted at live tolerance");
+        assert!((live_contact.plane_distance - 2.0).abs() < 1e-4);
+        // Wall reached only on the first forecast tick (x=1.5625 outside x=2,
+        // then x=3.125 on tick 2) is rejected even at the live scan tolerance.
+        let onward = live_wall;
+        assert!(!forecast_ok(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 50.0, 0.0),
+            800.0,
+            onward,
+            dt,
+            FORECAST_TICKS,
+            FORECAST_PLANE_TOLERANCE,
+        ));
+    }
+
+    #[test]
+    fn command_wish_keeps_command_near_view_and_world_wish_exact() {
+        let (key, command_yaw) = command_wish(100.0, 80.0, -1).expect("wish encoding");
+        let world = normalize_angle(command_yaw + key.left.atan2(key.forward).to_degrees());
+        assert!((world - 100.0).abs() < 1e-3, "world={world}");
+        assert!(normalize_angle(command_yaw - 80.0).abs() <= 22.5 + 1e-3);
+        let (key, command_yaw) = command_wish(100.0, 10.0, -1).expect("wish encoding");
+        assert_eq!(key.forward, 0.0);
+        assert_eq!(key.left, 1.0);
+        assert!((command_yaw - 10.0).abs() < 1e-3);
+        // Sticky key 1 (45 deg) would deviate -25 deg from the view; the command
+        // must fall back to the nearest key and still reconstruct the world wish.
+        let (sticky, command_yaw) = command_wish(100.0, 80.0, 1).expect("sticky encoding");
+        assert_ne!(sticky.index, 1);
+        let world = normalize_angle(command_yaw + sticky.left.atan2(sticky.forward).to_degrees());
+        assert!((world - 100.0).abs() < 1e-3, "world={world}");
+        assert!(normalize_angle(command_yaw - 80.0).abs() <= MAX_COMMAND_YAW_DELTA + 1e-3);
+    }
+
+    #[test]
+    fn surface_identity_checks_normal_and_plane_offset() {
+        let base = SurfaceCandidate {
+            normal: Vec3::new(1.0, 0.0, 0.0),
+            point: Vec3::new(4.0, 0.0, 0.0),
+            found: true,
+            ..Default::default()
+        };
+        let same = SurfaceCandidate {
+            point: Vec3::new(4.0, 3.0, -2.0),
+            ..base
+        };
+        assert!(same_surface(&base, &same));
+        let offset = SurfaceCandidate {
+            normal: Vec3::new(1.0, 0.0, 0.0),
+            point: Vec3::new(4.6, 0.0, 0.0),
+            found: true,
+            ..Default::default()
+        };
+        assert!(!same_surface(&base, &offset));
+        let rotated = SurfaceCandidate {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            ..base
+        };
+        assert!(!same_surface(&base, &rotated));
+    }
+
+    #[test]
+    fn geometry_classifies_scaled_normals_and_boundary_contacts() {
+        assert_eq!(
+            classify_normal(Vec3::new(0.0, 0.0, 5.0)),
+            NormalClass::Floor
+        );
+        let hit = classify_surface_hit(
+            Vec3::default(),
+            Vec3::default(),
+            Vec3::new(3.0, 0.0, 0.0),
+            0.0,
+            false,
+        )
+        .expect("zero-fraction face contact");
+        assert_eq!(hit.distance, 0.0);
+        let mins = Vec3::new(-8.0, -8.0, -8.0);
+        let maxs = Vec3::new(8.0, 8.0, 8.0);
+        let wall = SolidBox {
+            min: Vec3::new(8.0, -16.0, -16.0),
+            max: Vec3::new(20.0, 16.0, 16.0),
+        };
+        let face = sweep_hull_boxes(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            mins,
+            maxs,
+            &[wall],
+        )
+        .expect("contact beginning on the expanded face");
+        assert!(face.distance < 1e-4);
+        assert!(sweep_hull_boxes(
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            mins,
+            maxs,
+            &[wall],
+        )
+        .is_none());
+        assert!(sweep_hull_boxes(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            mins,
+            maxs,
+            &[wall],
+        )
+        .is_none());
+        // A low box below the hull's vertical span is an unhit ledge/step.
+        let low = SolidBox {
+            min: Vec3::new(10.0, -16.0, -20.0),
+            max: Vec3::new(20.0, 16.0, 0.0),
+        };
+        assert!(sweep_hull_boxes(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            mins,
+            maxs,
+            &[low],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn skipped_tick_resets_active_hold_key_and_counts_handback_once() {
+        let handbacks_before = PS_HANDBACK.load(Ordering::Relaxed);
+        crate::misc::camera::request_silent_view();
+        assert!(crate::misc::camera::silent_view_requested());
+        {
+            let mut state = STATE.lock();
+            state.active_this_tick = true;
+            state.surf_ticks = 3;
+            state.notified = true;
+            state.key = 7;
+            state.hold = HoldLock {
+                normal: Vec3::new(-1.0, 0.0, 0.0),
+                side: true,
+                valid: true,
+            };
+        }
+        reset_for_skipped_tick();
+        {
+            let state = STATE.lock();
+            assert!(!state.active_this_tick);
+            assert_eq!(state.surf_ticks, 0);
+            assert!(!state.notified);
+            assert_eq!(state.key, -1);
+            assert!(!state.hold.valid);
+        }
+        assert!(!crate::misc::camera::silent_view_requested());
+        assert_eq!(PS_HANDBACK.load(Ordering::Relaxed), handbacks_before + 1);
+        // A second skipped tick without a new active tick must not double count.
+        reset_for_skipped_tick();
+        assert_eq!(PS_HANDBACK.load(Ordering::Relaxed), handbacks_before + 1);
     }
 }

@@ -1,8 +1,9 @@
-// Config: build 14201; include/engine/{cbaseusercmdpb,cinbuttonstatepb,cmsgqangle}.h.
+// Config: build 14202; include/engine/{cbaseusercmdpb,cinbuttonstatepb,cmsgqangle}.h.
 // Copy overload RVA 0x1234180: (ArenaStringPtr*, const MSVC string*, arena*).
 // The helper COPIES its source. A borrowed MSVC string avoids a temporary native allocation.
 use super::{
-    read_command, read_command_ptr, set_bits, UserCmd, BASE_BITS_BUTTON_PB, BASE_BITS_VIEW_ANGLES,
+    read_command, read_command_ptr, try_set_bits, UserCmd, BASE_BITS_BUTTON_PB,
+    BASE_BITS_VIEW_ANGLES,
 };
 use crate::{memory, modules, mutation, pattern};
 use std::sync::OnceLock;
@@ -15,7 +16,7 @@ use yandere_config::signatures::SIG_CMD_SET_MESSAGE_DATA;
 const PAYLOAD_CAPACITY: usize = 64;
 const NEW_BUTTONS_RVA: usize = 0x4f8c80;
 const NEW_ANGLES_RVA: usize = 0x674510;
-const GET_ANGLES_RVA: usize = 0xb6ba40;
+const GET_ANGLES_RVA: usize = 0xb6ba70;
 type AllocateFn = unsafe extern "system" fn(usize) -> usize;
 type GetAnglesFn = unsafe extern "system" fn(usize, i32) -> usize;
 static CONSTRUCTORS: OnceLock<(AllocateFn, AllocateFn)> = OnceLock::new();
@@ -195,11 +196,11 @@ fn ensure_messages_with(
             };
             if !guard.write(pb + PB_BUTTON_VALUE, values)
                 || !guard.write(base + BASE_BUTTON_STATE, pb)
+                || !try_set_bits(pb, 7)
+                || !try_set_bits(base, BASE_BITS_BUTTON_PB)
             {
                 return false;
             }
-            set_bits(pb, 7);
-            set_bits(base, BASE_BITS_BUTTON_PB);
         }
         if angles.is_none() {
             let Some(values) = view().filter(|v| v.iter().all(|f| f.is_finite())) else {
@@ -210,11 +211,11 @@ fn ensure_messages_with(
             };
             if !guard.write(pb + PB_ANGLE_VALUE, values)
                 || !guard.write(base + BASE_VIEW_ANGLES, pb)
+                || !try_set_bits(pb, 7)
+                || !try_set_bits(base, BASE_BITS_VIEW_ANGLES)
             {
                 return false;
             }
-            set_bits(pb, 7);
-            set_bits(base, BASE_BITS_VIEW_ANGLES);
         }
         true
     }
@@ -237,11 +238,12 @@ pub fn finalize(cmd: UserCmd) -> bool {
         let Some((payload, length)) = encode(values, angles) else {
             return false;
         };
-        if !guard.write(buttons + PB_BUTTON_VALUE, values) {
+        if !guard.write(buttons + PB_BUTTON_VALUE, values)
+            || !try_set_bits(buttons, 7)
+            || !try_set_bits(base, BASE_BITS_BUTTON_PB | 1)
+        {
             return false;
         }
-        set_bits(buttons, 7);
-        set_bits(base, BASE_BITS_BUTTON_PB | 1);
         let borrowed = BorrowedString {
             data: payload.as_ptr(),
             padding: 0,

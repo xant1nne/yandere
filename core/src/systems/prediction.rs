@@ -1,4 +1,4 @@
-// Config: engine2.dll build 14201 (verified offline 2026-12-05, count=1 each).
+// Config: engine2.dll build 14202; signature/RVA/slot aliases verified offline 2026-12-18.
 // Engine prediction helper:
 // runs CS2's own `ClientSidePrediction(CLIENT_COMMAND_TICK)` before `CreateMove`
 // so movement features (bhop, etc.) see the predicted pawn flags/velocity/origin.

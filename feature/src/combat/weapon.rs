@@ -1,4 +1,4 @@
-// Config: native accuracy functions uniquely matched on build 14201 by audit_camera.mjs.
+// Config: native accuracy functions verified against build 14202 patterns and local PE.
 // Schema field offsets resolve by class/name, never by a guessed numeric fallback.
 use super::math::{Ballistics, Spread};
 use parking_lot::Mutex;
@@ -34,9 +34,9 @@ pub fn penetration_parameters() -> Option<(u32, f32, f32, f32, f32)> {
     }
 }
 const GET_INACCURACY_RVA: usize = 0x80BEB0;
-const GET_SEED_RVA: usize = 0xD20E30;
+const GET_SEED_RVA: usize = 0xD20E60;
 const GET_AIM_PUNCH_RVA: usize = 0x853020;
-const CALCULATE_SPREAD_RVA: usize = 0xD216F0;
+const CALCULATE_SPREAD_RVA: usize = 0xD21720;
 const SCHEMA_SCOPE_SLOT: usize = 13;
 const SCHEMA_CLASS_SLOT: usize = 2;
 const SCHEMA_FIELD_COUNT: usize = 0x24;

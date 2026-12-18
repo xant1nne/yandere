@@ -1,11 +1,11 @@
-// Config: verified locally in engine2.dll build 14201; no guessed vtable calls.
+// Config: verified against engine2.dll build 14202 (2026-12-18).
 use crate::{memory, modules};
 use std::ffi::CString;
 use std::sync::OnceLock;
 const EXECUTE_SLOT: usize = 51;
-const EXECUTE_RVA: usize = 0x738D0;
+const EXECUTE_RVA: usize = 0x73890;
 const LEVEL_SLOT: usize = 65;
-const LEVEL_RVA: usize = 0x74020;
+const LEVEL_RVA: usize = 0x73FE0;
 
 static LEVEL_FN: OnceLock<Option<(usize, usize)>> = OnceLock::new();
 

@@ -48,12 +48,17 @@ fn enemy_eye_yaw(address: usize) -> f32 {
 }
 
 fn run_knifebot(cmd: UserCmd, state: &GameState, silent: bool) -> Option<Decision> {
-    let eye = UserCmd::local_eye_position()?;
+    let Some(eye) = UserCmd::local_eye_position() else {
+        super::report_non_scan(Reason::ViewUnknown);
+        return None;
+    };
     let snapshot = state.snapshot();
     if snapshot.local_address == 0 || !snapshot.local_alive {
+        super::report_non_scan(Reason::InvalidSnapshot);
         return None;
     }
     let mut best: Option<(f32, KnifeAttack, QAngle, Vec3, super::Target)> = None;
+    let mut trace_unavailable = false;
     for player in &snapshot.players {
         if !player.alive || !player.enemy || player.address == snapshot.local_address {
             continue;
@@ -80,6 +85,7 @@ fn run_knifebot(cmd: UserCmd, state: &GameState, silent: bool) -> Option<Decisio
         let Some(hit) =
             yandere_core::trace::shot_trace_checked(eye, center.sub(eye), snapshot.local_address)
         else {
+            trace_unavailable = true;
             continue;
         };
         if hit.hit_entity != player.address && hit.fraction < 0.95 {
@@ -97,11 +103,17 @@ fn run_knifebot(cmd: UserCmd, state: &GameState, silent: bool) -> Option<Decisio
             best = Some((dist, attack, angles, center, tgt));
         }
     }
-    let (_, attack, angles, point, tgt) = best?;
+    let Some((_, attack, angles, point, tgt)) = best else {
+        super::report_non_scan(if trace_unavailable {
+            Reason::TraceUnknown
+        } else {
+            Reason::NoTarget
+        });
+        return None;
+    };
     let want = angles.normalized();
-    if silent {
-        crate::misc::camera::request_silent_view();
-    } else if !super::silent::apply_angles(want) {
+    if !silent && !super::silent::apply_angles(want) {
+        super::report_non_scan(Reason::WriteFailed);
         return Some(Decision {
             fire: false,
             target: Some(tgt),
@@ -116,15 +128,34 @@ fn run_knifebot(cmd: UserCmd, state: &GameState, silent: bool) -> Option<Decisio
         KnifeAttack::Primary => IN_ATTACK,
         KnifeAttack::Secondary => IN_ATTACK2,
     };
+    let previous_angles = cmd.view_angles();
+    let button_was_pressed = cmd.buttons() & button != 0;
     let written = cmd.set_shot_view_angles(want)
         && cmd.press_button(button)
         && cmd.push_subtick_button(button, 0.0, true);
+    if !written {
+        // Best-effort rollback so a failed later write cannot leave the attack
+        // button or base angles from a chain that reports WriteFailed.
+        // Limitations: when the attack button was already held its changed-edge
+        // bits/appended subtick step are not restored, and the movement axes and
+        // rotated subtick events changed by `set_shot_view_angles` are not undone
+        // by the base-angle-only restore below.
+        if !button_was_pressed {
+            let _ = cmd.set_button(button, false);
+            cmd.clear_button_events(button);
+        }
+        if let Some(previous_angles) = previous_angles {
+            let _ = cmd.write_base_view_angles_only(previous_angles);
+        }
+    } else if silent {
+        crate::misc::camera::request_silent_view();
+    }
     let reason = if written {
         Reason::Ready
     } else {
         Reason::WriteFailed
     };
-    super::report(reason);
+    super::report_non_scan(reason);
     Some(Decision {
         fire: written,
         target: Some(tgt),
@@ -199,10 +230,12 @@ pub fn evaluate(state: &GameState, tick: u32) -> Decision {
 
 fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision {
     let Some(settings) = state.try_settings() else {
+        super::report_non_scan(Reason::Disabled);
         return Decision::default();
     };
     let rb = &settings.combat.ragebot;
     if !rb.enabled {
+        super::report_non_scan(Reason::Disabled);
         return Decision::default();
     }
     let group = active_group(rb);
@@ -234,18 +267,10 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
         },
         lethal_damage: group.lethal_damage,
         extrapolation_ticks: if group.extrapolation {
-            let base = group.extrapolation_ticks;
-            let adapted = if group.ping_extrapolation {
-                let ping_ms = state.snapshot().local_ping;
-                let ping_ticks = ((ping_ms as f32 * 0.5) / 15.625).round() as i32;
-                base.max(ping_ticks)
-            } else {
-                base
-            };
-            adapted.clamp(
-                super::math::MIN_EXTRAPOLATION_TICKS,
-                super::math::MAX_EXTRAPOLATION_TICKS,
-            ) as usize
+            super::lagcomp::extrapolation_ticks(
+                group.extrapolation_ticks,
+                state.snapshot().local_ping,
+            )
         } else {
             0
         },
@@ -282,6 +307,7 @@ pub fn run(
     strafe: &mut crate::movement::QuantizedStrafe,
 ) -> Option<Decision> {
     let Some(settings) = state.try_settings() else {
+        super::report_non_scan(Reason::Disabled);
         return None;
     };
     let rb = &settings.combat.ragebot;
@@ -307,7 +333,10 @@ pub fn run(
     if weapon_def != Some(64) {
         AUTO_REVOLVER.lock().reset();
     }
-    weapon_def.and_then(group_index_for_weapon)?;
+    if weapon_def.and_then(group_index_for_weapon).is_none() {
+        super::report_non_scan(Reason::WeaponUnknown);
+        return None;
+    }
     let group = active_group(rb);
     let stop_options = AutoStopOptions {
         ground: group.autostop,
@@ -392,6 +421,7 @@ pub fn run(
 
     if !auto_fire && cmd.buttons() & IN_ATTACK == 0 {
         apply_auto_revolver(false);
+        super::report_non_scan(Reason::Disabled);
         return None;
     }
 
@@ -533,9 +563,27 @@ pub fn run(
     }
 
     if silent {
+        let written = if auto_fire {
+            cmd.set_primary_shot(want)
+        } else {
+            cmd.set_shot_view_angles(want)
+        };
+        if !written {
+            apply_auto_revolver(false);
+            decision.fire = false;
+            decision.reason = Reason::WriteFailed;
+            super::report(decision.reason);
+            return Some(decision);
+        }
         crate::misc::camera::request_silent_view();
+        apply_auto_revolver(true);
+        super::antiaim::after_rage_shot(cmd, state, want);
+        if let Some(target) = decision.target {
+            crate::event_feed::note_intent(target.address);
+        }
+        return Some(decision);
     }
-    if !silent && !super::silent::apply_angles(want) {
+    if !super::silent::apply_angles(want) {
         decision.fire = false;
         decision.reason = Reason::WriteFailed;
         super::report(decision.reason);

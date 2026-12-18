@@ -16,24 +16,24 @@ static PROFILE_STRAFE_US: AtomicU64 = AtomicU64::new(0);
 static PROFILE_STRAFE_MAX: AtomicU64 = AtomicU64::new(0);
 static PROFILE_STRAFE_CALLS: AtomicU64 = AtomicU64::new(0);
 pub fn profile_summary() -> String {
-    let commands = PROFILE_COMMANDS.swap(0, Ordering::Relaxed).max(1);
-    let runs = PROFILE_EVAL_CALLS.swap(0, Ordering::Relaxed).max(1);
-    let legit_runs = PROFILE_LEGIT_CALLS.swap(0, Ordering::Relaxed).max(1);
-    let strafe_runs = PROFILE_STRAFE_CALLS.swap(0, Ordering::Relaxed).max(1);
+    let commands = PROFILE_COMMANDS.swap(0, Ordering::Relaxed);
+    let runs = PROFILE_EVAL_CALLS.swap(0, Ordering::Relaxed);
+    let legit_runs = PROFILE_LEGIT_CALLS.swap(0, Ordering::Relaxed);
+    let strafe_runs = PROFILE_STRAFE_CALLS.swap(0, Ordering::Relaxed);
+    let avg = |sum: u64, calls: u64| if calls > 0 { sum / calls } else { 0 };
     format!(
-        "cmd_stage move_avg={}us eval_avg={}us eval_max={}us runs={} legit_avg={}us legit_max={}us strafe_publish_avg={}us strafe_publish_max={}us status={} {} {} {} | {} | {}",
-        PROFILE_MOVE_US.swap(0, Ordering::Relaxed) / commands,
-        PROFILE_EVAL_US.swap(0, Ordering::Relaxed) / runs,
+        "cmd_stage move_avg={}us eval_avg={}us eval_max={}us runs={} legit_avg={}us legit_max={}us strafe_publish_avg={}us strafe_publish_max={}us status={} {} {} | {} | {}",
+        avg(PROFILE_MOVE_US.swap(0, Ordering::Relaxed), commands),
+        avg(PROFILE_EVAL_US.swap(0, Ordering::Relaxed), runs),
         PROFILE_EVAL_MAX.swap(0, Ordering::Relaxed),
         runs,
-        PROFILE_LEGIT_US.swap(0, Ordering::Relaxed) / legit_runs,
+        avg(PROFILE_LEGIT_US.swap(0, Ordering::Relaxed), legit_runs),
         PROFILE_LEGIT_MAX.swap(0, Ordering::Relaxed),
-        PROFILE_STRAFE_US.swap(0, Ordering::Relaxed) / strafe_runs,
+        avg(PROFILE_STRAFE_US.swap(0, Ordering::Relaxed), strafe_runs),
         PROFILE_STRAFE_MAX.swap(0, Ordering::Relaxed),
         yandere_core::state::combat_status(),
         super::weapon::diagnostics(),
         super::trace_diagnostics(),
-        crate::movement::strafe_diagnostics(),
         super::lagcomp::diagnostics(),
         super::antiaim::diagnostics()
     )
@@ -85,6 +85,7 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
                 || misc.movement.fast_ladder
                 || misc.movement.edgestop
                 || misc.movement.auto_peek
+                || settings.combat.quickpeek.enabled
                 || misc.movement.slow_walk
                 || settings.combat.ragebot.enabled
                 || settings.combat.antiaim.enabled
@@ -174,6 +175,23 @@ mod command_gate_tests {
         assert!(needs_command_data(&settings, 0));
     }
     #[test]
+    fn quick_peek_requests_commands_only_when_writes_allowed() {
+        let mut settings = yandere_config::Settings::default();
+        settings.combat.ragebot.enabled = false;
+        settings.combat.antiaim.enabled = false;
+        settings.combat.legit.enabled = false;
+        settings.misc.bhop = false;
+        settings.misc.autostrafe = false;
+        settings.misc.allow_writes = true;
+        assert!(!requires_command(&settings));
+        settings.combat.quickpeek.enabled = true;
+        assert!(requires_command(&settings));
+        assert!(needs_command_data(&settings, 0));
+        settings.misc.allow_writes = false;
+        assert!(!requires_command(&settings));
+    }
+
+    #[test]
     fn each_legit_backend_enables_commands_without_aimbot() {
         for index in 0..4 {
             let mut settings = yandere_config::Settings::default();
@@ -209,6 +227,8 @@ pub fn on_create_move_with_movement(
     // stage needs it to derive the analog sync delta (subtick `prestate.last_movement_impulses`).
     let initial = before.and_then(|tick| tick.impulses());
     let Some(settings) = state.try_settings() else {
+        crate::movement::autopeek::reset();
+        crate::movement::pixelsurf::reset_for_skipped_tick();
         return;
     };
     let allowed = settings.misc.allow_writes;
@@ -216,6 +236,8 @@ pub fn on_create_move_with_movement(
     let silent = settings.combat.ragebot.silent;
     drop(settings);
     if cmd.base() == 0 {
+        crate::movement::autopeek::reset();
+        crate::movement::pixelsurf::reset_for_skipped_tick();
         return;
     }
     // Movement features set this when they own the base axes; drop it every tick
@@ -223,6 +245,7 @@ pub fn on_create_move_with_movement(
     cmd.clear_base_movement_owner();
     if crate::movement::recorder::playback(cmd, state) {
         crate::movement::autopeek::reset();
+        crate::movement::pixelsurf::reset_for_skipped_tick();
         return;
     }
     if yandere_render::menu::is_menu_open() || !crate::movement::game_has_input_focus() {
@@ -230,7 +253,7 @@ pub fn on_create_move_with_movement(
         super::rage::reset();
         crate::movement::autopeek::reset();
         // Let movement clear its toggle/detection state through its existing blocked-input path.
-        super::report(super::Reason::InputBlocked);
+        super::report_non_scan(super::Reason::InputBlocked);
         crate::movement::on_create_move(cmd, state);
         yandere_core::state::set_movement_activity(false, false, false);
         return;
@@ -239,10 +262,13 @@ pub fn on_create_move_with_movement(
         super::legit::reset();
         super::rage::reset();
         crate::movement::autopeek::reset();
+        crate::movement::pixelsurf::reset_for_skipped_tick();
         crate::movement::recorder::capture(cmd, state);
         return;
     }
     let Some(_guard) = mutation::acquire() else {
+        crate::movement::autopeek::reset();
+        crate::movement::pixelsurf::reset_for_skipped_tick();
         return;
     };
     super::lagcomp::capture_self(cmd, state);
@@ -260,7 +286,8 @@ pub fn on_create_move_with_movement(
 
     // Missing silent-camera support blocks Rage shots, not independent movement.
     if rage_enabled && silent && !crate::misc::camera::silent_view_available() {
-        super::report(super::Reason::ViewUnknown);
+        super::report_non_scan(super::Reason::ViewUnknown);
+        crate::movement::autopeek::reset();
         publish_strafe(quantized_strafe, cmd, state, initial);
         return;
     }

@@ -629,7 +629,7 @@ fn run_trigger(
     };
     let Some(acquired) = center.as_ref().or(seeded.as_ref()) else {
         clock.ready(0, now, Duration::ZERO);
-        yandere_core::state::set_combat_status("Trigger: shot ray misses eligible capsules");
+        super::report_status("Trigger: shot ray misses eligible capsules");
         return;
     };
     TriggerStage::Target.record();
@@ -654,9 +654,7 @@ fn run_trigger(
             .filter(|c| c.player.address == acquired.player.address)
         else {
             TriggerStage::SeedMiss.record();
-            yandere_core::state::set_combat_status(
-                "Trigger: current spread ray misses acquired target",
-            );
+            super::report_status("Trigger: current spread ray misses acquired target");
             return;
         };
         candidate
@@ -706,7 +704,7 @@ fn run_trigger(
     if cmd.set_trigger_shot(view) {
         TriggerStage::Fired.record();
         crate::event_feed::note_intent(candidate.player.address);
-        yandere_core::state::set_combat_status("Trigger: attack command published");
+        super::report_status("Trigger: attack command published");
     } else {
         super::report(super::Reason::WriteFailed);
     }

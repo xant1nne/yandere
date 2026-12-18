@@ -46,7 +46,10 @@ static FAILED: AtomicUsize = AtomicUsize::new(0);
 static FAILED_MASK: AtomicUsize = AtomicUsize::new(0);
 static OWNER_MISSES: AtomicUsize = AtomicUsize::new(0);
 static CLASS_MISSES: AtomicUsize = AtomicUsize::new(0);
-static PRESET_MISSES: AtomicUsize = AtomicUsize::new(0);
+// `select` returned no preset group for the entity's class (normal filtering,
+// e.g. world/prop scenes) vs. the group exists but every layer is disabled.
+static PRESET_CLASS_UNMATCHED: AtomicUsize = AtomicUsize::new(0);
+static PRESET_DISABLED: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn active() -> bool {
     ENABLED.load(Ordering::Acquire)
@@ -62,7 +65,7 @@ pub(super) fn diagnostics() -> String {
         .get()
         .map_or(0, |(_, m)| m.iter().filter(|&&p| p != 0).count());
     format!(
-        "chams active={} created={} ignorez={} failed={} failed_mask=0x{:05X} calls={} skipped={} patched={} owner_miss={} class_miss={} preset_miss={}",
+        "chams active={} created={} ignorez={} failed={} failed_mask=0x{:05X} calls={} skipped={} patched={} owner_miss={} class_miss={} preset_class_miss={} preset_off={}",
         active(),
         created,
         ignorez,
@@ -73,7 +76,8 @@ pub(super) fn diagnostics() -> String {
         PATCHED.load(Ordering::Relaxed),
         OWNER_MISSES.load(Ordering::Relaxed),
         CLASS_MISSES.load(Ordering::Relaxed),
-        PRESET_MISSES.load(Ordering::Relaxed)
+        PRESET_CLASS_UNMATCHED.load(Ordering::Relaxed),
+        PRESET_DISABLED.load(Ordering::Relaxed)
     )
 }
 pub(super) fn disable() {
@@ -180,8 +184,13 @@ unsafe extern "system" fn hk_draw_array(
         )
         .cloned()
     };
-    let Some(preset) = preset.filter(wanted) else {
-        PRESET_MISSES.fetch_add(1, Ordering::Relaxed);
+    let Some(preset) = preset else {
+        PRESET_CLASS_UNMATCHED.fetch_add(1, Ordering::Relaxed);
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return call(desc, a2, mesh_draw, count, a5, a6, a7);
+    };
+    if !wanted(&preset) {
+        PRESET_DISABLED.fetch_add(1, Ordering::Relaxed);
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return call(desc, a2, mesh_draw, count, a5, a6, a7);
     };
@@ -438,8 +447,13 @@ pub(super) unsafe fn generate(
         )
         .cloned()
     };
-    let Some(preset) = preset.filter(wanted) else {
-        PRESET_MISSES.fetch_add(1, Ordering::Relaxed);
+    let Some(preset) = preset else {
+        PRESET_CLASS_UNMATCHED.fetch_add(1, Ordering::Relaxed);
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    if !wanted(&preset) {
+        PRESET_DISABLED.fetch_add(1, Ordering::Relaxed);
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     };

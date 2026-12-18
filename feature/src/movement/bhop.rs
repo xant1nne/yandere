@@ -3,7 +3,7 @@
 // - On ground (`grounded_at_start == true`): leave native Spacebar `IN_JUMP` untouched.
 // - Airborne (`grounded_at_start == false`): strip `IN_JUMP` from all 3 button words
 //   (both `CUserCmd::buttons` and `CBaseUserCmdPB::buttons_pb`) and all subtick steps.
-use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicI8, AtomicU64, Ordering};
 use yandere_core::{
     math::Vec3,
     usercmd::{UserCmd, FL_ONGROUND, IN_JUMP},
@@ -15,7 +15,11 @@ const MOVETYPE_LADDER: u8 = 9;
 
 static AIR_CLEARS: AtomicU64 = AtomicU64::new(0);
 static GROUND_PASSES: AtomicU64 = AtomicU64::new(0);
+static SUBTICK_LANDS: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+// Mirrors the `predictive` argument of the latest `run` call: with the
+// `prediction_bhop` setting off, `hop_subtick_lands` stays 0 by design.
+static PREDICTIVE: AtomicBool = AtomicBool::new(false);
 static LANDING_JUMP_THIS_TICK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -49,9 +53,11 @@ pub(super) fn pre_original_grounded() -> Option<bool> {
 
 pub(super) fn diagnostics() -> String {
     format!(
-        "hop_mode=native_ground hop_air_clears={} hop_subtick_lands={} hop_write_failures={}",
+        "hop_mode=native_ground hop_predict={} hop_air_clears={} hop_ground_passes={} hop_subtick_lands={} hop_write_failures={}",
+        PREDICTIVE.load(Ordering::Relaxed),
         AIR_CLEARS.swap(0, Ordering::Relaxed),
         GROUND_PASSES.swap(0, Ordering::Relaxed),
+        SUBTICK_LANDS.swap(0, Ordering::Relaxed),
         WRITE_FAILURES.swap(0, Ordering::Relaxed),
     )
 }
@@ -64,6 +70,14 @@ pub fn reset() {
 const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const FLOOR_NORMAL: f32 = 0.7;
 const LANDING_PROBE_PAD: f32 = 2.0;
+
+fn consumed_ground_jump(seq: i64, last_pass: i64, processed: Option<u32>, buttons: u64) -> bool {
+    seq > 0
+        && last_pass > 0
+        && seq > last_pass
+        && buttons & IN_JUMP != 0
+        && processed.is_some_and(|p| (p as i64) >= last_pass && (p as i64) < seq)
+}
 
 /// Solves exact subtick fraction in `(0.0, 1.0)` when a descending body
 /// (`vel_z < 0`) with downward `gravity` hits ground `dist >= 0` units below.
@@ -92,6 +106,7 @@ pub(super) fn predict_landing_fraction(vel_z: f32, gravity: f32, dist: f32) -> O
 /// movement ownership so autostrafe runs alongside bhop on the same tick.
 pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
     LANDING_JUMP_THIS_TICK.store(false, Ordering::Release);
+    PREDICTIVE.store(predictive, Ordering::Release);
     if !enabled {
         return false;
     }
@@ -131,13 +146,9 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
         // IN_JUMP held in MovementServices::m_nButtons[0], holding IN_JUMP again will
         // never trigger a rising edge. Strip IN_JUMP for 1 tick to reset old_buttons.
         let last_pass = LAST_GROUND_PASS_SEQ.load(Ordering::Acquire);
-        let stuck_on_ground = seq > 0
-            && last_pass > 0
-            && seq > last_pass
-            && super::impls::movement_services_state().is_some_and(|st| {
-                st.buttons[0] & IN_JUMP != 0
-                    && st.local_processed_command.is_none_or(|p| (p as i64) < seq)
-            });
+        let stuck_on_ground = super::impls::movement_services_state().is_some_and(|st| {
+            consumed_ground_jump(seq, last_pass, st.local_processed_command, st.buttons[0])
+        });
         if stuck_on_ground {
             cmd.clear_button_events(IN_JUMP);
             LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
@@ -187,9 +198,10 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
                                 .clamp(TICK_INTERVAL, 1.0 - TICK_INTERVAL);
                             if cmd.write_bhop_jump(true, Some(when)) {
                                 LANDING_JUMP_THIS_TICK.store(true, Ordering::Release);
-                                GROUND_PASSES.fetch_add(1, Ordering::Relaxed);
+                                SUBTICK_LANDS.fetch_add(1, Ordering::Relaxed);
                                 return true;
                             }
+                            WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -248,6 +260,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_local_processing_does_not_clear_a_pending_ground_jump() {
+        assert!(!consumed_ground_jump(105, 104, Some(100), IN_JUMP));
+        assert!(!consumed_ground_jump(105, 104, None, IN_JUMP));
+        assert!(!consumed_ground_jump(104, 104, Some(104), IN_JUMP));
+        assert!(!consumed_ground_jump(105, 104, Some(105), IN_JUMP));
+        assert!(!consumed_ground_jump(105, 104, Some(104), 0));
+        assert!(consumed_ground_jump(105, 104, Some(104), IN_JUMP));
+    }
+
+    #[test]
     fn pre_original_grounded_roundtrips_all_states() {
         set_pre_original_grounded(None);
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), -1);
@@ -255,8 +277,10 @@ mod tests {
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), 1);
         set_pre_original_grounded(Some(false));
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), 0);
-        reset();
+        LAST_GROUND_PASS_SEQ.store(42, Ordering::Release);
+        crate::movement::reset_bhop_cycle();
         assert_eq!(PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire), -1);
+        assert_eq!(LAST_GROUND_PASS_SEQ.load(Ordering::Acquire), -1);
     }
 
     #[test]

@@ -23,10 +23,18 @@ Then copy `target\release\yandere_loader.exe` to
 
 ## Diagnostics
 
-- Loader errors: `yandere-loader.log` next to the loader.
-- Payload log: `Desktop\yandere_log.txt` (VEH exceptions, init stages, per-frame stats).
+- Loader errors/log: `yandere-loader.log` next to the loader; if that path is
+  unwritable, the loader falls back to `%TEMP%\yandere-loader.log` and reports
+  the path actually written (or reports that neither location could be
+  written).
+- Payload log: `OneDrive\Desktop\yandere_log.txt` first when that directory
+  exists, then `Desktop\yandere_log.txt`, then
+  `%LOCALAPPDATA%\yandere\yandere_log.txt`, then `%TEMP%\yandere_log.txt`
+  (VEH exceptions, init stages, per-frame stats).
 
 ## Notes
 
-- Offline / community servers (`-insecure`) only. Never VAC-protected matchmaking.
+- Offline / community servers only; never VAC-protected matchmaking. The loader
+  launches CS2 without `-insecure` (`LAUNCH_INSECURE = false` in
+  `loader/src/bin/yandere_gui.rs`); add the flag manually only if needed.
 - Menu and loader are kept 1:1 with the reference; features are written from scratch.

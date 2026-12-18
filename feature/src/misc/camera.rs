@@ -1,4 +1,4 @@
-// Config: build 14201 camera slots verified by tools/audit_camera.mjs on local PE.
+// Config: build 14202 camera slots verified against the local PE (2026-12-18).
 // Offsets are aliases; settings remain off by default. No worker or tick loop.
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,12 +17,12 @@ use yandere_core::{
     trace,
     usercmd::UserCmd,
 };
-const VIEW_SLOT_RVA: usize = 0x1C9F628;
-const VIEW_TARGET_RVA: usize = 0xB97500;
-const ANGLE_SYNC_SLOT_RVA: usize = 0x1C9D4F0;
-const ANGLE_SYNC_TARGET_RVA: usize = 0xCE6C20;
-const SET_VIEW_ANGLES_RVA: usize = 0xB7B990;
-const GET_VIEW_ANGLES_RVA: usize = 0xB6BA40;
+const VIEW_SLOT_RVA: usize = 0x1C9F638;
+const VIEW_TARGET_RVA: usize = 0xB97530;
+const ANGLE_SYNC_SLOT_RVA: usize = 0x1C9D500;
+const ANGLE_SYNC_TARGET_RVA: usize = 0xCE6C40;
+const SET_VIEW_ANGLES_RVA: usize = 0xB7B9C0;
+const GET_VIEW_ANGLES_RVA: usize = 0xB6BA70;
 const CVAR_REFRESH: Duration = Duration::from_millis(250);
 const CAMERA_MARGIN: f32 = 2.0;
 type ViewFn = unsafe extern "system" fn(usize, usize);
@@ -87,6 +87,11 @@ pub fn diagnostics() -> String {
 pub fn request_silent_view() {
     PRESERVE_REQUESTED.store(true, Ordering::Release);
 }
+/// Clears a silent-view request on a tick that short-circuits before
+/// `begin_command`; otherwise the previous tick's preservation flag would leak.
+pub(crate) fn cancel_silent_view() {
+    PRESERVE_REQUESTED.store(false, Ordering::Release);
+}
 /// Called once the native command builder has supplied the unmodified view.
 /// Preservation is requested by an actual producer, never by an enabled toggle.
 pub fn begin_command(cmd: UserCmd) {
@@ -98,6 +103,10 @@ pub fn begin_command(cmd: UserCmd) {
 }
 pub fn silent_view_available() -> bool {
     VIEW_ISOLATED.load(Ordering::Acquire)
+}
+#[cfg(test)]
+pub(crate) fn silent_view_requested() -> bool {
+    PRESERVE_REQUESTED.load(Ordering::Acquire)
 }
 struct ThirdPersonSaved {
     input: usize,
@@ -178,7 +187,7 @@ fn selected_mouse_view(input: usize, get: GetAnglesFn) -> Option<(usize, QAngle)
 
 #[cfg(test)]
 fn mouse_store_at(input: usize) -> Option<(usize, QAngle)> {
-    // Build 14201 getter 0xB6BA40 selects B58[(B50-1)*0x440]+0x430
+    // Build 14202 getter 0xB6BA70 selects B58[(B50-1)*0x440]+0x430
     // when a frame exists, and only otherwise falls back to this store.
     let address = input.checked_add(yandere_config::offsets::CSGO_INPUT_LIVE_VIEW_ANGLES)?;
     let raw = unsafe { memory::read::<[f32; 3]>(address)? };

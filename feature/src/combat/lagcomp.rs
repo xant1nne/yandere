@@ -70,6 +70,22 @@ fn finite(value: Vec3) -> bool {
     [value.x, value.y, value.z].iter().all(|v| v.is_finite())
 }
 
+/// Scoreboard ping is RTT, not a measured outgoing channel delay. This is a
+/// bounded forecast estimate only; it does not establish a server rewind.
+/// Ping adaptation lives inside lag compensation as an autonomous part: the
+/// live local ping always extends the horizon, without a separate toggle.
+pub fn extrapolation_ticks(base: i32, ping_ms: u32) -> usize {
+    const TICKS_PER_SECOND: u64 = 64;
+    const RTT_MILLISECONDS_PER_SECOND: u64 = 2000;
+    let ping_ticks = (u64::from(ping_ms) * TICKS_PER_SECOND)
+        .div_ceil(RTT_MILLISECONDS_PER_SECOND)
+        .min(super::math::MAX_EXTRAPOLATION_TICKS as u64) as i32;
+    base.max(ping_ticks).clamp(
+        super::math::MIN_EXTRAPOLATION_TICKS,
+        super::math::MAX_EXTRAPOLATION_TICKS,
+    ) as usize
+}
+
 impl LagComp {
     pub const fn new() -> Self {
         Self {
@@ -282,10 +298,7 @@ impl LagComp {
         if ticks > MAX_LAG_TICKS as usize || !player.collision_valid {
             return None;
         }
-        let (interval, acceleration, yaw_rate) = LAGCOMP
-            .try_lock()?
-            .forecast_context(player)
-            .unwrap_or((1.0 / 64.0, Vec3::default(), 0.0));
+        let (interval, acceleration, yaw_rate) = LAGCOMP.try_lock()?.forecast_context(player)?;
         if matches!(
             yandere_core::pawn::Pawn::new(player.address).move_type(),
             None | Some(0 | 7 | 8 | 9)
@@ -328,7 +341,10 @@ impl LagComp {
             .find(|t| t.index == player.index && t.address == player.address)?
             .records;
         let latest = records.back()?;
-        if latest.tick != player.simulation_tick as u32
+        if Instant::now()
+            .checked_duration_since(latest.observed_at)
+            .is_none_or(|age| age > MAX_RECORD_AGE)
+            || latest.tick != player.simulation_tick as u32
             || latest.simulation_time != player.simulation_time
             || latest.flags != player.flags
             || latest.origin.sub(player.origin).length_sqr() > STATE_POSITION_TOLERANCE_SQ
@@ -580,6 +596,44 @@ pub fn diagnostics() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_horizon_covers_one_way_delay_and_respects_bounds() {
+        for ping in 0..=500u32 {
+            let ticks = extrapolation_ticks(1, ping);
+            assert!((1..=16).contains(&ticks));
+            assert!(ticks as f64 / 64.0 >= f64::from(ping) / 2000.0);
+        }
+        assert_eq!(extrapolation_ticks(1, 40), 2);
+        assert_eq!(extrapolation_ticks(1, 100), 4);
+        assert_eq!(extrapolation_ticks(1, u32::MAX), 16);
+        assert_eq!(extrapolation_ticks(5, 100), 5);
+        assert_eq!(extrapolation_ticks(1, 0), 1);
+        assert_eq!(extrapolation_ticks(0, 200), 7);
+    }
+
+    #[test]
+    fn stale_or_mismatched_target_cannot_supply_a_forecast() {
+        let mut lc = LagComp::new();
+        let mut player = mock_player(1, 0x1000, 0.0);
+        player.simulation_tick = 100;
+        player.simulation_time = 100.0 * CLIENT_TICK_INTERVAL;
+        lc.record_at(
+            &player,
+            100,
+            Instant::now() - MAX_RECORD_AGE - Duration::from_millis(1),
+        );
+        assert!(lc.forecast_context(&player).is_none());
+        // Seeing the same simulation again must not renew its first-seen age.
+        lc.record_at(&player, 101, Instant::now());
+        assert!(lc.forecast_context(&player).is_none());
+        player.simulation_tick += 1;
+        player.simulation_time += CLIENT_TICK_INTERVAL;
+        lc.record_at(&player, 102, Instant::now());
+        assert!(lc.forecast_context(&player).is_some());
+        player.origin.x += 10.0;
+        assert!(lc.forecast_context(&player).is_none());
+    }
 
     #[test]
     fn distinct_simulation_samples_survive_observation_clock_resolution() {

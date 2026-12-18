@@ -164,6 +164,10 @@ fn is_system_module(name: &str) -> bool {
         "win32u.dll",
         "msvcrt.dll",
         "ucrtbase.dll",
+        "combase.dll",
+        "windows.storage.dll",
+        "propsys.dll",
+        "wintypes.dll",
     ];
     CORE.contains(&name.as_str())
 }

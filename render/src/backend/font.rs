@@ -164,8 +164,20 @@ fn rasterize_face(
             ..Default::default()
         };
         let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-            .expect("CreateDIBSection");
+        let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            return (glyphs, line_h);
+        };
+        if bmp.0.is_null() || bits_ptr.is_null() {
+            SelectObject(hdc, old_font);
+            if !bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+            }
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            return (glyphs, line_h);
+        }
         let old_bmp = SelectObject(hdc, HGDIOBJ(bmp.0));
         SetBkMode(hdc, OPAQUE);
         SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x0000_0000));
@@ -253,27 +265,39 @@ fn build_atlas() -> FontAtlas {
     let (ui_glyphs, ui_line_h, brand_glyphs, brand_line_h, mono_glyphs, mono_line_h) = unsafe {
         register_embedded_fonts();
         let hdc = CreateCompatibleDC(None);
-        let (ui_g, ui_h) = rasterize_face(hdc, &mut rgba, "Inter", 13, FW_NORMAL.0 as i32, 8, 2);
-        let (br_g, br_h) = rasterize_face(
-            hdc,
-            &mut rgba,
-            "Inter Medium",
-            13,
-            FW_MEDIUM.0 as i32,
-            8,
-            256,
-        );
-        let (mo_g, mo_h) = rasterize_face(
-            hdc,
-            &mut rgba,
-            "JetBrains Mono",
-            12,
-            FW_NORMAL.0 as i32,
-            8,
-            512,
-        );
-        let _ = DeleteDC(hdc);
-        (ui_g, ui_h, br_g, br_h, mo_g, mo_h)
+        if hdc.0.is_null() {
+            (
+                [GlyphInfo::default(); CHAR_COUNT],
+                13.0,
+                [GlyphInfo::default(); CHAR_COUNT],
+                13.0,
+                [GlyphInfo::default(); CHAR_COUNT],
+                12.0,
+            )
+        } else {
+            let (ui_g, ui_h) =
+                rasterize_face(hdc, &mut rgba, "Inter", 13, FW_NORMAL.0 as i32, 8, 2);
+            let (br_g, br_h) = rasterize_face(
+                hdc,
+                &mut rgba,
+                "Inter Medium",
+                13,
+                FW_MEDIUM.0 as i32,
+                8,
+                256,
+            );
+            let (mo_g, mo_h) = rasterize_face(
+                hdc,
+                &mut rgba,
+                "JetBrains Mono",
+                12,
+                FW_NORMAL.0 as i32,
+                8,
+                512,
+            );
+            let _ = DeleteDC(hdc);
+            (ui_g, ui_h, br_g, br_h, mo_g, mo_h)
+        }
     };
 
     let image = image::load_from_memory_with_format(LOGO_PNG, image::ImageFormat::Png)

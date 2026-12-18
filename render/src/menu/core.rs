@@ -1887,7 +1887,6 @@ impl Menu {
                     group.min_damage_override,
                     group.hitchance_override,
                     group.extrapolation,
-                    group.ping_extrapolation,
                     group.backtrack,
                 ];
                 ui.multicombo(
@@ -1898,7 +1897,6 @@ impl Menu {
                         "Damage override",
                         "Hitchance override",
                         "Extrapolation",
-                        "Ping adapt",
                         "Backtrack",
                     ],
                     s,
@@ -1906,8 +1904,7 @@ impl Menu {
                 group.min_damage_override = overrides[0];
                 group.hitchance_override = overrides[1];
                 group.extrapolation = overrides[2];
-                group.ping_extrapolation = overrides[3];
-                group.backtrack = overrides[4];
+                group.backtrack = overrides[3];
 
                 if group.min_damage_override {
                     ui.slider_i32(
@@ -3431,7 +3428,8 @@ impl Menu {
         match sub {
             0 => {
                 // Movement
-                let misc = &mut settings.misc;
+                let yandere_config::Settings { misc, combat, .. } = &mut *settings;
+                let quick_peek = &mut combat.quickpeek;
                 self.ui
                     .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "Core Movement", s);
@@ -3558,6 +3556,16 @@ impl Menu {
                                 s,
                             );
                         });
+                        ui.checkbox(dl, "Quick peek", &mut quick_peek.enabled, s);
+                        if quick_peek.enabled {
+                            ui.color_picker(dl, "Quick peek color", &mut quick_peek.color, s);
+                            ui.color_picker(
+                                dl,
+                                "Quick peek retrack color",
+                                &mut quick_peek.retrack_color,
+                                s,
+                            );
+                        }
                         ui.checkbox(dl, "Slow walk", &mut misc.movement.slow_walk, s);
                         if misc.movement.slow_walk {
                             ui.slider_f32(

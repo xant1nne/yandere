@@ -1,7 +1,7 @@
 // Current-pose target scanner with optional bounded velocity forecast,
 // native penetration and sphere-proxy hitchance (not native capsule geometry).
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use yandere_core::math::Vec3;
 use yandere_core::state::{GameState, PlayerSnapshot};
 
@@ -58,6 +58,74 @@ static BACKTRACK_REQUESTED: AtomicUsize = AtomicUsize::new(0);
 static ELIGIBLE_ENEMIES: AtomicUsize = AtomicUsize::new(0);
 static TEAMMATES_ARE_ENEMIES: AtomicUsize = AtomicUsize::new(0);
 
+// Last completed scan decision, refreshed on every `scan` call. This is the
+// R1 retest evidence: reason, evaluation cost, which pose was actually chosen
+// (live or forecast), requested horizon/delta and target geometry.
+static SCAN_DURATION_US: AtomicU64 = AtomicU64::new(0);
+static SCAN_POSE: AtomicU32 = AtomicU32::new(0); // 0 none, 1 live, 2 forecast
+static SCAN_EXTRAP_TICKS: AtomicUsize = AtomicUsize::new(0);
+static SCAN_DELTA_BITS: AtomicU32 = AtomicU32::new(0);
+static SCAN_BACKTRACK_TICKS: AtomicUsize = AtomicUsize::new(0);
+static SCAN_HC_BITS: AtomicU32 = AtomicU32::new(0);
+static SCAN_DMG_BITS: AtomicU32 = AtomicU32::new(0);
+static SCAN_DIST_BITS: AtomicU32 = AtomicU32::new(0);
+static SCAN_REASON: Mutex<&'static str> = Mutex::new("none");
+
+#[derive(Clone, Copy)]
+struct ScanDiagnostics {
+    reason: &'static str,
+    duration_us: u64,
+    pose: u8,
+    extrapolation_ticks: usize,
+    delta: f32,
+    backtrack_ticks: usize,
+    hitchance: f32,
+    damage: f32,
+    distance: f32,
+}
+
+fn format_scan_diag(d: ScanDiagnostics) -> String {
+    let pose = match d.pose {
+        1 => "live",
+        2 => "forecast",
+        _ => "none",
+    };
+    format!(
+        "last_scan reason={} eval={}us pose={} extr={}t delta={:.3} bt_req={} hc={:.1} dmg={:.1} dist={:.1}",
+        d.reason,
+        d.duration_us,
+        pose,
+        d.extrapolation_ticks,
+        d.delta,
+        d.backtrack_ticks,
+        d.hitchance,
+        d.damage,
+        d.distance,
+    )
+}
+
+fn current_scan_diag() -> ScanDiagnostics {
+    let pose = SCAN_POSE.load(Ordering::Relaxed);
+    let code = u8::try_from(pose).unwrap_or(0);
+    ScanDiagnostics {
+        reason: *SCAN_REASON.lock(),
+        duration_us: SCAN_DURATION_US.load(Ordering::Relaxed),
+        pose: code,
+        extrapolation_ticks: SCAN_EXTRAP_TICKS.load(Ordering::Relaxed),
+        delta: f32::from_bits(SCAN_DELTA_BITS.load(Ordering::Relaxed)),
+        backtrack_ticks: SCAN_BACKTRACK_TICKS.load(Ordering::Relaxed),
+        hitchance: f32::from_bits(SCAN_HC_BITS.load(Ordering::Relaxed)),
+        damage: f32::from_bits(SCAN_DMG_BITS.load(Ordering::Relaxed)),
+        distance: f32::from_bits(SCAN_DIST_BITS.load(Ordering::Relaxed)),
+    }
+}
+
+fn note_candidate(pose: u8, delta: Vec3, distance: f32) {
+    SCAN_POSE.store(u32::from(pose), Ordering::Relaxed);
+    SCAN_DELTA_BITS.store(delta.length().to_bits(), Ordering::Relaxed);
+    SCAN_DIST_BITS.store(distance.to_bits(), Ordering::Relaxed);
+}
+
 #[repr(u32)]
 enum PenGate {
     NotReached,
@@ -89,7 +157,7 @@ fn report_pen_gate(gate: PenGate) {
 
 pub fn trace_diagnostics() -> String {
     format!(
-        "trace_hit=0x{:x} trace_target=0x{:x} fraction={:.4} pen_gate={} pen_scaled={} bt_requested_ticks={} pen_cache_hits={} eligible_enemies={} ffa={} rewind=unavailable | {}",
+        "trace_hit=0x{:x} trace_target=0x{:x} fraction={:.4} pen_gate={} pen_scaled={} bt_requested_ticks={} pen_cache_hits={} eligible_enemies={} ffa={} rewind=unavailable | {} | {}",
         TRACE_ENTITY.load(Ordering::Relaxed),
         TRACE_TARGET.load(Ordering::Relaxed),
         f32::from_bits(TRACE_FRACTION.load(Ordering::Relaxed)),
@@ -101,6 +169,7 @@ pub fn trace_diagnostics() -> String {
         PEN_CACHE_HITS.swap(0, Ordering::Relaxed),
         ELIGIBLE_ENEMIES.load(Ordering::Relaxed),
         TEAMMATES_ARE_ENEMIES.load(Ordering::Relaxed),
+        format_scan_diag(current_scan_diag()),
         yandere_core::trace::autowall_diagnostics()
     )
 }
@@ -219,8 +288,57 @@ pub fn ray_sphere(origin: Vec3, dir: Vec3, max_dist: f32, center: Vec3, radius: 
     oc.sub(dir.scale(proj)).length_sqr() <= radius * radius
 }
 
+fn reset_scan_geometry() {
+    SCAN_POSE.store(0, Ordering::Relaxed);
+    SCAN_DELTA_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SCAN_HC_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SCAN_DMG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SCAN_DIST_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SCAN_DURATION_US.store(0, Ordering::Relaxed);
+    SCAN_EXTRAP_TICKS.store(0, Ordering::Relaxed);
+    SCAN_BACKTRACK_TICKS.store(0, Ordering::Relaxed);
+    TRACE_ENTITY.store(0, Ordering::Relaxed);
+    TRACE_TARGET.store(0, Ordering::Relaxed);
+    TRACE_FRACTION.store(0, Ordering::Relaxed);
+    report_pen_gate(PenGate::NotReached);
+    PEN_SCALED_DAMAGE.store(0, Ordering::Relaxed);
+    BACKTRACK_REQUESTED.store(0, Ordering::Relaxed);
+    ELIGIBLE_ENEMIES.store(0, Ordering::Relaxed);
+    TEAMMATES_ARE_ENEMIES.store(0, Ordering::Relaxed);
+}
+
 /// Scans current/forecast points using native traces and sphere-proxy hitchance.
 pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) -> Decision {
+    let started = std::time::Instant::now();
+    reset_scan_geometry();
+    let decision = scan_inner(state, tick, preferred, cfg);
+    *SCAN_REASON.lock() = decision.reason.label();
+    SCAN_DURATION_US.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    SCAN_EXTRAP_TICKS.store(cfg.extrapolation_ticks, Ordering::Relaxed);
+    SCAN_BACKTRACK_TICKS.store(cfg.backtrack_ticks, Ordering::Relaxed);
+    // Only a genuinely tagged candidate (live/forecast) carries geometry; a
+    // provisional FOV-only target with no accepted point leaves pose=none.
+    if SCAN_POSE.load(Ordering::Relaxed) != 0 {
+        SCAN_HC_BITS.store(decision.hitchance.to_bits(), Ordering::Relaxed);
+        SCAN_DMG_BITS.store(decision.damage.to_bits(), Ordering::Relaxed);
+    }
+    decision
+}
+
+/// Keeps `last_scan reason=` aligned with the final post-gate decision reported
+/// by `combat::report` (rage limiter/delay/scope/write gates).
+pub(crate) fn note_reported_reason(label: &'static str) {
+    *SCAN_REASON.lock() = label;
+}
+
+/// A non-scan decision (for example knifebot) must not leave the previous
+/// firearm scan's pose/HC/damage/distance attached to its reason.
+pub(crate) fn note_non_scan_reason(label: &'static str) {
+    *SCAN_REASON.lock() = label;
+    reset_scan_geometry();
+}
+
+fn scan_inner(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) -> Decision {
     ELIGIBLE_ENEMIES.store(0, Ordering::Relaxed);
     report_pen_gate(PenGate::NotReached);
     BACKTRACK_REQUESTED.store(
@@ -697,6 +815,15 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
                                 reason: Reason::LowChance,
                             };
                             if low_chance.is_none_or(|old| candidate.hitchance > old.hitchance) {
+                                // `best` is returned ahead of `low_chance`, so only tag
+                                // low_chance while no returned candidate exists yet.
+                                if best.is_none() {
+                                    note_candidate(
+                                        (pose_index + 1) as u8,
+                                        pose_delta,
+                                        eye.distance_to(point),
+                                    );
+                                }
                                 low_chance = Some(candidate);
                             }
                             out.reason = Reason::LowChance;
@@ -736,18 +863,38 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
                             if best.as_ref().is_none_or(|old| {
                                 super::dump_rules::prefer(&candidate, old, cfg.lethal_damage)
                             }) {
+                                note_candidate(
+                                    (pose_index + 1) as u8,
+                                    pose_delta,
+                                    eye.distance_to(point),
+                                );
                                 best = Some(candidate);
                             }
                             continue;
                         }
                         let is_lethal = damage >= player.health as f32;
                         if cfg.lethal_damage && is_lethal {
+                            note_candidate(
+                                (pose_index + 1) as u8,
+                                pose_delta,
+                                eye.distance_to(point),
+                            );
                             return candidate;
                         }
                         if best.is_none_or(|b| candidate.damage > b.damage) {
+                            note_candidate(
+                                (pose_index + 1) as u8,
+                                pose_delta,
+                                eye.distance_to(point),
+                            );
                             best = Some(candidate);
                         }
                         if !cfg.lethal_damage {
+                            note_candidate(
+                                (pose_index + 1) as u8,
+                                pose_delta,
+                                eye.distance_to(point),
+                            );
                             return candidate;
                         }
                     }
@@ -767,6 +914,37 @@ pub fn scan(state: &GameState, tick: u32, preferred: usize, cfg: &ScanConfig) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_diagnostics_formats_last_decision_pose_and_cost() {
+        let line = format_scan_diag(ScanDiagnostics {
+            reason: "ready",
+            duration_us: 420,
+            pose: 2,
+            extrapolation_ticks: 2,
+            delta: 1.5,
+            backtrack_ticks: 0,
+            hitchance: 87.5,
+            damage: 100.0,
+            distance: 1234.5,
+        });
+        assert_eq!(
+            line,
+            "last_scan reason=ready eval=420us pose=forecast extr=2t delta=1.500 bt_req=0 hc=87.5 dmg=100.0 dist=1234.5"
+        );
+        let none = format_scan_diag(ScanDiagnostics {
+            reason: "no enemies",
+            duration_us: 0,
+            pose: 0,
+            extrapolation_ticks: 0,
+            delta: 0.0,
+            backtrack_ticks: 0,
+            hitchance: 0.0,
+            damage: 0.0,
+            distance: 0.0,
+        });
+        assert!(none.contains("pose=none"));
+    }
 
     #[test]
     fn penetration_cache_reuses_exact_ray_but_not_changed_tick_or_unknown() {

@@ -117,6 +117,21 @@ impl Reason {
 
 pub fn report(reason: Reason) {
     yandere_core::state::set_combat_status(reason.label());
+    scan::note_reported_reason(reason.label());
+}
+
+/// Reports a decision produced without a firearm scan (for example knifebot)
+/// and clears stale scan geometry from previous ticks.
+pub(crate) fn report_non_scan(reason: Reason) {
+    yandere_core::state::set_combat_status(reason.label());
+    scan::note_non_scan_reason(reason.label());
+}
+
+/// Reports an auxiliary combat status (legit trigger / hide-on-shot) while
+/// keeping `last_scan reason=` aligned with the visible status.
+pub(crate) fn report_status(label: &'static str) {
+    yandere_core::state::set_combat_status(label);
+    scan::note_reported_reason(label);
 }
 
 pub fn run(state: &GameState, tick: u32) -> Decision {

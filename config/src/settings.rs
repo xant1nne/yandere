@@ -752,7 +752,7 @@ impl Default for MovementSettings {
             pixel_surf: false,
             pixel_surf_silent: true,
             edge_fov: 180.0,
-            prediction_bhop: false,
+            prediction_bhop: true,
             edge_guide_bind: MovementBind { key: 0x06, mode: 1 },
             surf_bind: MovementBind { key: 0x05, mode: 1 },
             bhop_bind: MovementBind::default(),
@@ -1178,8 +1178,6 @@ pub struct WeaponGroup {
     pub double_precision: bool,
     pub extrapolation: bool,
     pub extrapolation_ticks: i32,
-    /// Automatically scale extrapolation ticks using live ping when enabled.
-    pub ping_extrapolation: bool,
     /// Стрельба по записанной позиции из прошлого (backtrack).
     pub backtrack: bool,
     pub backtrack_ticks: i32,
@@ -1211,7 +1209,6 @@ impl Default for WeaponGroup {
             double_precision: false,
             extrapolation: false,
             extrapolation_ticks: 1,
-            ping_extrapolation: true,
             backtrack: false,
             backtrack_ticks: 6,
         }
@@ -1302,7 +1299,6 @@ static EMPTY_GROUP: WeaponGroup = WeaponGroup {
     double_precision: false,
     extrapolation: false,
     extrapolation_ticks: 0,
-    ping_extrapolation: false,
     backtrack: false,
     backtrack_ticks: 0,
 };

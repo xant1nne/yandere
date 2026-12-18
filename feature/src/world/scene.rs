@@ -44,7 +44,7 @@ const PROP_BATCH_COLOR: usize = 0x50;
 const MAX_PROP_BATCH: usize = 8192;
 const LIGHT_FUNCTION_RVA: usize = 0x19F300;
 // Verified local scenesystem PE: slot -> E9 thunk -> UpdateLightObject.
-const LIGHT_SLOT_RVA: usize = 0x5FE6C0;
+const LIGHT_SLOT_RVA: usize = 0x5FE6B0;
 const LIGHT_THUNK_RVA: usize = 0x19F5B0;
 const LIGHT_CALL_RVAS: [usize; 3] = [0x1A30A6, 0x1A369C, 0x1C0CC7];
 const LIGHT_COLOR_OFFSET: usize = 0xE4;

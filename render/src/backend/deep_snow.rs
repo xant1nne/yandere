@@ -7,7 +7,7 @@
 use core::ffi::c_void;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -22,6 +22,7 @@ const OM_SET_RENDER_TARGETS_AND_UAVS_SLOT: usize = 34;
 const RS_SET_VIEWPORTS_SLOT: usize = 44;
 const MAX_UPLOADS_PER_FRAME: usize = 16;
 const SRV_SAVE_SLOTS: usize = 16;
+const MAX_HOOK_VTABLES: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -190,9 +191,85 @@ static LAST_DRAWN_TILES: AtomicU32 = AtomicU32::new(0);
 static SCENE_PASSES: AtomicU32 = AtomicU32::new(0);
 static START_TIME: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
-static OM_HOOK: Mutex<Option<VTableHook>> = Mutex::new(None);
-static OM_UAV_HOOK: Mutex<Option<VTableHook>> = Mutex::new(None);
-static RS_VP_HOOK: Mutex<Option<VTableHook>> = Mutex::new(None);
+// Reason-specific counters for the mid-frame hook path. The game can use a
+// derived ID3D11DeviceContext1..4 vtable (or a different immediate context), so
+// "hooks=true" alone does not prove our detour was reached or that a scene
+// transition was recognized. These counters are cumulative since process start.
+static OM_HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static OM_UAV_HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static VP_HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static TRANSITION_CALLS: AtomicU64 = AtomicU64::new(0);
+static TRANSITION_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SCENE_BINDS: AtomicU64 = AtomicU64::new(0);
+static TRIGGERS: AtomicU64 = AtomicU64::new(0);
+static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+static DRAW_BUSY: AtomicU64 = AtomicU64::new(0);
+static DRAW_FRAME_SKIPS: AtomicU64 = AtomicU64::new(0);
+static DRAW_NO_DEVICE: AtomicU64 = AtomicU64::new(0);
+static DRAW_GPU_FAILS: AtomicU64 = AtomicU64::new(0);
+static DRAW_NO_TILES: AtomicU64 = AtomicU64::new(0);
+static DRAW_NO_RTS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_FAILS: AtomicU64 = AtomicU64::new(0);
+static DRAINED_TILES: AtomicU64 = AtomicU64::new(0);
+
+static OM_HOOKS: Mutex<Vec<VTableHook>> = Mutex::new(Vec::new());
+static OM_UAV_HOOKS: Mutex<Vec<VTableHook>> = Mutex::new(Vec::new());
+static RS_VP_HOOKS: Mutex<Vec<VTableHook>> = Mutex::new(Vec::new());
+
+/// Maps each patched context vtable to its original slot target. Derived
+/// interfaces can expose a distinct vtable with a different thunk, so the
+/// detour must dispatch through the original that belongs to `this`.
+struct HookOriginals {
+    vtables: [AtomicUsize; MAX_HOOK_VTABLES],
+    originals: [AtomicUsize; MAX_HOOK_VTABLES],
+}
+
+impl HookOriginals {
+    const fn new() -> Self {
+        Self {
+            vtables: [const { AtomicUsize::new(0) }; MAX_HOOK_VTABLES],
+            originals: [const { AtomicUsize::new(0) }; MAX_HOOK_VTABLES],
+        }
+    }
+
+    fn add(&self, vtable: usize, original: usize) {
+        if vtable == 0 || original == 0 {
+            return;
+        }
+        for i in 0..MAX_HOOK_VTABLES {
+            if self.vtables[i].load(Ordering::Acquire) == vtable {
+                self.originals[i].store(original, Ordering::Release);
+                return;
+            }
+        }
+        for i in 0..MAX_HOOK_VTABLES {
+            if self.vtables[i].load(Ordering::Acquire) == 0 {
+                self.originals[i].store(original, Ordering::Release);
+                self.vtables[i].store(vtable, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    unsafe fn lookup(&self, this: *mut c_void, fallback: &AtomicUsize) -> usize {
+        if !this.is_null() {
+            let vtable = *(this as *const usize);
+            for i in 0..MAX_HOOK_VTABLES {
+                if self.vtables[i].load(Ordering::Acquire) == vtable {
+                    let original = self.originals[i].load(Ordering::Acquire);
+                    if original != 0 {
+                        return original;
+                    }
+                }
+            }
+        }
+        fallback.load(Ordering::Acquire)
+    }
+}
+
+static OM_ORIGINALS: HookOriginals = HookOriginals::new();
+static OM_UAV_ORIGINALS: HookOriginals = HookOriginals::new();
+static RS_VP_ORIGINALS: HookOriginals = HookOriginals::new();
 static FRAME: Mutex<FrameParams> = Mutex::new(FrameParams {
     enabled: false,
     width: 0,
@@ -251,7 +328,25 @@ pub fn diag_summary() -> String {
     let passes = SCENE_PASSES.load(Ordering::Relaxed);
     let hooked =
         OM_ORIGINAL.load(Ordering::Relaxed) != 0 && OM_UAV_ORIGINAL.load(Ordering::Relaxed) != 0;
-    format!("hooks={hooked} tiles={gpu_tiles} drawn={drawn} passes={passes}")
+    format!(
+        "hooks={hooked} tiles={gpu_tiles} drawn={drawn} passes={passes} om={} uav={} vp={} trans={} tskip={} binds={} trig={} dcalls={} dbusy={} fskip={} nodev={} gpufail={} notiles={} norte={} upfail={} drained={}",
+        OM_HOOK_CALLS.load(Ordering::Relaxed),
+        OM_UAV_HOOK_CALLS.load(Ordering::Relaxed),
+        VP_HOOK_CALLS.load(Ordering::Relaxed),
+        TRANSITION_CALLS.load(Ordering::Relaxed),
+        TRANSITION_SKIPS.load(Ordering::Relaxed),
+        SCENE_BINDS.load(Ordering::Relaxed),
+        TRIGGERS.load(Ordering::Relaxed),
+        DRAW_CALLS.load(Ordering::Relaxed),
+        DRAW_BUSY.load(Ordering::Relaxed),
+        DRAW_FRAME_SKIPS.load(Ordering::Relaxed),
+        DRAW_NO_DEVICE.load(Ordering::Relaxed),
+        DRAW_GPU_FAILS.load(Ordering::Relaxed),
+        DRAW_NO_TILES.load(Ordering::Relaxed),
+        DRAW_NO_RTS.load(Ordering::Relaxed),
+        UPLOAD_FAILS.load(Ordering::Relaxed),
+        DRAINED_TILES.load(Ordering::Relaxed),
+    )
 }
 
 fn extract_depth_ab(m: &[f32; 16]) -> (f32, f32, bool) {
@@ -333,43 +428,110 @@ pub fn sync_frame(
     ACTIVE.store(true, Ordering::Release);
 }
 
+unsafe fn install_context_slot(
+    instances: &[usize],
+    slot: usize,
+    detour: usize,
+    primary: &AtomicUsize,
+    originals: &HookOriginals,
+    hooks: &Mutex<Vec<VTableHook>>,
+) -> bool {
+    let mut seen = [0usize; MAX_HOOK_VTABLES];
+    let mut seen_count = 0usize;
+    let mut installed_any = false;
+    for &raw in instances {
+        if raw == 0 {
+            continue;
+        }
+        let Some(vtable) = yandere_core::memory::read_ptr(raw) else {
+            continue;
+        };
+        if seen[..seen_count].contains(&vtable) {
+            continue;
+        }
+        if seen_count < seen.len() {
+            seen[seen_count] = vtable;
+            seen_count += 1;
+        }
+        let slot_address = vtable + slot * std::mem::size_of::<usize>();
+        let current = yandere_core::memory::read::<usize>(slot_address);
+        if current == Some(detour) {
+            continue;
+        }
+        // Publish the original before patching the slot: a game thread that
+        // reaches the detour inside the install window must find a valid
+        // original to dispatch through instead of dropping the call.
+        if let Some(original) = current.filter(|&value| value != 0) {
+            if primary.load(Ordering::Acquire) == 0 {
+                primary.store(original, Ordering::Release);
+            }
+            originals.add(vtable, original);
+        }
+        if let Some(hook) = VTableHook::install(raw, slot, detour) {
+            hooks.lock().push(hook);
+            installed_any = true;
+        }
+    }
+    installed_any
+}
+
 pub unsafe fn install_hook(context: &ID3D11DeviceContext) {
     let raw = context.as_raw() as usize;
     if raw == 0 {
         return;
     }
-    if OM_ORIGINAL.load(Ordering::Acquire) == 0 {
-        if let Some(hook) = VTableHook::install(
-            raw,
-            OM_SET_RENDER_TARGETS_SLOT,
-            hk_om_set_render_targets as *const () as usize,
-        ) {
-            OM_ORIGINAL.store(hook.original(), Ordering::Release);
-            *OM_HOOK.lock() = Some(hook);
-            crate::trace("deep_snow: OMSetRenderTargets hook installed");
-        }
+    // The game may dispatch through ID3D11DeviceContext1..4. They usually share
+    // the base vtable, but some runtimes expose distinct derived vtables; patch
+    // every distinct vtable reachable from this immediate context.
+    let mut instances = [0usize; 5];
+    let mut count = 1usize;
+    instances[0] = raw;
+    if let Ok(ctx) = context.cast::<ID3D11DeviceContext1>() {
+        instances[count] = ctx.as_raw() as usize;
+        count += 1;
     }
-    if OM_UAV_ORIGINAL.load(Ordering::Acquire) == 0 {
-        if let Some(hook) = VTableHook::install(
-            raw,
-            OM_SET_RENDER_TARGETS_AND_UAVS_SLOT,
-            hk_om_set_render_targets_and_uavs as *const () as usize,
-        ) {
-            OM_UAV_ORIGINAL.store(hook.original(), Ordering::Release);
-            *OM_UAV_HOOK.lock() = Some(hook);
-            crate::trace("deep_snow: OMSetRenderTargetsAndUAVs hook installed");
-        }
+    if let Ok(ctx) = context.cast::<ID3D11DeviceContext2>() {
+        instances[count] = ctx.as_raw() as usize;
+        count += 1;
     }
-    if RS_VP_ORIGINAL.load(Ordering::Acquire) == 0 {
-        if let Some(hook) = VTableHook::install(
-            raw,
-            RS_SET_VIEWPORTS_SLOT,
-            hk_rs_set_viewports as *const () as usize,
-        ) {
-            RS_VP_ORIGINAL.store(hook.original(), Ordering::Release);
-            *RS_VP_HOOK.lock() = Some(hook);
-            crate::trace("deep_snow: RSSetViewports hook installed");
-        }
+    if let Ok(ctx) = context.cast::<ID3D11DeviceContext3>() {
+        instances[count] = ctx.as_raw() as usize;
+        count += 1;
+    }
+    if let Ok(ctx) = context.cast::<ID3D11DeviceContext4>() {
+        instances[count] = ctx.as_raw() as usize;
+        count += 1;
+    }
+    let instances = &instances[..count];
+    if install_context_slot(
+        instances,
+        OM_SET_RENDER_TARGETS_SLOT,
+        hk_om_set_render_targets as *const () as usize,
+        &OM_ORIGINAL,
+        &OM_ORIGINALS,
+        &OM_HOOKS,
+    ) {
+        crate::trace("deep_snow: OMSetRenderTargets hook installed");
+    }
+    if install_context_slot(
+        instances,
+        OM_SET_RENDER_TARGETS_AND_UAVS_SLOT,
+        hk_om_set_render_targets_and_uavs as *const () as usize,
+        &OM_UAV_ORIGINAL,
+        &OM_UAV_ORIGINALS,
+        &OM_UAV_HOOKS,
+    ) {
+        crate::trace("deep_snow: OMSetRenderTargetsAndUAVs hook installed");
+    }
+    if install_context_slot(
+        instances,
+        RS_SET_VIEWPORTS_SLOT,
+        hk_rs_set_viewports as *const () as usize,
+        &RS_VP_ORIGINAL,
+        &RS_VP_ORIGINALS,
+        &RS_VP_HOOKS,
+    ) {
+        crate::trace("deep_snow: RSSetViewports hook installed");
     }
 }
 
@@ -378,13 +540,13 @@ pub unsafe fn shutdown() {
     OM_ORIGINAL.store(0, Ordering::Release);
     OM_UAV_ORIGINAL.store(0, Ordering::Release);
     RS_VP_ORIGINAL.store(0, Ordering::Release);
-    if let Some(hook) = OM_HOOK.lock().take() {
+    for hook in OM_HOOKS.lock().drain(..) {
         hook.restore();
     }
-    if let Some(hook) = OM_UAV_HOOK.lock().take() {
+    for hook in OM_UAV_HOOKS.lock().drain(..) {
         hook.restore();
     }
-    if let Some(hook) = RS_VP_HOOK.lock().take() {
+    for hook in RS_VP_HOOKS.lock().drain(..) {
         hook.restore();
     }
     GPU.lock().take();
@@ -692,6 +854,7 @@ impl GpuPipeline {
                 .CreateBuffer(&vb_desc, Some(&vb_data), Some(&mut vb))
                 .is_err()
             {
+                UPLOAD_FAILS.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let ib_desc = D3D11_BUFFER_DESC {
@@ -709,6 +872,7 @@ impl GpuPipeline {
                 .CreateBuffer(&ib_desc, Some(&ib_data), Some(&mut ib))
                 .is_err()
             {
+                UPLOAD_FAILS.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if let (Some(vb), Some(ib)) = (vb, ib) {
@@ -722,6 +886,7 @@ impl GpuPipeline {
                         bounds_max: mesh.bounds_max,
                     },
                 );
+                DRAINED_TILES.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -760,19 +925,31 @@ fn aabb_visible(m: &[f32; 16], lo: [f32; 3], hi: [f32; 3]) -> bool {
     !(all_behind || all_left || all_right || all_bottom || all_top)
 }
 
-unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32) {
+unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32) -> bool {
+    DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
     let frame = match FRAME.try_lock() {
         Some(f) if f.enabled && f.width > 0 && f.height > 0 => *f,
-        _ => return,
+        Some(_) => {
+            DRAW_FRAME_SKIPS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        None => {
+            DRAW_BUSY.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     };
 
     let Ok(device) = context.GetDevice() else {
-        return;
+        DRAW_NO_DEVICE.fetch_add(1, Ordering::Relaxed);
+        return false;
     };
 
     let mut gpu_guard = match GPU.try_lock() {
         Some(g) => g,
-        None => return,
+        None => {
+            DRAW_BUSY.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     };
     let device_ptr = device.as_raw() as usize;
     if gpu_guard
@@ -783,14 +960,20 @@ unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32
     }
     if gpu_guard.is_none() {
         *gpu_guard = GpuPipeline::create(&device);
+        if gpu_guard.is_none() {
+            DRAW_GPU_FAILS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     }
     let Some(pipe) = gpu_guard.as_mut() else {
-        return;
+        DRAW_GPU_FAILS.fetch_add(1, Ordering::Relaxed);
+        return false;
     };
     pipe.drain_uploads(&device);
     if pipe.tiles.is_empty() {
+        DRAW_NO_TILES.fetch_add(1, Ordering::Relaxed);
         LAST_DRAWN_TILES.store(0, Ordering::Relaxed);
-        return;
+        return false;
     }
 
     // Query currently bound scene RTV + DSV.
@@ -798,7 +981,8 @@ unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32
     let mut dsv: Option<ID3D11DepthStencilView> = None;
     context.OMGetRenderTargets(Some(&mut rtvs), Some(&mut dsv));
     let (Some(scene_rtv), Some(scene_dsv)) = (rtvs[0].as_ref(), dsv.as_ref()) else {
-        return;
+        DRAW_NO_RTS.fetch_add(1, Ordering::Relaxed);
+        return false;
     };
 
     // Resolve/copy the current scene HDR target for real map shadows & sunlight.
@@ -1035,6 +1219,7 @@ unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32
     );
     context.OMSetDepthStencilState(prev_ds.as_ref(), prev_stencil_ref);
     context.RSSetState(prev_rs.as_ref());
+    true
 }
 
 unsafe fn handle_om_transition(
@@ -1043,10 +1228,12 @@ unsafe fn handle_om_transition(
     rtvs: *const *mut c_void,
     dsv: *mut c_void,
 ) {
+    TRANSITION_CALLS.fetch_add(1, Ordering::Relaxed);
     if !ACTIVE.load(Ordering::Acquire)
         || DRAWN_THIS_FRAME.load(Ordering::Acquire)
         || IN_HOOK.load(Ordering::Acquire)
     {
+        TRANSITION_SKIPS.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -1055,7 +1242,7 @@ unsafe fn handle_om_transition(
     let (target_w, target_h) = FRAME.try_lock().map_or((0, 0), |f| (f.width, f.height));
 
     let draw_vp = if let Some(mut tracker) = TRACKER.try_lock() {
-        let is_scene = if dsv_ptr != 0 && has_rtv {
+        let is_scene = if dsv_ptr != 0 && has_rtv && target_w != 0 {
             if let Some(cached) = tracker.lookup_cache(dsv_ptr) {
                 cached
             } else {
@@ -1064,10 +1251,14 @@ unsafe fn handle_om_transition(
                 ok
             }
         } else {
+            // An unreadable FRAME (render thread inside sync_frame) yields no
+            // size to validate against; skip classification entirely so a
+            // false "not scene" verdict is never cached.
             false
         };
 
         if is_scene {
+            SCENE_BINDS.fetch_add(1, Ordering::Relaxed);
             if tracker.main_dsv == 0 || tracker.main_dsv == dsv_ptr {
                 tracker.main_dsv = dsv_ptr;
                 tracker.binds = tracker.binds.saturating_add(1);
@@ -1085,14 +1276,22 @@ unsafe fn handle_om_transition(
             }
         }
     } else {
+        DRAW_BUSY.fetch_add(1, Ordering::Relaxed);
         None
     };
 
     if let Some((vp_min, vp_max)) = draw_vp {
-        DRAWN_THIS_FRAME.store(true, Ordering::Release);
+        TRIGGERS.fetch_add(1, Ordering::Relaxed);
         IN_HOOK.store(true, Ordering::Release);
-        if let Some(context) = ID3D11DeviceContext::from_raw_borrowed(&this) {
-            draw_snow_pass(&context, vp_min, vp_max);
+        let drew = if let Some(context) = ID3D11DeviceContext::from_raw_borrowed(&this) {
+            draw_snow_pass(&context, vp_min, vp_max)
+        } else {
+            false
+        };
+        if drew {
+            // Mark the frame as served before releasing the reentrancy guard,
+            // so a concurrent transition cannot slip through the gap.
+            DRAWN_THIS_FRAME.store(true, Ordering::Release);
         }
         IN_HOOK.store(false, Ordering::Release);
     }
@@ -1104,7 +1303,8 @@ unsafe extern "system" fn hk_om_set_render_targets(
     rtvs: *const *mut c_void,
     dsv: *mut c_void,
 ) {
-    let orig = OM_ORIGINAL.load(Ordering::Acquire);
+    OM_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    let orig = OM_ORIGINALS.lookup(this, &OM_ORIGINAL);
     if orig == 0 {
         return;
     }
@@ -1123,7 +1323,8 @@ unsafe extern "system" fn hk_om_set_render_targets_and_uavs(
     uavs: *const *mut c_void,
     uav_counts: *const u32,
 ) {
-    let orig = OM_UAV_ORIGINAL.load(Ordering::Acquire);
+    OM_UAV_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    let orig = OM_UAV_ORIGINALS.lookup(this, &OM_UAV_ORIGINAL);
     if orig == 0 {
         return;
     }
@@ -1139,7 +1340,8 @@ unsafe extern "system" fn hk_rs_set_viewports(
     num_viewports: u32,
     viewports: *const D3D11_VIEWPORT,
 ) {
-    let orig = RS_VP_ORIGINAL.load(Ordering::Acquire);
+    VP_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    let orig = RS_VP_ORIGINALS.lookup(this, &RS_VP_ORIGINAL);
     if orig == 0 {
         return;
     }

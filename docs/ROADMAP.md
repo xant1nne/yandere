@@ -1,7 +1,10 @@
 # Port roadmap: `reference` (C++) -> `yandere-core` (Rust)
 
 Reference root: `<local-path> Desktop\reference\reference`.
-Target: CS2 build **14201**, tested **offline / `-insecure` community servers only**.
+Target: CS2 build **14202** (updated 2026-12-18).
+Earlier offline/community test reports are historical. The latest user-reported
+environment is an **HvH public server, approximately 30 ms ping**; this is not a
+controlled server-side acceptance test.
 
 ## Frozen surface (do not touch)
 
@@ -13,6 +16,514 @@ Target: CS2 build **14201**, tested **offline / `-insecure` community servers on
   is outside this frozen surface and requires explicit approval.
 
 ## Current status (honest)
+
+### Deep audit (2026-12-18, pre-fix snapshot; source + local artifacts)
+
+Read-only audit of the tree at that point. It records source wiring, local checks and
+the local runtime log; it is **not** an in-game acceptance result. No binary
+analysis was performed in that audit session and no game session was run then
+(the later offline DLL scan is described in the provenance update below).
+
+Evidence boundary:
+
+- Source audited across `config`, `core`, `feature`, `render`, `resources`, `app`.
+- Checks re-run locally: `cargo fmt --all -- --check`,
+  `cargo check --workspace --offline`, `cargo test --workspace --offline`,
+  `cargo clippy --workspace --all-targets --offline`. All four passed with warnings
+  (dead code, missing `# Safety` docs, clippy style). Tests at that pre-fix
+  snapshot: **304 passed, 4 ignored** (see validation after the fixes below for
+  the current count). Three ignored tests need a local CS2 VPK, one needs an
+  installed CS2 VPK.
+- The payload log is at `C:\Users\dmitr\OneDrive\Desktop\yandere_log.txt`
+  (14,314 lines). There is no payload log at plain `C:\Users\dmitr\Desktop`.
+- `dist\yandere.exe`, `target\release\yandere_loader.exe` and
+  `C:\Users\dmitr\OneDrive\Desktop\yandere.exe` are byte-identical (25,536,512 bytes)
+  with the recorded SHA-256 `266153489AFCFCA848CD4BD0A1D9D969EBB0420D7B17FA31F1095ADAC8F0188B`.
+  A separate older build remains at `C:\Users\dmitr\Desktop\yandere.exe`
+  (24,768,000 bytes, SHA-256 `25EC5D319B1C454A2A086DF7BC45BB9B3A83DFAAE842C25D23DCE1544B0AEE89`,
+  2026-12-13); it is not the deployed build.
+
+Runtime log findings:
+
+- `movement: analog publication failed; native axes restored if seed missing` occurs
+  2467 times at 28 timestamps. The emitter (`app/src/lib.rs:399-402`) logs that prefix
+  for every `applied.movement == false`; `UserCmd::publish_movement`
+  (`core/src/systems/usercmd.rs:1706-1727`) has separate refusals for non-finite axes,
+  missing protobuf metadata, existing move subticks and a missing base-owner seed.
+  The single line cannot identify the failing stage.
+- 526 `movement_consumption` samples are logged; all have `server_ack=unavailable`,
+  none has `crc_bytes_match=false`. No server-side acceptance is present in the log.
+- `hop_write_failures>0` never occurs; `hop_subtick_lands>0` occurs in 282 samples.
+  Sampled frames report `pixel_surf=[ticks:0 found:0 wrote:0 fail:0 silent:0]`, so no
+  pixelsurf activation is recorded.
+- 1120 `trigger:` samples: 34 with `enabled=true`, 23 with `checked>0`, none with
+  `published>0`. No successful triggerbot shot is recorded.
+- No `rewind`, `lagcomp`, `backtrack`, `shootpos`, `spread` or timing/pose diagnostic
+  lines exist in the log; the reported Scout symptoms remain unmeasured.
+
+Source findings that change or sharpen the status text:
+
+- **M1:** the cumulative-yaw endpoints including `when=1.0`
+  (`core/src/systems/usercmd.rs:621-695`), `STRAFE_LANDING_GUARDS`
+  (`feature/src/movement/impls.rs:836,898,906`), AA-after-capture ordering
+  (`feature/src/combat/cmd.rs:253-303`) and ground-jump recovery
+  (`feature/src/movement/bhop.rs:68-74`) are present. `landing_jump_written`
+  (`bhop.rs:22`) and `clear_subtick_list` (`core/src/systems/usercmd.rs:2056`) are
+  dead code; `feature/src/movement/telemetry.rs` has no call sites. The 2026-12-13
+  pixelsurf description is stale (now 8 directions, `SCAN_STEP=4.0`, 3-tick
+  lookahead at `pixelsurf.rs:330-372,514-540`), but `forecast_contact` is test-only
+  (`pixelsurf.rs:102,724,739`) and the requested swept-hull / lip-corner-gap scoring /
+  forecast-validity diagnostics remain absent.
+- **R1:** `rewind=unavailable` is a literal diagnostic string
+  (`feature/src/combat/scan.rs:90-105`, `lagcomp.rs:559-578`), not an availability
+  flag. `LagRecord` stores only `flags, tick, simulation_time, observed_at, origin,
+  velocity, bounds_min, bounds_max` (`lagcomp.rs:30-40`); no historical bone or
+  hitbox poses exist. `backtrack` only sets `BACKTRACK_REQUESTED` telemetry
+  (`rage.rs:282-288`, `scan.rs:57,100,226-229`) and has no combat effect.
+  Extrapolation is a forward kinematic pose delta (`scan.rs:392-415`) with
+  `div_ceil(ping_ms * 64, 2000)` one-way lead (`rage.rs:196-212`). No shoot-position
+  mismatch detector exists. `core/src/systems/prediction.rs` is local
+  `ClientSidePrediction` only and effectively unwired.
+- **Build surface:** `EXPECTED_BUILD_NUMBER=14202` and the write gate check the engine
+  build number plus 12 non-zero DW globals (`config/src/signatures/offsets.rs:170-176,245-294`,
+  `app/src/lib.rs:617-629`). At that snapshot many registry comments still cited
+  14201 or web sources and `patterns::missing()` returned an empty slice
+  (`patterns.rs:249-252`); the later provenance update adds the 79-entry registry
+  report and six review-required names. The
+  historical usercmd layout in this document no longer matches the current constants
+  (`offsets.rs:182-233`). CreateMove validates signature plus vtable slot, while
+  CommandReady trusts a hardcoded RVA (`app/src/lib.rs:472-537`).
+- **M1.5:** the skins apply path is wired (`feature/src/changer/inventory.rs`, called
+  from `app/src/lib.rs:164,669-673,892`), but `changer/econ.rs` is a parallel path not
+  exported as `feature::skins`; neither path can be declared visually working from
+  source. The nade suite is wired (`feature/src/combat/cmd.rs:249-250`), but
+  `nade_helper::apply_aim` ignores grenade-type filters and `release/run/delay/jump`
+  fields that the drawing path honors (`nade_helper.rs:213-227,315-361`).
+- **World phases:** M2 has only rain/snow/stars/tracer blobs and CP0-CP3, not the full
+  effect list. M3 has Plastic/Metallic KV3 variants but no snow-cover tiers or full
+  wet-floor parameter set. M4 has no glove/charm/item-group chams, dissolve, history
+  or glow subsystem; `DRAW_ORDER`, `DRAW_FLAGS`, `DRAW_LAST`, `generate` and
+  `finish_layer` in `feature/src/world/materials/chams.rs` are unused. M5/M6/M8/M9
+  requested tables, assets and modules remain absent. **M7 correction:** unlike the
+  M7 ledger note below, `render/src/backend/deep_snow.rs` already hooks the scene
+  RTV/depth, resolves MSAA, binds the scene DSV and draws tiled snow mesh;
+  `feature/src/world/deep_snow.rs` builds the bounded tiles
+  (`app/src/lib.rs:176`, `render/src/backend/hooks.rs:545-563`).
+
+Immediate diagnostic work implied by the audit: emit reason-specific publication
+refusals and per-stage cost, record timing/pose evidence for the R1 retest, resolve
+and record per-entry 14202 signature/offset provenance, reconcile the usercmd layout
+table, and complete the three pixelsurf layers before any runtime claim.
+
+Fixes started after the audit (2026-12-18, local source validation only; no in-game
+verification):
+
+- **M1 publication diagnostics:** `PublishOutcome` / `publish_movement_outcome`
+  distinguish non-finite axes, unreadable metadata, existing move subticks,
+  owner axes, unchanged/restored seedless fallback and each sync/append/write/sort
+  refusal. `InputSystem` records per-outcome counters and `last_publication()`,
+  the runtime failure line now names the stage, and `strafe_diagnostics()` prints
+  non-zero `analog_publish=[...]` counts. Unit test
+  `publication_outcomes_name_the_refusing_stage` added.
+- **M1 per-stage `CreateMove` timing:** `app/src/lib.rs` records `original`,
+  `resolve`, `desubtick`, `features`, `apply`, `total` and logs
+  `movement_timing: original[avg=... max=... n=...] ...` on the throttled
+  sample-consumption cadence (sub-microsecond values print as `ns`). Per-command
+  stage timings are buffered and committed once under one mutex, so snapshots are
+  consistent; logging is excluded from timed spans (deferred resolver/retention
+  lines are flushed after the timer stops) and `total` excludes tail bookkeeping.
+  Each stage's `n` counts only commands reaching that stage because early exits
+  skip later stages. Unit tests cover formatting, accumulation/reset, and
+  `TotalTimer` stop/drop single-commit behavior. Timing instrumentation is
+  local-source only.
+- **M1.5 nade aim parity:** `nade_helper::apply_aim` now skips filtered grenade
+  types the same way drawing does. Lineup `release/run/delay/jump` fields remain
+  unused by the aim path.
+- **R1 decision/pose telemetry:** `combat::scan` wraps `scan_inner` and exposes
+  `last_scan reason= eval= pose=live|forecast|none extr= bt_req= hc= dmg= dist=`
+  through `trace_diagnostics()`; `last_scan reason` follows the final reported
+  post-gate reason, pose/HC/damage tag only the candidate that can be returned,
+  and the provisional FOV-only target no longer fabricates `pose=live`.
+  `app/src/lib.rs` now logs `combat::cmd::profile_summary()`, but without
+  double-logging destructive `strafe_diagnostics`/camera counters. Knifebot and
+  other non-scan reports use `report_non_scan` so they also report missing
+  reasons and clear stale firearm geometry. No rewind is claimed
+  (`rewind=unavailable`); this is diagnostic evidence only.
+- **Usercmd layout checklist:** the M1 layout table below was reconciled to the
+  current `config/src/signatures/offsets.rs` message-relative constants
+  (`CBasePB` 0x10 header, 0x38-byte subtick step). Adjacent comments still mix
+  14201/14202 provenance, so runtime layout validation remains open.
+- **3D ground snow:** `feature/src/world/deep_snow.rs` traced with only
+  `CONTENTS_BLOCKLOS` (`0x40`), which is an interaction-layer bit and misses
+  ordinary solid world brushes, so no tile produced hits or meshes. It now traces
+  world-visible layers `SOLID | WINDOW | MOVEABLE` (`0x4003`), excluding the
+  `PLAYERCLIP`/`MONSTER` layers that full `MASK_SOLID` would hit, and the
+  periodic log prints both feature and render tile counters
+  (`deep_snow: on= tiles= done= hit= built= traced= | render: hooks= tiles= drawn=
+  passes=`) to verify in-game. The menu now has a `Snow strength` selector
+  (`Dusting`, `Light`, `Medium`, `Ankle-deep`) that sets drift height/ground
+  depth/drift mounds, with the existing sliders kept for fine tuning. Runtime
+  appearance on a live map remains unverified.
+- **Pixel Surf three layers:** pure geometry (`sweep_hull_boxes`,
+  unit-normal classification, plane-offset `same_surface`, nearest candidate),
+  bounded two-tick forecast (`forecast_ok`: signed approach-side plane check on
+  every tick plus 3D wall-tangent speed including gravity loss; applied to the
+  current scan candidate, future forecast samples and ground fallback),
+  world-wish key encoding (`command_wish` always within 22.5 degrees of the
+  view, falling back from over-wide sticky keys), checked command writes with
+  deferred state/silent-view commit and best-effort rollback, and expanded
+  `pixel_surf=[ticks probes candidate found forecast_ok forecast_reject wrote
+  fail silent handback]` diagnostics (candidate counts scanned surf hits, found
+  counts forecast-accepted candidates). `reset_for_skipped_tick` clears stale
+  active/lock state on pipeline early returns. `write_base_view_angles_only`
+  now sets protobuf has-bits only after the guarded value write succeeds.
+  Local source/test validation only; live surf behavior remains unverified.
+- **Audit follow-up (Pixel Surf / timing / R1 telemetry):** `forecast_contact`'s
+  signed plane distance now uses the live outward-normal convention
+  `(predicted - point) · unit` with live-normal tests; the ground fallback now
+  requires a floor-normal ground trace, persistent same-surface future samples
+  and the forecast gate (including tangential speed). Every post-gate
+  `CreateMove` early return and the gate-disabled branch (any slot) call
+  `pixelsurf::reset_for_skipped_tick()`, `reset_bhop_cycle()` and
+  `autopeek::reset()`, and the Pixel Surf reset also cancels a pending camera silent-view request
+  (`camera::cancel_silent_view`) so a skipped tick cannot leave
+  `PRESERVE_REQUESTED` set or a stale bhop/air state; `slot != 0` overwrite
+  calls and the pre-hook `original == 0` branch are deliberately left alone.
+  Knifebot requests silent view only after the full write chain succeeds and
+  attempts best-effort rollback of the attack button/subtick and base angles on
+  partial failure; movement axes/rotated events and a pre-held button's changed
+  edges are not fully restored (documented limitation).
+  `write_base_view_angles_only`, `write_view_angles_ex`,
+  `set_primary_shot`/`set_trigger_shot`, button helpers and move/mouse/tick
+  setters write values before has-bits and use checked `try_set_bits`; shot
+  writers and `write_view_angles_ex` capture a stack-only `CommandStateBackup`
+  (history entries/values/bits, buttons, base angles/axes and subtick state) and
+  restore it through guarded writes best-effort on failure.
+  `SubtickStateBackup::restore` rejects any count outside
+  `0..=MAX_SUBTICK_STEPS`, and `write_view_angles_ex` rejects history counts
+  outside `0..=MAX_HISTORY_ENTRIES` before mutating anything, so capture and
+  rollback cover the whole writable range. Rollback is
+  best-effort: if a restore write itself is refused, or for sort-failure pointer
+  order and void `clear_button_events` failures, the original state may remain
+  partially modified. Tests cover rollback of a failed primary shot without a
+  history entry, restoring subtick count/step bytes including count `0`,
+  rejecting out-of-range subtick counts without panicking, and rejecting an
+  out-of-range history count without mutating the command. The Pixel Surf ground fallback reuses the current airborne velocity/gravity forecast and prior hold
+  lock for continuity; its write-failure rollback restores axes/base angles
+  best-effort and does not restore directional button bits/subtick events.
+  Non-scan reports reset scan duration/extrap/backtrack
+  and trace fields; rage/knifebot early returns report a reason (including
+  trace unavailable distinct from no target); legit trigger and hide-on-shot
+  statuses update `last_scan reason`. Tests added for live-normal
+  forecast geometry, horizontal tie-break, skipped-tick reset/handback (also
+  asserting the reset clears `PRESERVE_REQUESTED` and bhop
+  ground/last-pass state), and base-angle final value/has-bits state (not a
+  mid-write failure injection).
+- **Windows / custom-build compatibility (static source changes, 2026-12-18):**
+  loader startup no longer exits silently on window/swapchain/D3D11
+  initialization failure: it appends timestamped lines plus render `[trace]`
+  output to `yandere-loader.log` (next to the loader, TEMP fallback); the
+  startup message box reports the path actually written (or that neither
+  location could be written), and the injection status reports the written
+  path when available. It captures hardware/WARP `HRESULT` details from
+  `D3D11CreateDeviceAndSwapChain`. `Dx11::new` keeps its `Option` signature but
+  traces each failing stage and installs the deep-snow hook only after all
+  fallible steps succeed; `recreate` also detects backbuffer format changes and
+  logs rate-limited `GetDesc`, `GetBuffer`, `CreateRenderTargetView`, and
+  `GetDeviceRemovedReason` details. The loader unbinds the render target before
+  `ResizeBuffers`, logs resize errors, and retries RTV recreation each frame
+  (cheap early-return when current) so a transient failure does not leave a
+  blank window. Font atlas creation degrades to empty glyph tables instead of
+  panicking when `CreateDIBSection`/`CreateCompatibleDC` fail (including
+  deleting a partially created DIB). Payload diagnostics no longer fall back to
+  a relative `yandere_log.txt`, prefer `OneDrive\Desktop` when that directory
+  exists and otherwise `Desktop`, then fall back through
+  `%LOCALAPPDATA%\yandere`/TEMP if Desktop is unwritable, record the eventually
+  opened path (including after an earlier failed attempt), log VEH registration
+  state, and include `rendersystemdx11.dll`, `SDL3.dll` and common overlay
+  modules in crash dumps. The VEH path tries the opened log then every written
+  candidate if `LOG_PATH` is unset, while the handler remains best-effort: it
+  allocates/symbolizes before opening the file, so a fault under a
+  heap/loader lock or a concurrent second fault can still deadlock or drop the
+  crash record. Runtime extraction errors include the directory/file path; the
+  loader requires `rendersystemdx11.dll` after `client.dll` and waits up to 10
+  seconds for optional `SDL3.dll` (menu-cursor shortcuts only), continuing with
+  a warning log only on timeout while other wait errors (for example CS2 exit)
+  abort; `remote_function` path matching normalizes extended-length
+  prefixes/case and reports both paths on mismatch; `loader/build.rs` accepts
+  `combase.dll`/WinRT storage system modules; the README notes
+  `LAUNCH_INSECURE = false` (the loader does not pass `-insecure`). The payload
+  logs an explicit `degraded: build gate closed` line and `degraded=` flag when
+  build/offset checks disable mutations, though the exported status remains
+  ready so menu/render diagnostics still load. All of these are
+  compile/test-checked only; no target-machine runtime verification, and known
+  limits remain (hand-written remote stubs without unwind metadata, direct
+  code/vtable patches, EDR/anti-cheat hardening, unsupported-build behavior,
+  and the VEH logging limitation above).
+- **Signature / offset provenance (local binary scan, 2026-12-18):**
+  `config/src/signatures/patterns.rs` now records all 79 signature pattern
+  entries in `SIGNATURES` (seven other `SIG_*` constants are non-pattern integer
+  helpers/displacements) with intended module, local module-relative RVA, status
+  (`Unique`/`Shared`/`Multiple`/`StaleTarget`/`Conflict`), review flag and note,
+  and emits a one-line `signature registry: entries=79 unique=35 shared=37
+  multiple=3 stale=2 conflict=2 review=[...]` log line plus issue details from
+  `initialize()`. Six entries require review: `SIG_CREATE_MOVE_PROLOGUE` (5
+  unrelated client matches), `SIG_ENTITY_LIST` and `SIG_LOCAL_PLAYER_PAWN`
+  (legacy RIP targets `0x23B46C8`/`0x2239E70` differ from the current
+  `DW_ENTITY_LIST`/`DW_LOCAL_PLAYER_PAWN` globals `0x2714590`/`0x255EAB8`),
+  `SIG_CACHE_PARTICLE` and `SIG_PARTICLE_CREATE_EFFECT` (both match client
+  `0x7C8210`), and `SIG_PREPARE_SCENE_MATERIAL` (2 client matches).
+  `SIG_RS_GET_RESOURCE_VIEW` intentionally has two matches and is marked
+  `Multiple` without review. `config/src/signatures/offsets.rs` now carries
+  per-entry `OFFSET_PROVENANCE` for the 12 guarded `DW_OFFSETS` globals plus
+  `ENGINE_BUILD_NUMBER`, logging `offset provenance: entries=13
+  local_binary=3 review=[...]` (`DW_VIEW_MATRIX`, `DW_CSGO_INPUT`,
+  `DW_INPUT_SYSTEM` local-binary verified; `DW_ENTITY_LIST`,
+  `DW_LOCAL_PLAYER_PAWN`, `ENGINE_BUILD_NUMBER` need review). Important
+  limitation: this scan proves only pattern/target presence in the scanned
+  on-disk DLL bytes; it does not prove runtime behavior or certify build 14202
+  without a runtime build-number reading (`engine2.dll+0x6B2D18` on disk is
+  `0xFFFFFFFF`, not a runtime value). Local `steam.inf` reports
+  `ClientVersion=2000955`, `PatchVersion=1.42.0.2`, `VersionDate=Dec 16 2026`,
+  `SourceRevision=11349698`.
+
+#### Release verification (2026-12-18, 20:58)
+
+After the rollback assertions, autostop/air-pickup floor, bhop diagnostics,
+Quick Peek wiring (including audit fixes: skipped-tick state reset, shot-read
+baseline preservation) and autonomous lagcomp ping horizon changes, the release
+was rebuilt with `build.bat`. `dist\yandere.exe` and
+`target\release\yandere_loader.exe` are byte-identical (25,665,024 bytes,
+SHA-256
+`ADC882E5048F41B76573D19CE3872D335E4865227802D7404BF480A353EAE91C`,
+dist mtime 2026-12-18 20:58:31). The `C:\Users\dmitr\OneDrive\Desktop\yandere.exe`
+copy is still the earlier 20:47 build (`C91E2518...B849B6`) because that file
+was locked by the running `yandere.exe` (PID 3732, YANDERE window, started
+20:48:43; CS2 was running at the first attempt and has since exited, but the
+loader process still holds the file) and the copy step failed with "file is in
+use by another process" and was not forced by killing the user's process.
+Re-run the copy after closing the loader. Validation after these changes: fmt/check/test/clippy
+pass with existing warnings; **330 passed, 4 ignored**. No in-game acceptance is
+claimed.
+
+### Log-driven diagnostics and fixes (2026-12-18 evening, working tree)
+
+The 20:48 log session (lines 16576–20444) was analyzed end to end. No errors,
+panics or `analog publication failed` lines. Findings and the resulting
+source-only fixes (not rebuilt, not runtime-verified):
+
+- **Deep snow never rendered in any of the 23 sessions** (`render: hooks=true
+  tiles=0 drawn=0 passes=0`) while the feature side builds tiles normally
+  (`on=true tiles=103 done=103 hit=81 built=103 traced=105472`). `tiles=0`
+  proves `draw_snow_pass` was never reached, so either the OM/UAV/VP detours
+  never fired on the game's context or the scene-DSV transition never
+  triggered. `render/src/backend/deep_snow.rs` now records reason counters
+  (`om= uav= vp= trans= tskip= binds= trig= dcalls= dbusy= fskip= nodev=
+  gpufail= notiles= norte= upfail= drained=`) that separate hook reached,
+  scene bind, trigger, draw attempt and every early-out reason; upload
+  failures and drained tile uploads are counted; `DRAWN_THIS_FRAME` is set
+  only after a pass actually rendered instead of before the draw. Hooks now
+  patch every distinct context vtable reachable through
+  `ID3D11DeviceContext1..4` casts of the immediate context, with a per-vtable
+  original dispatch (`HookOriginals`) so a derived vtable still calls the
+  correct original. The next log run will show which link in the chain is
+  broken.
+- **Retention `changed_after` was dominated by an expected engine wipe.** The
+  subtick list of the published command is reset to empty by the engine
+  between our publication and the next CreateMove call's `original` (bracketed
+  by before/after observations where only `original` ran; buttons and analog
+  axes stay identical). Our pipeline re-publishes inside the same call, so
+  this is not lost movement. `observe_command_retention` now classifies that
+  exact pattern (equal buttons/axes, sub `>0 -> 0`) as `sub_wipe=` in the
+  totals line and keeps `changed_before=/changed_after=` for real
+  modifications; the misleading `overwrite_skipped=` label (nothing was
+  skipped) is now `overwrite_calls=`.
+- **Autosave wrote the profile every 20 s unconditionally** (24 saves + 23
+  boot-pointer rewrites per session). `autosave_active_profile` now
+  serializes the live settings once per interval and skips the disk write
+  when the bytes match the last successful autosave; the boot pointer in
+  `default.yd` is rewritten only when the stored pointer actually changes.
+  `Storage::serialize` shares the exact save serialization.
+- **Boot restore never worked**: all 23 sessions logged `config: loaded
+  default.yd` because `Storage::load` names every profile after its own file,
+  making the boot pointer unreadable; the user manually reloads their profile
+  each session (first `saved 123.yd` ~25 s after launch). `load_startup_profile`
+  now reads the boot file through the new `Storage::load_raw` (preserves the
+  stored `active_profile`, still normalizes groups/binds) so a restart reopens
+  the last active profile as the code comment always intended. Covered by a
+  new `load_raw_preserves_the_stored_boot_pointer` unit test.
+- **Chams `preset_miss` was pure normal filtering** (`preset_miss == skipped`
+  == 4,489,070; `owner_miss=class_miss=0`): the only reached skip branch is
+  `select(...).filter(wanted)`. It is now split into `preset_class_miss=`
+  (no preset group for the entity class) and `preset_off=` (group exists but
+  all layers disabled), so a healthy log no longer reads as millions of
+  misses.
+- **`hop_subtick_lands=0` was a setting, not a defect**: the active profile
+  has `misc.movement.prediction_bhop=false` (new-config default `true` never
+  touches existing `.yd` files), so the predictive landing branch is gated
+  off. Bhop diagnostics now include `hop_predict=` mirroring the live
+  argument so future logs are self-explanatory.
+- **Bhop ground-pass semantics (from the same working tree, pinned by unit
+  test, no runtime evidence yet):** the one-tick IN_JUMP strip for a
+  consumed-but-unprocessed ground jump now requires
+  `local_processed_command == Some(p)` with `p >= last_ground_pass && p < seq`
+  (`consumed_ground_jump`); an unreadable or delayed `local_processed_command`
+  no longer clears a pending ground jump, and a past pass can never re-strip
+  on a later sequence. Requires controlled in-game confirmation (hold Space,
+  watch `hop_air_clears`, landing friction and rise timing).
+
+- **Audit follow-up (read-only review of this stage):** three medium findings
+  were fixed — the D3D hook now publishes the original slot target *before*
+  patching (a game thread entering the detour during the install window can no
+  longer drop the game's bind), the scene-DSV cache is only written when the
+  frame size was readable (a `sync_frame`-held FRAME lock can no longer poison
+  the cache with a false "not scene" verdict, pre-existing), and
+  `DRAWN_THIS_FRAME` is stored before releasing the reentrancy guard. Also:
+  `Storage::load` now delegates to `load_raw` (no duplicated parse body), a
+  unit test pins `serialize` byte-stability across clones/repeats (the
+  autosave cache depends on it), and the bhop ground-pass semantics change
+  above is documented. Remaining audit lows (one redundant first-save per
+  session, sub_wipe merging before/after observations, boot-rewrite failure
+  not re-armed in the cache) are accepted and noted.
+
+Validation after these changes: `cargo fmt --all -- --check`, `cargo check
+--workspace --offline` and `cargo clippy --workspace --all-targets --offline`
+exit 0; `cargo test --workspace --offline`: **332 passed, 4 ignored**. No new
+release was built by this stage; the desktop copy is still the 20:47 build.
+Runtime evidence (new log with the new counters, then controlled in-game
+checks) is still required.
+
+### Movement, autostop, Quick Peek and autonomous ping adaptation (working tree)
+
+Implemented after the earlier release snapshot; source, unit-test and last-log
+analysis only. No controlled in-game acceptance is claimed.
+
+- **Air weapon-pickup / autostop improvements:** `autostop::accurate_floor`
+  returns a non-zero floor in air (`min(250 * 0.34, 85) = 85`) while the ground
+  floor still scales with the live speed budget and is capped at 85. The
+  between-shots pickup brake and the on-land brake now target that floor instead
+  of `0.0`, so an airborne pickup without friction no longer counter-strafes to
+  a full stop (and a hitchance-deficit air stop cannot go below the floor).
+  `WAS_AIRBORNE` is only updated from readable pawn flags, so missing flags no
+  longer fabricate a landing edge. If the one-tick timed ground stop write
+  fails, the regular brake path is still attempted. Counters
+  `autostop=[ground:.. air:.. between:.. on_land:..]` were added to movement
+  diagnostics. Unit tests cover air floor, ground scaling, partial brake and
+  momentum preservation at/below the floor. TimedStop and existing hitchance
+  logic are otherwise retained.
+- **Movement / bhop diagnostics from the latest log:** the latest log session
+  (from line 14315) contains zero `movement: analog publication failed` lines;
+  the 2467 occurrences are from an older session. Its
+  `analog_publish=[existing_move_subtick:13129 sync_appended:30149]` records
+  retained producer subtick steps, not publication refusals. The
+  `hop_subtick_lands` diagnostic previously reused `GROUND_PASSES`, which was
+  also incremented on every ground pass. It now has its own counter next to
+  `hop_ground_passes`; failed `write_bhop_jump` attempts increment
+  `hop_write_failures`. `prediction_bhop` defaults to `true` for new configs
+  (existing `.yd` files keep their stored value). Controlled-server
+  `movement_steps`, touchdown and analog-publication evidence is still required
+  before claiming movement acceptance.
+- **Quick Peek (autopick):** `QuickPeekSettings { enabled, color, retrack_color }`
+  is wired end-to-end. UI: Misc -> Movement -> "Quick peek" next to Auto peek
+  with peek/retrack color pickers. `requires_non_bhop_command` and
+  `movement_enabled` include `quickpeek.enabled`. `movement::autopeek::on_create_move`
+  drives it under the same MutationGuard/UserCmd path as Auto Peek (Auto Peek's
+  bound hold takes priority; Quick Peek runs otherwise) and resets on menu, lost
+  input focus, disabled writes, playback, dead/invalid pawn, or any skipped
+  CreateMove tick (including gate-disabled/no-map/menu/post-original early
+  returns in `app/src/lib.rs`). The anchor follows the player only while nearly
+  stationary (`speed <= ARRIVE_SPEED`, 18 u/s) before leaving and freezes once
+  the player moves beyond `MOVED_AWAY_DIST` (each tick is smaller than that
+  distance, so the old helper would chase the player indefinitely); a missing
+  `m_iShotsFired` read keeps the previous baseline and never fabricates a shot,
+  while a confirmed shot switches to retracking and arrival clears the anchor so
+  the next peek re-anchors in place. `autopeek::draw` shares the marker renderer
+  and uses `retrack_color` while returning. This is a reasonable implementation
+  layered on the existing module; the reference does not specify Quick Peek
+  semantics. Tests cover steering/braking, anchor freeze, shot-triggered
+  retrack, failed shot-read preservation, state reset and the command gate.
+- **Ping adaptation as an autonomous lagcomp part:** the separate
+  `WeaponGroup.ping_extrapolation` field, its defaults/`EMPTY_GROUP` value and
+  the Rage menu `Ping adapt` entry were removed. Old `.yd` files stay readable
+  because serde ignores the unknown field. The bounded RTT/2 forecast horizon is
+  now `lagcomp::extrapolation_ticks(base, ping_ms)`, used by Rage whenever
+  `Extrapolation` is enabled and always fed the live `snapshot().local_ping`;
+  there is no separate ping toggle. `Extrapolation` and `Backtrack` controls
+  remain, lag compensation is still not implemented (`rewind=unavailable`, no
+  historical hitbox poses), and RTT lead is not a server rewind. Tests for this
+  horizon now live in `lagcomp.rs` and cover bounds and ping scaling.
+
+### Current priorities and evidence (2026-12-18)
+
+This dated update supersedes conflicting 2026-12-12 status statements below.
+Those older reports and the remaining port inventory are retained as history.
+
+1. **Movement / landing / AA — open.** After the amphs-based changes, the user
+   reported that strafing was initially acceptable, then reported stops on landing
+   and occasional stalls/stops with AA. This is partial user feedback, not full
+   movement acceptance. The inspected `OneDrive\Desktop` log contains repeated
+   `movement: analog publication failed`; the failing stage and its relationship
+   to landing/AA have not been established. The audit above shows this is one shared
+   log prefix for several refusal branches in `publish_movement`, so reason-specific
+   counters are required. Next: identify publication refusals
+   and measure command-stage cost and horizontal speed across touchdown, takeoff
+   and repeated command processing on a controlled server.
+2. **Rage / Scout — open.** Reported environment: Scout, about 30 ms ping,
+   extrapolation set to two ticks, user reports the config is well tuned. Reported
+   symptoms include misses, excessive extrapolation, slow decisions, occlusion
+   concerns, poor stopping and backtrack concerns. `Spread`, `shootpos mismatch`
+   and `lagcomp` are suspected causes, not confirmed server messages. In particular,
+   the user clarified that shoot-position mismatch is felt, not logged. No video
+   is available; investigation must not depend on receiving one. The audited log
+   contains no timing, pose, backtrack, spread or shoot-position diagnostics, and
+   `Backtrack` has no combat effect in source.
+3. **Automatic lag compensation — requested, NOT implemented.** The user requires
+   it as underlying timing infrastructure, without a menu switch. Current records
+   contain origins, velocities and bounds, but no historical hitbox poses; the
+   scanner reports `rewind=unavailable`. The separate `Ping adapt` control and
+   `WeaponGroup.ping_extrapolation` field were removed: ping adaptation is now an
+   autonomous `lagcomp::extrapolation_ticks(base, ping_ms)` part used whenever
+   `Extrapolation` is enabled, with no extra toggle. Existing `Extrapolation`
+   and `Backtrack` controls do not demonstrate a complete lag-compensation path.
+   RTT-based lead must not be presented as
+   lag compensation. Acceptance requires consistent timing/pose evidence and
+   server-side validation in a controlled test; client miss impressions alone
+   cannot establish which historical state the public server evaluated. The audit
+   sharpens this: `rewind=unavailable` is a hard-coded diagnostic string, not a flag,
+   and no historical hitbox poses are stored.
+
+Implemented in the current working tree, with runtime acceptance still open:
+
+- Build-14202 compatibility updates to the build guard, globals, signatures and
+  native call sites. Source/dump checks are not proof that every feature works; the
+  registry still mixes 14201/web-sourced entries, the runtime guard only checks the
+  build number plus 12 globals, and the usercmd layout table below is stale.
+- Strafe yaw serialization uses cumulative increments at interval endpoints,
+  including `when=1.0`; finalization accepts that endpoint. Steering follows
+  the amphs target-direction rule and preserves the selected movement pedals.
+- Landing forecast yields the contact command to native movement/jump handling;
+  a `landing_guards` counter was added. Ground-jump recovery now checks whether
+  the previous command was locally processed. Strafe parity is derived from the
+  command number to keep repeated processing deterministic.
+- Forecasting rejects stale or mismatched target records instead of falling back
+  to a default context. The bounded ping horizon lives inside lag compensation
+  (`lagcomp::extrapolation_ticks`) and, when `Extrapolation` is enabled, always
+  rounds the live local ping's RTT/2 estimate upward to a whole tick. This
+  remains an approximate forecast, not a server rewind.
+
+Pre-fix snapshot validation, re-confirmed by the deep audit above: fmt,
+workspace check, workspace tests and all-target clippy passed (existing warnings);
+**304 tests passed, 4 ignored**. See the latest "Release verification" block
+above for the current count (**330 passed, 4 ignored**); earlier 304/320/327
+snapshots are historical. At that earlier snapshot the release
+was built and copied to `OneDrive\Desktop\yandere.exe`; its SHA-256 matched
+`dist\yandere.exe` at the time:
+`266153489AFCFCA848CD4BD0A1D9D969EBB0420D7B17FA31F1095ADAC8F0188B`
+(historical artifact; the current hash is the newer one under "Release
+verification"). These checks predate this documentation-only update. The latest
+movement/Rage changes have no recorded controlled in-game acceptance result.
+
+### Historical baseline (2026-12-12)
 
 Previously reported working: menu, loader/inject end-to-end, config/persistence,
 HUD/watermark, ESP (ours), and a couple of basic world functions. These are historical
@@ -112,20 +623,20 @@ All phases below remain open until their acceptance evidence is recorded.
 
 | phase | evidence available now | outstanding acceptance |
 |---|---|---|
-| M1 | movement source and unit tests exist; reported broken | offline movement measurements |
-| R1 | existing combat source and unit tests exist; reported broken | successful reproduction/retest |
+| M1 | build-14202 changes and tests; partial positive strafe feedback, landing/AA failures still reported; shared failure log cannot localize the refusing branch | reason-specific publication counters and controlled landing/AA measurements |
+| R1 | build-14202 combat changes and tests; Scout misses reported at about 30 ms; no pose history, `rewind=unavailable` literal, `Backtrack` telemetry-only | controlled timing/pose evidence, decision-cost measurements and firing retest |
 | M1.5 | changer and native inspect integration exist; both reported broken | dependency gate, night/sky results, changer and preview retests |
 | M2 | weather/lightning modules and particle resources exist | visible effects, toggle cleanup |
 | M3 | material modules exist; app calls settings synchronization | material behavior and restoration |
 | M4 | chams modules exist | requested categories/layers and optional glow results |
 | M5 | built-in sky selection and basic material variants exist; requested shader packs and night-light tables not found | full sky/theme/night-light implementation and results |
 | M6 | eight postprocess presets exist; requested 18 atmosphere presets and time-of-day publisher not found | atmosphere implementation, atomic application and restoration |
-| M7 | backbuffer postprocess exists; requested scene passes not found | scene handoff, requested passes and MSAA results |
+| M7 | backbuffer postprocess plus deep-snow scene RTV/depth/MSAA pass exist | remaining requested scene passes and in-game results |
 | M8 | shader exposure and motion blur exist; frost and exposure-volume implementation not found | remaining implementation and runtime results |
 | M9 | thunder playback uses WinMM/MCI; requested rain-loop / Media Foundation / XAudio2 path not found | rain-loop implementation, playback and resource cleanup |
-| M10 | static checks below passed on the current working tree | full runtime regression and deployment |
+| M10 | 2026-12-18 code checks passed; release deployed with matching hashes (see current update) | full runtime regression; deployment alone is not acceptance |
 
-No live game check or deployment was performed in this audit. Source existence is
+No live game check or deployment was performed in the 2026-12-12 audit. Source existence is
 recorded only to prevent already-written code from being mistaken for missing code.
 
 Evidence for the remaining-phase inventory:
@@ -133,8 +644,11 @@ Evidence for the remaining-phase inventory:
   grading presets. It does not supply the M6 atmosphere snapshot/restore contract.
 - `render/src/backend/postprocess.rs::apply` copies the supplied backbuffer and draws
   a fullscreen triangle with no depth target. Its shader in
-  `render/src/shaders/postprocess_ps.hlsl` performs grading and camera blur. That
-  establishes existing postprocess work, not the M7 scene-depth handoff or snow mesh.
+  `render/src/shaders/postprocess_ps.hlsl` performs grading and camera blur. That is
+  backbuffer work only; the M7 scene-depth handoff and snow mesh are in the separate
+  `render/src/backend/deep_snow.rs` / `feature/src/world/deep_snow.rs` path
+  (`app/src/lib.rs:176`, `render/src/backend/hooks.rs:545-563`). Acceptance is still
+  open because no in-game result is recorded.
 - `feature/src/world/lightning.rs::ThunderAudio` plays the embedded MP3 through MCI;
   its `close` path closes playback and removes the temporary file. This is an
   existing thunder path, not evidence of the requested M9 rain-loop backend.
@@ -150,13 +664,25 @@ Goal: real, verifiable movement. `reference` sources: `project/core/features/mov
 orchestrated in `project/core/hooks/impl/cheat.cpp` (create_move ~1220-1568).
 Our files: `feature/src/movement/*`, `core/src/systems/usercmd*.rs`.
 
-Layout to confirm for 14201 (`usercmd` layout in `systems.hpp:136`):
-- `base_usercmd_pb` impl: `has_bits@0x00`, `subtick_moves@0x08` (arena/size/rep),
-  `m_move_crc@0x20`, `m_buttons_pb@0x28`, `m_viewangles@0x30` (x/y/z at +0x08/0x0C/0x10),
-  `forwardmove@0x48`, `leftmove@0x4C`, `upmove@0x50`, `impulse@0x54`,
-  `random_seed@0x5C`, `m_consumed_server_angle_changes@0x6C`, `cmd_flags@0x70`.
-- `subtick_move_step` = **0x28**: `button@0x08`, `pressed@0x10`, `when@0x14`,
-  `analog_forward@0x18`, `analog_left@0x1C`, `pitch@0x20`, **`yaw@0x24`**.
+Layout checklist reconciled to the current source constants
+(`config/src/signatures/offsets.rs`, 14202 target; several adjacent comments still
+cite build-14201 include headers, so runtime layout validation remains open):
+- `CUserCmd`: `pBaseCmd@0x40`, `command_number@0x08`, `m_nCommandType@0x94`,
+  `m_nButtons@0x58` (`CInButtonState::nValue` at +0x08),
+  `csgoUserCmd.nHasBits@0x20`, `inputHistoryField.nCurrentSize@0x30`,
+  `pRep@0x38`, `attack1_history@0x4C`, `attack2_history@0x50`.
+- `CBaseUserCmdPB` (message-relative): `CBasePB::nHasBits@0x10`,
+  `pArenaMetadata@0x08`, `subtick_moves@0x18`, `m_move_crc@0x30`,
+  `pInButtonState@0x38`, `pViewAngles@0x40` (`CMsgQAngle::angValue` at +0x18),
+  `client_tick@0x54`, `forwardmove@0x58`, `leftmove@0x5C`, `upmove@0x60`,
+  `random_seed@0x6C`, `mouse_dx@0x70`, `mouse_dy@0x74`. The current table defines
+  no impulse or `cmd_flags` constant.
+- `subtick_move_step` = **0x38** bytes: `button@0x18`, `pressed@0x20`, `when@0x24`,
+  `analog_forward@0x28`, `analog_left@0x2C`, `pitch_delta@0x30`,
+  **`yaw_delta@0x34`**.
+- Repeated field: count at +0x08, rep at +0x10, elements at +0x08.
+- Protobuf base: `nHasBits@0x10`, cached size@0x14, button/angle value@0x18,
+  history view angles@0x18.
 - Engine subtick cap **32**; `reference` self-budget **28**. `message_impl_offset = 0x10`.
 - Button state `{vtable, value, value_changed, value_scroll}` -> pb buttonstate1/2/3.
 
@@ -191,24 +717,37 @@ Pixel-surf audit (2026-12-13): `feature/src/movement/pixelsurf.rs` had a move-ty
 filter that only rejected the bitwise result `7|8|9`, so ladder, noclip and observer
 could pass through. It also retained the previous wall lock when origin, velocity,
 camera or tracing became unavailable, and ignored `pixel_surf_silent`. Those defects
-are fixed and covered by unit tests. The controller is still only a four-direction,
-one-unit nearest-wall probe with a tangent heading; it has no finite-surface sweep,
-lip/ledge candidate scoring, multi-tick forecast or contact confirmation like the
-reference `pixel_surf_prediction` / `pixel_surf_spots` path. Therefore it remains
-implemented / unverified, and the next redesign should be staged as:
+are fixed and covered by unit tests. Correction from the 2026-12-18 audit: the
+older source used 8 directions, `SCAN_STEP=4.0` and a 3-tick lookahead; the older
+"four-direction, one-unit" description is historical. The three-layer redesign was
+implemented in `feature/src/movement/pixelsurf.rs` (2026-12-18):
 
-1. pure geometry layer: swept hull contact, normal classification and candidate
-   scoring, with deterministic tests against finite walls, lips, corners and gaps;
-2. forecast layer: bounded two-tick movement prediction that can reject a wall which
-   is reachable only for one frame or would lose tangential speed;
-3. command layer: encode the chosen world wish while preserving user input edges,
-   then add runtime diagnostics for probe count, candidate, forecast validity and
-   hand-back.
+1. pure geometry layer: swept hull contact, unit-normal classification, plane-offset
+   surface identity and candidate scoring, with deterministic tests against finite
+   walls, corners, gaps, boundary contacts, ledges/steps and invalid inputs;
+2. forecast layer: bounded two-tick `forecast_contact`/`forecast_ok` prediction with
+   signed approach-side plane checks and wall-tangent speed (including gravity loss),
+   gating current-scan, future-sample and ground candidates; tests reject one-frame
+   contacts even at the live tolerance and upward speed loss;
+3. command layer: `command_wish` world-wish encoding within 22.5 degrees of the view
+   (sticky 35-degree key fallback), checked movement writes, deferred state/silent
+   commit with rollback, and runtime diagnostics for probe/candidate/found/forecast
+   validity/write/fail/silent/hand-back. Live scanning still uses native traces;
+   `sweep_hull_boxes` and `forecast_contact` remain deterministic fixtures.
 
-Do not call the feature working until the three layers have tests and an offline
-runtime retest records sustained contact, preserved tangential speed and clean exit.
+This is implemented / unverified, not accepted: it still needs a controlled in-game
+retest recording sustained contact, preserved tangential speed and clean exit, plus
+comparison with the reference `pixel_surf_prediction` / `pixel_surf_spots` path.
+Known limitation: command writes are not a true atomic transaction across the
+usercmd API; failures are detected, state is not committed, and restorable fields
+are rolled back on a best-effort basis.
 
 ### R1 - Reported triggerbot regression
+
+Expanded 2026-12-18 priority: investigate our existing Rage/Scout timing, forecast
+freshness, stopping and scan latency, and track the request for automatic lag
+compensation separately from optional extrapolation. See the current evidence
+section; no complete rewind/backtrack implementation or runtime success is claimed.
 
 This is a repair of our existing combat implementation, not a port of
 `reference/features/combat/**`. Keep its configuration and existing UI surface.
@@ -360,7 +899,7 @@ runtime acceptance open) - **NEW** (file to create; needs explicit approval per
 
 | REF source | OURS destination | status |
 |---|---|---|
-| `project\protection\patterns.cpp`, `patterns.hpp` | `config\src\signatures\patterns.rs`, `config\src\signatures\offsets.rs` | extend (re-find per 14201) |
+| `project\protection\patterns.cpp`, `patterns.hpp` | `config\src\signatures\patterns.rs`, `config\src\signatures\offsets.rs` | extend (re-find per 14202; runtime acceptance open) |
 | `project\systems\systems.hpp` (usercmd/pawn layout) | `core\src\systems\usercmd.rs`, `config\src\signatures\offsets.rs` | extend |
 | `project\core\hooks\impl\cheat.cpp` (install table + orchestrators) | `app\src\lib.rs`, `core\src\utilities\hooks.rs` | reuse/extend |
 | `project\core\hooks\hooks.hpp`, `impl\utility.cpp` | `core\src\utilities\hooks.rs`, `threading.rs` | reuse |
@@ -503,6 +1042,16 @@ combat code and does not expand the combat port scope.
 
 ## Risks / notes
 
+- **Two desktop payload paths:** `C:\Users\dmitr\Desktop\yandere.exe` is an older
+  2026-12-13 build with a different SHA-256; the verified deployment is
+  `C:\Users\dmitr\OneDrive\Desktop\yandere.exe`. Launching the stale copy invalidates
+  any retest.
+- **Signature provenance:** the 2026-12-18 offline scan added a 79-entry
+  `SIGNATURES` registry report and offset provenance, but several entries still
+  need review (see the provenance update above) and some schema comments still
+  cite 14201 headers. The report proves only on-disk pattern presence, not
+  runtime behavior, and the build guard cannot be certified on build 14202 until
+  the runtime build number is read in game.
 - **Multiple render worker threads** call `GeneratePrimitives`; all material caches must
   be `Send + Sync` safe, no lazy statics.
 - Struct offsets (`scene_object+0x78/0xC0/0x110/0x9A/0xD0/0xD8`) and magic constants are
@@ -514,8 +1063,9 @@ combat code and does not expand the combat port scope.
 
 - `cargo fmt --all -- --check`: pass.
 - `cargo check --workspace --offline`: pass (warnings only).
-- `cargo test --workspace --offline`: pass; three local-VPK resource tests ignored
-  by their existing annotations, not exercised by this run.
+- `cargo test --workspace --offline`: pass; four tests ignored by their existing
+  annotations (three need a local VPK, one needs an installed CS2 VPK), not exercised
+  by this run.
 - `cargo clippy --workspace --all-targets --offline`: no errors (warnings only).
 
 These checks include pre-existing uncommitted code changes. The loader check uses

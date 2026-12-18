@@ -349,6 +349,10 @@ pub fn apply_aim(cmd: UserCmd, state: &GameState) {
     let mut best: Option<[f32; 2]> = None;
     let mut best_sqr = f32::MAX;
     for lineup in list {
+        let kind = lineup.kind.index();
+        if kind >= NadeKind::COUNT || !cfg.filters[kind] {
+            continue;
+        }
         let stand = stand_point(lineup);
         let distance = stand.sub(local).length_sqr();
         if distance <= max_sqr && distance < best_sqr {

@@ -156,6 +156,26 @@ fn modules(pid: u32) -> Result<Vec<(String, PathBuf, usize, usize)>, String> {
     }
 }
 
+fn normalize_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(plain) = raw.strip_prefix(r"\\?\") {
+        plain.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    normalize_path(left) == normalize_path(right)
+        || matches!(
+            (left.canonicalize(), right.canonicalize()),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 /// The resolved function may be forwarded to KernelBase; relocate using its actual owner.
 pub(crate) unsafe fn remote_function(
     pid: u32,
@@ -173,7 +193,9 @@ pub(crate) unsafe fn remote_function(
     let mut path = [0u16; 32768];
     let length = GetModuleFileNameW(Some(owner), &mut path) as usize;
     if length == 0 || length >= path.len() {
-        return Err(error("LoadLibraryW owner path"));
+        return Err(format!(
+            "GetModuleFileNameW owner path failed (len={length})"
+        ));
     }
     let owner_path = PathBuf::from(String::from_utf16_lossy(&path[..length]));
     let name = owner_path
@@ -187,13 +209,12 @@ pub(crate) unsafe fn remote_function(
         .into_iter()
         .find(|m| m.0.eq_ignore_ascii_case(&name))
         .ok_or("loader function owner is not mapped in target")?;
-    if offset >= module.3
-        || !module
-            .1
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&owner_path.to_string_lossy())
-    {
-        return Err("target system library does not match loader library".into());
+    if offset >= module.3 || !same_path(&module.1, &owner_path) {
+        return Err(format!(
+            "target system library does not match loader library: target={} loader={}",
+            module.1.display(),
+            owner_path.display()
+        ));
     }
     module
         .2
@@ -216,8 +237,12 @@ pub unsafe fn load_library(handle: HANDLE, pid: u32, path: &Path) -> Result<usiz
             .into_iter()
             .find(|m| m.0.eq_ignore_ascii_case(&file))
         {
-            if module.1.canonicalize().ok().as_ref() != Some(&path) {
-                return Err("a different yandere DLL is already loaded; restart CS2".into());
+            if !same_path(&module.1, &path) {
+                return Err(format!(
+                    "a different yandere DLL is already loaded; restart CS2 (loaded={} wanted={})",
+                    module.1.display(),
+                    path.display()
+                ));
             }
             return Ok(module.2);
         }
@@ -299,7 +324,7 @@ pub unsafe fn load_library(handle: HANDLE, pid: u32, path: &Path) -> Result<usiz
                 drop(allocation);
                 modules(pid)?
                     .into_iter()
-                    .find(|m| m.1.canonicalize().ok().as_ref() == Some(&path_copy))
+                    .find(|m| same_path(&m.1, &path_copy))
                     .map(|m| m.2)
                     .ok_or("OS loader did not load yandere.dll".into())
             })();

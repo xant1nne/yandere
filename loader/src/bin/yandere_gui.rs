@@ -13,7 +13,7 @@ use yandere_loader::{find_process, manualmap};
 use yandere_render::dx11::Dx11;
 use yandere_render::DrawList;
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -31,10 +31,10 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetSystemMetrics, PeekMessageW, RegisterClassExW, SetProcessDPIAware, ShowWindow,
-    TranslateMessage, HTCAPTION, HTCLIENT, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCHITTEST, WM_QUIT, WM_SIZE,
-    WNDCLASSEXW, WS_POPUP,
+    GetSystemMetrics, MessageBoxW, PeekMessageW, RegisterClassExW, SetProcessDPIAware, ShowWindow,
+    TranslateMessage, HTCAPTION, HTCLIENT, MB_ICONERROR, MB_OK, MSG, PM_REMOVE, SW_SHOW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_NCHITTEST, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_POPUP,
 };
 
 const WINDOW_W: i32 = 520;
@@ -112,6 +112,82 @@ const STD_NAME: &str = env!("YANDERE_STD_NAME");
 // sit in the same directory as the std DLL.
 const EXTRA_DEPS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/runtime_deps.rs"));
 
+const MODULE_WAIT_MS: u32 = 30_000;
+const SDL3_WAIT_MS: u32 = 10_000;
+
+fn loader_log_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join(ERROR_LOG_NAME)))
+        .unwrap_or_else(|| std::env::temp_dir().join(ERROR_LOG_NAME))
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Append to the loader log next to the loader, falling back to TEMP.
+/// Returns the path that was actually written.
+fn append_error_log(line: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    let write = |path: &std::path::Path| -> Option<std::path::PathBuf> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{line}"))
+            .ok()
+            .map(|()| path.to_path_buf())
+    };
+    let primary = loader_log_path();
+    let fallback = std::env::temp_dir().join(ERROR_LOG_NAME);
+    if primary == fallback {
+        write(&primary)
+    } else {
+        write(&primary).or_else(|| write(&fallback))
+    }
+}
+
+fn loader_trace(message: &str) {
+    let _ = append_error_log(&format!("[{}] [trace] {message}", unix_secs()));
+}
+
+fn report_startup_failure(stage: &str, error: &str) {
+    let log_line = match append_error_log(&format!(
+        "[{}] startup failed at {stage}: {error}",
+        unix_secs()
+    )) {
+        Some(path) => format!("Log: {}", path.display()),
+        None => {
+            let primary = loader_log_path();
+            let fallback = std::env::temp_dir().join(ERROR_LOG_NAME);
+            if primary == fallback {
+                format!("Log could not be written (tried {})", primary.display())
+            } else {
+                format!(
+                    "Log could not be written (tried {} and {})",
+                    primary.display(),
+                    fallback.display()
+                )
+            }
+        }
+    };
+    let text = format!("YANDERE loader failed at {stage}:\n{error}\n\n{log_line}");
+    let text_w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let caption_w: Vec<u16> = "YANDERE".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(caption_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn prepare_runtime() -> Result<std::path::PathBuf, String> {
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -119,20 +195,26 @@ fn prepare_runtime() -> Result<std::path::PathBuf, String> {
         .join("yandere")
         .join("runtime")
         .join(STD_NAME.trim_end_matches(".dll"));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create runtime directory {}: {e}", dir.display()))?;
     let path = dir.join(STD_NAME);
     if std::fs::read(&path).ok().as_deref() != Some(STD_RUNTIME) {
         yandere_config::storage::atomic_write(&path, STD_RUNTIME)
-            .map_err(|e| format!("extract Rust runtime: {e}"))?;
+            .map_err(|e| format!("extract Rust runtime to {}: {e}", path.display()))?;
     }
     for (name, bytes) in EXTRA_DEPS {
         let path = dir.join(name);
         if std::fs::read(&path).ok().as_deref() != Some(*bytes) {
-            yandere_config::storage::atomic_write(&path, bytes)
-                .map_err(|e| format!("extract runtime dependency {name}: {e}"))?;
+            yandere_config::storage::atomic_write(&path, bytes).map_err(|e| {
+                format!(
+                    "extract runtime dependency {name} to {}: {e}",
+                    path.display()
+                )
+            })?;
         }
     }
-    dir.canonicalize().map_err(|e| e.to_string())
+    dir.canonicalize()
+        .map_err(|e| format!("canonicalize runtime directory {}: {e}", dir.display()))
 }
 
 static STATUS: OnceLock<Mutex<String>> = OnceLock::new();
@@ -164,7 +246,7 @@ fn button_rect(width: f32, height: f32) -> (f32, f32, f32, f32) {
     (width - 29.0 - w, height - 25.0 - h, w, h)
 }
 
-unsafe fn create_swapchain(hwnd: HWND, width: u32, height: u32) -> Option<IDXGISwapChain> {
+unsafe fn create_swapchain(hwnd: HWND, width: u32, height: u32) -> Result<IDXGISwapChain, String> {
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
             Width: width,
@@ -188,15 +270,19 @@ unsafe fn create_swapchain(hwnd: HWND, width: u32, height: u32) -> Option<IDXGIS
         SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
         Flags: 0,
     };
-    let mut swapchain = None;
-    let mut device = None;
-    let mut context = None;
-    let mut feature = D3D_FEATURE_LEVEL_11_0;
-    for driver in [
-        D3D_DRIVER_TYPE_HARDWARE,
-        windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+    let mut failures = Vec::new();
+    for (name, driver) in [
+        ("hardware", D3D_DRIVER_TYPE_HARDWARE),
+        (
+            "warp",
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        ),
     ] {
-        if D3D11CreateDeviceAndSwapChain(
+        let mut swapchain = None;
+        let mut device = None;
+        let mut context = None;
+        let mut feature = D3D_FEATURE_LEVEL_11_0;
+        let result = D3D11CreateDeviceAndSwapChain(
             None::<&IDXGIAdapter>,
             driver,
             windows::Win32::Foundation::HMODULE::default(),
@@ -208,14 +294,24 @@ unsafe fn create_swapchain(hwnd: HWND, width: u32, height: u32) -> Option<IDXGIS
             Some(&mut device),
             Some(&mut feature),
             Some(&mut context),
-        )
-        .is_ok()
-            && swapchain.is_some()
-        {
-            return swapchain;
+        );
+        match result {
+            Ok(()) => {
+                if let Some(swapchain) = swapchain {
+                    return Ok(swapchain);
+                }
+                failures.push(format!("{name}: succeeded without returning a swapchain"));
+            }
+            Err(error) => failures.push(format!(
+                "{name}: HRESULT=0x{:08X} ({error})",
+                error.code().0 as u32
+            )),
         }
     }
-    None
+    Err(format!(
+        "D3D11CreateDeviceAndSwapChain failed ({})",
+        failures.join("; ")
+    ))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -328,26 +424,20 @@ fn start_injection() {
             Err(error) => {
                 PROGRESS.store(0, Ordering::Relaxed);
                 FAILED.store(true, Ordering::Relaxed);
-                let log = std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(|dir| dir.join(ERROR_LOG_NAME)))
-                    .unwrap_or_else(|| std::env::temp_dir().join(ERROR_LOG_NAME));
                 let report = format!(
-                    "{:?}\nloader={}\n{error}\n",
-                    std::time::SystemTime::now(),
+                    "[{}] loader={}\n{error}",
+                    unix_secs(),
                     std::env::current_exe()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
                 );
-                let saved = std::fs::write(&log, &report).is_ok()
-                    || std::fs::write(std::env::temp_dir().join(ERROR_LOG_NAME), &report).is_ok();
-                if saved {
+                if let Some(path) = append_error_log(&report) {
                     let reason = error
                         .split(';')
                         .map(str::trim)
                         .find(|part| part.starts_with("Win32="))
                         .unwrap_or_else(|| error.split(';').next().unwrap_or(&error));
-                    set_status(&format!("Failed: {}; see {ERROR_LOG_NAME}", reason));
+                    set_status(&format!("Failed: {}; see {}", reason, path.display()));
                 } else {
                     set_status(&format!("Failed: {error}"));
                 }
@@ -383,9 +473,23 @@ fn run_injection() -> Result<(), String> {
     PROGRESS.store(35, Ordering::Relaxed);
     set_status("Waiting for client.dll...");
     find_process::wait_for_module(pid, &process, "client.dll", CLIENT_WAIT_MS)?;
+    PROGRESS.store(48, Ordering::Relaxed);
+    set_status("Waiting for rendersystemdx11.dll...");
+    find_process::wait_for_module(pid, &process, "rendersystemdx11.dll", MODULE_WAIT_MS)?;
+    PROGRESS.store(55, Ordering::Relaxed);
+    set_status("Waiting for SDL3.dll...");
+    match find_process::wait_for_module(pid, &process, "SDL3.dll", SDL3_WAIT_MS) {
+        Ok(()) => {}
+        Err(error) if error.contains("timed out waiting for SDL3.dll") => {
+            let _ = append_error_log(&format!(
+                "[{}] warning: {error}; continuing without optional SDL3 menu-cursor support",
+                unix_secs()
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     PROGRESS.store(62, Ordering::Relaxed);
-    set_status("Loading yandere.dll...");
-    set_status("Mapping and initializing...");
+    set_status("Mapping and initializing yandere.dll...");
     unsafe { manualmap::load(process.raw(), pid, EMBEDDED_DLL, &runtime_dir) }?;
     Ok(())
 }
@@ -502,17 +606,29 @@ pub(crate) fn draw_frame(dl: &mut DrawList, width: f32, height: f32) {
 
 fn main() {
     STARTED.get_or_init(Instant::now);
+    yandere_render::set_trace(loader_trace);
     unsafe {
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
-            Err(_) => return,
+            Err(error) => {
+                report_startup_failure("window creation", &error);
+                return;
+            }
         };
         let width = CLIENT_W.load(Ordering::Relaxed).max(320) as u32;
         let height = CLIENT_H.load(Ordering::Relaxed).max(240) as u32;
-        let Some(swapchain) = create_swapchain(hwnd, width, height) else {
-            return;
+        let swapchain = match create_swapchain(hwnd, width, height) {
+            Ok(swapchain) => swapchain,
+            Err(error) => {
+                report_startup_failure("D3D11 swapchain creation", &error);
+                return;
+            }
         };
         let Some(mut renderer) = Dx11::new(&swapchain) else {
+            report_startup_failure(
+                "D3D11 renderer initialization",
+                "renderer initialization returned None; see the [trace] lines in the log",
+            );
             return;
         };
         let mut draw_list = DrawList::new();
@@ -528,19 +644,20 @@ fn main() {
             if RESIZED.swap(false, Ordering::Relaxed) {
                 let width = CLIENT_W.load(Ordering::Relaxed).max(320) as u32;
                 let height = CLIENT_H.load(Ordering::Relaxed).max(240) as u32;
-                if swapchain
-                    .ResizeBuffers(
-                        0,
-                        width,
-                        height,
-                        DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    )
-                    .is_ok()
-                {
-                    renderer.recreate(&swapchain);
+                renderer.release_backbuffer_for_resize();
+                if let Err(error) = swapchain.ResizeBuffers(
+                    0,
+                    width,
+                    height,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                ) {
+                    loader_trace(&format!("loader: ResizeBuffers failed: {error:?}"));
                 }
             }
+            // Cheap early-return when RTV matches; retries a transient failure
+            // from a previous resize instead of leaving a blank window.
+            renderer.recreate(&swapchain);
             ELAPSED_MS.store(
                 STARTED
                     .get()

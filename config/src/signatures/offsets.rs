@@ -1,14 +1,14 @@
-// Config block: офсеты из local schema dump (cs2-dumper, build 14201, 2026-11-24).
+// Config block: global RVAs and schema from include/ (cs2-sdk, build 14202, 2026-12-18).
 // Единственный не-schema офсет — MODEL_STATE_BONE_ARRAY (IDA, client.dll).
 
 /// Адрес client.dll получаем через GetModuleHandleA в рантайме.
 pub const CLIENT_BASE: usize = 0; // module base, не константа дампа
 
-pub const DW_ENTITY_LIST: usize = 0x27145B0;
-pub const DW_GAME_ENTITY_SYSTEM: usize = 0x27145B0;
-/// Legacy entity-system counter. Live match proved this is NOT a safe maximum
-/// slot index (pawns at 535/543 while this value was <512). Do not bound walks by it.
-pub const DW_HIGHEST_ENTITY_INDEX: usize = 0x270;
+pub const DW_ENTITY_LIST: usize = 0x2714590;
+pub const DW_GAME_ENTITY_SYSTEM: usize = 0x2714590;
+/// CGameEntitySystem highest index from build 14202 offsets/offsets.json.
+/// Entity walks still scan allocated chunks rather than relying on this counter.
+pub const DW_HIGHEST_ENTITY_INDEX: usize = 0x2120;
 /// Массив указателей чанков внутри CGameEntitySystem.
 pub const ENTITY_LIST_OFFSET: usize = 0x10;
 pub const DW_LOCAL_PLAYER_PAWN: usize = 0x255EAB8;
@@ -164,10 +164,10 @@ pub const PAWN_CONTROLLER_HANDLE: usize = 0x14BC;
 pub const ENGINE_BUILD_NUMBER: usize = 0x6B2D18;
 pub const NETCHANNEL_CLIENT: usize = 0x9AFB70;
 
-/// Engine build these offsets and signatures were dumped for (cs2-dumper
-/// 2026-11-24). On any other build the module, entity layout and every
-/// `dw*` offset are unverified, so the snapshot refuses to read game memory.
-pub const EXPECTED_BUILD_NUMBER: u32 = 14201;
+/// Engine build for the supplied 2026-12-18 offset/schema dump.
+/// Individual native function signatures retain their own validation guards.
+/// Other builds remain unsupported and cannot read snapshots.
+pub const EXPECTED_BUILD_NUMBER: u32 = 14202;
 
 /// True when `actual` is the build these offsets were dumped for.
 #[inline]
@@ -176,8 +176,10 @@ pub const fn build_matches(actual: u32) -> bool {
 }
 
 // ---- CUserCmd (client.dll) ----
-// Сверено с рабочим internal'ом (asphyxia-cs2) и проверено сигнатурой CreateMove
-// на локальном client.dll: сигнатура уникальна (RVA 0x178C140).
+// Build 14202 layout: CCSGOInput slot 5 CreateMove is at client.dll RVA
+// 0xB605B0 and is validated against the vtable by app startup. Individual
+// CUserCmd/CBaseUserCmdPB fields below are schema-derived and still await
+// controlled runtime layout validation.
 /// CUserCmd::csgoUserCmd.pBaseCmd.
 pub const CMD_BASE_CMD: usize = 0x40;
 pub const CMD_COMMAND_NUMBER: usize = 0x08;
@@ -265,6 +267,161 @@ const DW_OFFSETS: [(&str, usize, &str); 12] = [
     ("DW_INPUT_SYSTEM", DW_INPUT_SYSTEM, "inputsystem.dll"),
 ];
 
+/// Local build-14202 provenance for the offsets guarded by the build check.
+/// `value` duplicates the live constant so tests can detect drift; matching a
+/// local binary target does not make the runtime layout or behavior verified.
+#[derive(Clone, Copy, Debug)]
+pub struct OffsetProvenance {
+    pub name: &'static str,
+    pub module: &'static str,
+    pub value: usize,
+    pub source: &'static str,
+    pub local_binary_verified: bool,
+    pub review: bool,
+    pub note: &'static str,
+}
+
+const OFFSET_PROVENANCE: &[OffsetProvenance] = &[
+    OffsetProvenance {
+        name: "DW_ENTITY_LIST",
+        module: "client.dll",
+        value: DW_ENTITY_LIST,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: true,
+        note: "legacy SIG_ENTITY_LIST resolves 0x23B46C8, not this global; read the offset directly",
+    },
+    OffsetProvenance {
+        name: "DW_GAME_ENTITY_SYSTEM",
+        module: "client.dll",
+        value: DW_GAME_ENTITY_SYSTEM,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "alias of DW_ENTITY_LIST",
+    },
+    OffsetProvenance {
+        name: "DW_HIGHEST_ENTITY_INDEX",
+        module: "client.dll",
+        value: DW_HIGHEST_ENTITY_INDEX,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not used for entity walks; chunks are scanned instead",
+    },
+    OffsetProvenance {
+        name: "DW_LOCAL_PLAYER_PAWN",
+        module: "client.dll",
+        value: DW_LOCAL_PLAYER_PAWN,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: true,
+        note: "legacy SIG_LOCAL_PLAYER_PAWN resolves 0x2239E70, not this global; read the offset directly",
+    },
+    OffsetProvenance {
+        name: "DW_LOCAL_PLAYER_CONTROLLER",
+        module: "client.dll",
+        value: DW_LOCAL_PLAYER_CONTROLLER,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not re-verified by the offline signature scan",
+    },
+    OffsetProvenance {
+        name: "DW_VIEW_MATRIX",
+        module: "client.dll",
+        value: DW_VIEW_MATRIX,
+        source: "local binary + build-14202 offsets dump",
+        local_binary_verified: true,
+        review: false,
+        note: "SIG_VIEW_MATRIX RIP target matches this global",
+    },
+    OffsetProvenance {
+        name: "DW_VIEW_ANGLES",
+        module: "client.dll",
+        value: DW_VIEW_ANGLES,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not re-verified by the offline signature scan",
+    },
+    OffsetProvenance {
+        name: "DW_CSGO_INPUT",
+        module: "client.dll",
+        value: DW_CSGO_INPUT,
+        source: "local binary + build-14202 offsets dump",
+        local_binary_verified: true,
+        review: false,
+        note: "SIG_CSGO_INPUT RIP target matches; app also validates CSGOInput vtable slot 5",
+    },
+    OffsetProvenance {
+        name: "DW_GLOBAL_VARS",
+        module: "client.dll",
+        value: DW_GLOBAL_VARS,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not re-verified by the offline signature scan",
+    },
+    OffsetProvenance {
+        name: "DW_PREDICTION",
+        module: "client.dll",
+        value: DW_PREDICTION,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not re-verified by the offline signature scan",
+    },
+    OffsetProvenance {
+        name: "DW_GLOW_MANAGER",
+        module: "client.dll",
+        value: DW_GLOW_MANAGER,
+        source: "2026-12-18 build-14202 offsets dump",
+        local_binary_verified: false,
+        review: false,
+        note: "not re-verified by the offline signature scan",
+    },
+    OffsetProvenance {
+        name: "DW_INPUT_SYSTEM",
+        module: "inputsystem.dll",
+        value: DW_INPUT_SYSTEM,
+        source: "local binary + build-14202 offsets dump",
+        local_binary_verified: true,
+        review: false,
+        note: "SIG_INPUT_SYSTEM_SVC RIP target matches",
+    },
+    OffsetProvenance {
+        name: "ENGINE_BUILD_NUMBER",
+        module: "engine2.dll",
+        value: ENGINE_BUILD_NUMBER,
+        source: "build-14202 offsets dump",
+        local_binary_verified: false,
+        review: true,
+        note: "on-disk read at +0x6B2D18 is 0xFFFFFFFF, not a runtime build value",
+    },
+];
+
+/// One-line provenance summary for the initialize log. Only issues are listed
+/// by name; the full source/u/v table remains in `OFFSET_PROVENANCE`.
+pub fn provenance_report() -> String {
+    let local = OFFSET_PROVENANCE
+        .iter()
+        .filter(|entry| entry.local_binary_verified)
+        .count();
+    let review = OFFSET_PROVENANCE
+        .iter()
+        .filter(|entry| entry.review)
+        .map(|entry| format!("{}:{}+0x{:X}", entry.name, entry.module, entry.value))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "offset provenance: entries={} local_binary={} review=[{}]",
+        OFFSET_PROVENANCE.len(),
+        local,
+        review
+    )
+}
+
 #[inline]
 pub fn is_resolved() -> bool {
     DW_OFFSETS.iter().all(|&(_, value, _)| value != 0)
@@ -286,7 +443,10 @@ pub fn describe_missing() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_matches, is_resolved, EXPECTED_BUILD_NUMBER};
+    use super::{
+        build_matches, is_resolved, provenance_report, DW_OFFSETS, EXPECTED_BUILD_NUMBER,
+        OFFSET_PROVENANCE,
+    };
 
     #[test]
     fn build_guard_accepts_only_the_dumped_build() {
@@ -299,5 +459,20 @@ mod tests {
     #[test]
     fn dw_offsets_are_resolved() {
         assert!(is_resolved());
+    }
+
+    #[test]
+    fn provenance_covers_every_dw_offset_with_matching_values() {
+        for &(name, value, module) in &DW_OFFSETS {
+            let entry = OFFSET_PROVENANCE
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing provenance for {name}"));
+            assert_eq!(entry.value, value, "{name} value drift");
+            assert_eq!(entry.module, module, "{name} module drift");
+        }
+        assert!(provenance_report().contains(
+            "offset provenance: entries=13 local_binary=3 review=[DW_ENTITY_LIST:client.dll+0x2714590,DW_LOCAL_PLAYER_PAWN:client.dll+0x255EAB8,ENGINE_BUILD_NUMBER:engine2.dll+0x6B2D18]"
+        ));
     }
 }

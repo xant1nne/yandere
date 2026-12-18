@@ -68,24 +68,36 @@ impl Storage {
 
     /// Loads a profile; missing files and broken JSON leave callers' settings intact.
     pub fn load(&self, name: &str) -> io::Result<Settings> {
-        let path = self.path_for(name)?;
-        let bytes = read_bounded(&path, 16 * 1024 * 1024)?;
-        let mut settings: Settings = serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-        settings.combat.normalize_groups();
+        let mut settings = self.load_raw(name)?;
         settings.active_profile = name.to_owned();
-        crate::hotkeys::finalize_binds(&mut settings);
         Ok(settings)
+    }
+
+    /// Serializes settings exactly as `save` writes them, for change detection
+    /// before committing a disk write.
+    pub fn serialize(settings: &Settings) -> io::Result<Vec<u8>> {
+        serde_json::to_vec(settings).map_err(|err| io::Error::new(ErrorKind::InvalidData, err))
     }
 
     /// Atomically writes a compact JSON profile to `<dir>/<name>.yd`.
     pub fn save(&self, name: &str, settings: &Settings) -> io::Result<()> {
         let path = self.path_for(name)?;
         self.ensure_dir()?;
-        let json = serde_json::to_vec(settings)
-            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-
+        let json = Self::serialize(settings)?;
         atomic_write(&path, &json)
+    }
+
+    /// Loads a profile while preserving its stored `active_profile` value.
+    /// Unlike `load`, which names every profile after its own file, this is
+    /// for reading the boot pointer stored inside `default.yd`.
+    pub fn load_raw(&self, name: &str) -> io::Result<Settings> {
+        let path = self.path_for(name)?;
+        let bytes = read_bounded(&path, 16 * 1024 * 1024)?;
+        let mut settings: Settings = serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        settings.combat.normalize_groups();
+        crate::hotkeys::finalize_binds(&mut settings);
+        Ok(settings)
     }
 
     /// Removes a profile file.
@@ -263,6 +275,44 @@ mod tests {
         let loaded = storage.load("actual").unwrap();
         assert_eq!(loaded.active_profile, "actual");
         assert_eq!(loaded.menu.toggle_key, Settings::default().menu.toggle_key);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn serialize_is_byte_stable_for_clones_and_repeats() {
+        // The autosave cache compares serialized bytes between intervals, so
+        // repeated and cloned serializations must stay identical.
+        let mut settings = Settings::default();
+        settings.skins.applied.push(crate::settings::AppliedSkin {
+            def_index: 7,
+            paint_index: 3,
+            ..crate::settings::AppliedSkin::default()
+        });
+        let first = Storage::serialize(&settings).unwrap();
+        assert_eq!(Storage::serialize(&settings).unwrap(), first);
+        assert_eq!(Storage::serialize(&settings.clone()).unwrap(), first);
+        // Changing anything still produces different bytes.
+        settings.active_profile = "other".into();
+        assert_ne!(Storage::serialize(&settings).unwrap(), first);
+    }
+
+    #[test]
+    fn load_raw_preserves_the_stored_boot_pointer() {
+        let dir = std::env::temp_dir().join(format!(
+            "yandere-boot-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let storage = Storage::new(&dir);
+        let mut settings = Settings::default();
+        settings.active_profile = "work".into();
+        storage.save("default", &settings).unwrap();
+        // Raw load keeps the pointer recorded inside the file, while `load`
+        // names the profile after its own file.
+        let boot = storage.load_raw("default").unwrap();
+        assert_eq!(boot.active_profile, "work");
+        let named = storage.load("default").unwrap();
+        assert_eq!(named.active_profile, "default");
         fs::remove_dir_all(dir).unwrap();
     }
 
