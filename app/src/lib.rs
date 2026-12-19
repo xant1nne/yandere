@@ -538,6 +538,10 @@ unsafe extern "system" fn hk_create_move(this: *mut c_void, slot: i32, active: b
             .map(|f| f & yandere_core::usercmd::FL_ONGROUND != 0)
     };
     yandere_feature::movement::set_pre_original_grounded(pre_grounded);
+    // Source movement_modules runs client prediction before its module planner.
+    // Do the same for the in-process movement controllers so their forecasts
+    // start from the command's predicted pawn state, not the stale network copy.
+    let _ = yandere_feature::movement::run_engine_prediction_before_create_move();
     CAPTURE_INPUT.store(this as usize, Ordering::Release);
     CAPTURED_CMD.store(0, Ordering::Release);
     CAPTURE_THREAD.store(GetCurrentThreadId(), Ordering::Release);
@@ -965,6 +969,8 @@ pub fn initialize() -> Result<(), String> {
     // address table before any CreateMove hook can request live physics.
     let cvars = yandere_feature::cvar::init();
     diag::log(&format!("movement cvars: {cvars} indexed"));
+    let prediction_ready = yandere_core::prediction::install();
+    diag::log(&format!("movement prediction: ready={prediction_ready}"));
     let camera_hooks = yandere_feature::misc::camera::init();
     diag::log(&format!("camera: {camera_hooks}/2 hooks installed"));
 

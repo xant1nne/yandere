@@ -865,9 +865,9 @@ pub fn jump_input_held(buttons: u64) -> bool {
 }
 
 pub fn run_engine_prediction_before_create_move() -> bool {
-    let wanted = yandere_core::state()
-        .try_settings()
-        .is_some_and(|s| s.misc.movement.pixel_surf);
+    let wanted = yandere_core::state().try_settings().is_some_and(|s| {
+        s.misc.movement.pixel_surf || s.misc.movement.edgebug || s.misc.movement.fast_ladder
+    });
     if !wanted {
         return false;
     }
