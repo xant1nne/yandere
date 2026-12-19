@@ -1245,18 +1245,17 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     // and is projected onto the player's current view yaw as movement axes.
     let wish_radians = best.target_yaw.to_radians();
     let mut world_wish = Vec3::new(wish_radians.cos(), wish_radians.sin(), 0.0);
-    // Keep the correction tangent to the wall; remove an inward component and
-    // add a small outward bias so the hull does not climb into the contact.
+    // Keep a bounded approach component: a pure tangent never reaches the wall,
+    // while the old full inward vector climbed into it. Clamp the normal part
+    // to a small controlled inward bias and leave the tangent untouched.
     let normal_len = best.normal.x.hypot(best.normal.y);
     if normal_len.is_finite() && normal_len > 0.1 {
         let normal = Vec3::new(best.normal.x / normal_len, best.normal.y / normal_len, 0.0);
         let inward = world_wish.dot(normal);
-        if inward < 0.0 {
-            world_wish = world_wish
-                .sub(normal.scale(inward))
-                .add(normal.scale(0.1))
-                .normalized();
-        }
+        let target_inward: f32 = if best.distance > 1.5 { -0.30 } else { -0.15 };
+        world_wish = world_wish
+            .add(normal.scale(target_inward.clamp(-0.30, 0.0) - inward))
+            .normalized();
     }
     let (forward, side) = super::forecast::movement_for_world(world_wish, current_yaw);
     let previous_forward = cmd.forward_move();
