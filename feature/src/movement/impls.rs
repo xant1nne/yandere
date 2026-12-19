@@ -48,6 +48,10 @@ static EDGE_FRESH: AtomicU64 = AtomicU64::new(0);
 static EDGE_HELD: AtomicU64 = AtomicU64::new(0);
 static EDGE_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static EDGE_WRITES: AtomicU64 = AtomicU64::new(0);
+static EDGE_GROUNDED: AtomicU64 = AtomicU64::new(0);
+static EDGE_NO_STATE: AtomicU64 = AtomicU64::new(0);
+static EDGE_DUCK_TIMED: AtomicU64 = AtomicU64::new(0);
+static EDGE_DUCK_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps edgebug in exclusive control while the incremental edge scan misses
 /// one or two frames. A fresh scan replaces the lock; grounded/dead states clear it.
@@ -911,7 +915,7 @@ pub fn strafe_diagnostics() -> String {
         })
         .unwrap_or_default();
     format!(
-        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} edge=[ticks:{} fresh:{} held:{} fallback:{} writes:{}] {} | legacy_native_{} | {} {} {} | {}",
+        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} edge=[ticks:{} fresh:{} held:{} fallback:{} writes:{} grounded:{} no_state:{} duck_timed:{} duck_fallback:{}] {} | legacy_native_{} | {} {} {} | {}",
         mutation::is_allowed(),
         game_has_input_focus(),
         yandere_render::menu::is_menu_open(),
@@ -933,6 +937,10 @@ pub fn strafe_diagnostics() -> String {
         EDGE_HELD.swap(0, Ordering::Relaxed),
         EDGE_FALLBACK.swap(0, Ordering::Relaxed),
         EDGE_WRITES.swap(0, Ordering::Relaxed),
+        EDGE_GROUNDED.swap(0, Ordering::Relaxed),
+        EDGE_NO_STATE.swap(0, Ordering::Relaxed),
+        EDGE_DUCK_TIMED.swap(0, Ordering::Relaxed),
+        EDGE_DUCK_FALLBACK.swap(0, Ordering::Relaxed),
         impulse_probe(),
         yandere_core::prediction::diagnostics(),
         super::bhop::diagnostics(),
@@ -2631,6 +2639,9 @@ pub fn on_create_move_with_tick(
                 let grounded = pawn.flags().is_some_and(|flags| flags & FL_ONGROUND != 0);
                 let physics = strafe_physics(pawn);
                 let guide = if grounded || pawn.health().unwrap_or(0) <= 0 {
+                    if grounded {
+                        EDGE_GROUNDED.fetch_add(1, Ordering::Relaxed);
+                    }
                     EDGE_GUIDE_LOCK.lock().take();
                     None
                 } else {
@@ -2711,6 +2722,11 @@ pub fn on_create_move_with_tick(
                     } else {
                         false
                     };
+                    if duck_timed {
+                        EDGE_DUCK_TIMED.fetch_add(1, Ordering::Relaxed);
+                    } else if guide.duck {
+                        EDGE_DUCK_FALLBACK.fetch_add(1, Ordering::Relaxed);
+                    }
                     if !duck_timed {
                         cmd.set_button(IN_DUCK, guide.duck);
                     }
@@ -2722,7 +2738,11 @@ pub fn on_create_move_with_tick(
                     cmd.mark_base_movement_owner();
                     return true;
                 }
+            } else {
+                EDGE_NO_STATE.fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            EDGE_NO_STATE.fetch_add(1, Ordering::Relaxed);
         }
     }
 
