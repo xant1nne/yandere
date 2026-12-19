@@ -19,7 +19,6 @@ const MAX_SURFACE_NORMAL_Z: f32 = 0.7;
 const GROUND_TRACE_LENGTH: f32 = 2048.0;
 const GROUND_OFFSET: f32 = 8.0;
 const FORECAST_TICKS: usize = 2;
-const HOLD_MISS_GRACE_TICKS: u8 = 8;
 const FORECAST_PLANE_TOLERANCE: f32 = SCAN_STEP + 0.25;
 const FORECAST_PENETRATION_SLOP: f32 = 0.01;
 const SAME_SURFACE_PLANE_TOLERANCE: f32 = 0.5;
@@ -314,6 +313,30 @@ fn same_surface(a: &SurfaceCandidate, b: &SurfaceCandidate) -> bool {
     // Parallel planes at different offsets are different surfaces.
     let offset = a.point.sub(b.point).dot(na).abs();
     offset.is_finite() && offset <= SAME_SURFACE_PLANE_TOLERANCE
+}
+
+fn retained_wall_is_reachable(pawn_address: usize, origin: Vec3, normal: Vec3) -> bool {
+    let pawn = Pawn::new(pawn_address);
+    let Some(bounds) = pawn.collision_bounds() else {
+        return false;
+    };
+    let (mins, maxs) = super::bhop::engine_hull_bounds(pawn_address, bounds);
+    let mask = super::bhop::pawn_interact_mask(pawn_address);
+    let Some(hit) = trace::player_bbox_trace_with_mask(
+        origin,
+        normal.normalized().scale(-8.0),
+        mins,
+        maxs,
+        pawn_address,
+        mask,
+    ) else {
+        return false;
+    };
+    !hit.all_solid
+        && hit.fraction.is_finite()
+        && hit.fraction < 1.0
+        && classify_normal(hit.normal) == NormalClass::Wall
+        && hit.normal.normalized().dot(normal.normalized()) > 0.96
 }
 
 /// Maps the chosen world heading onto the nearest W/A/S/D key and returns the
@@ -1004,6 +1027,52 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     }
     let mut used_hold_grace = false;
     if !best.found {
+        // Amphs entry path: when the eight-way hull scan has not caught the
+        // wall yet, use the point-probe entry guide to acquire it instead of
+        // waiting for a lucky one-tick overlap.
+        if let Some(guide) = super::forecast::pixel_surf(origin, velocity, pawn.address) {
+            let bounds = pawn.collision_bounds();
+            if let Some(bounds) = bounds {
+                let (mins, maxs) = super::bhop::engine_hull_bounds(pawn.address, bounds);
+                let mask = super::bhop::pawn_interact_mask(pawn.address);
+                if let Some(hit) = trace::player_bbox_trace_with_mask(
+                    origin,
+                    guide.direction.normalized().scale(12.0),
+                    mins,
+                    maxs,
+                    pawn.address,
+                    mask,
+                ) {
+                    let point = origin.add(guide.direction.normalized().scale(12.0 * hit.fraction));
+                    if let Some(surface) =
+                        classify_surface_hit(origin, point, hit.normal, hit.fraction, hit.all_solid)
+                    {
+                        if let Some((target_yaw, side)) = hold_heading(
+                            surface.normal,
+                            velocity,
+                            current_yaw,
+                            slipping,
+                            turn_angle,
+                            previous,
+                        ) {
+                            best = SurfaceCandidate {
+                                target_yaw: reference_wish_yaw(target_yaw, side, slipping),
+                                distance: surface.distance,
+                                normal: surface.normal,
+                                point: surface.point,
+                                surface_side: side,
+                                found: true,
+                                probes: 1,
+                            };
+                            PS_FOUND.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !best.found {
         // Continuity probe for the same tick: keep the current airborne
         // velocity/gravity forecast and prior hold lock while moving the scan
         // origin to the ground offset; this is not a grounded simulation claim.
@@ -1088,7 +1157,10 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     // handing the tick back and restarting from scratch.
     if !best.found {
         if let Some(previous_hold) = previous.filter(|hold| hold.valid) {
-            let within_grace = STATE.lock().hold_miss_ticks < HOLD_MISS_GRACE_TICKS;
+            // No timer-based surf cutoff: retain only while the live hull can
+            // still re-contact the locked wall. Ground/death/geometry ends it.
+            let within_grace =
+                retained_wall_is_reachable(pawn.address, origin, previous_hold.normal);
             if within_grace {
                 if let Some((target_yaw, side)) = hold_heading(
                     previous_hold.normal,
@@ -1121,7 +1193,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
             state.notified = false;
         }
         state.last_z = velocity.z;
-        if was_active && state.hold.valid && state.hold_miss_ticks < HOLD_MISS_GRACE_TICKS {
+        if was_active && state.hold.valid {
             state.hold_miss_ticks = state.hold_miss_ticks.saturating_add(1);
         } else {
             state.hold_miss_ticks = 0;

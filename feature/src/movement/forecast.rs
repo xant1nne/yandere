@@ -11,7 +11,7 @@ const FL_ONGROUND: u32 = 1;
 const EDGE_GRID_SIDE: usize = 9;
 const EDGE_GRID_SAMPLES: usize = EDGE_GRID_SIDE * EDGE_GRID_SIDE;
 const EDGE_GRID_SPACING: f32 = 32.0;
-const EDGE_SCAN_BUDGET: usize = 32;
+const EDGE_SCAN_BUDGET: usize = 96;
 const EDGE_APPROACH_HORIZON: i32 = 64;
 const EDGE_MAX_CROSSINGS: usize =
     EDGE_GRID_SIDE * (EDGE_GRID_SIDE - 1) * 2 + (EDGE_GRID_SIDE - 1) * (EDGE_GRID_SIDE - 1);
@@ -1189,7 +1189,6 @@ pub fn edge(
     }
     let player = yandere_core::pawn::Pawn::new(pawn);
     let flags = player.flags()?;
-    let crouched = flags & FL_DUCKING != 0;
     let raw = player.collision_bounds()?;
     let (mins, maxs) = super::bhop::engine_hull_bounds(pawn, raw);
     let half_cone = if search_fov.is_finite() {
@@ -1255,7 +1254,10 @@ pub fn edge(
         if let Some(plan) = plan_edge_approach(&edge, origin, velocity, mins, maxs, physics, pawn) {
             return Some(Guide {
                 direction: plan.wish,
-                duck: crouched,
+                // The source module treats duck as part of the edge trial,
+                // not as a prerequisite from the current hull state. Holding
+                // it is what lets the lip clip enter the edgebug window.
+                duck: true,
                 score: plan.slack - rank,
             });
         }

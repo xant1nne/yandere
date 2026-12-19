@@ -54,7 +54,6 @@ struct EdgeGuideLock {
 }
 
 static EDGE_GUIDE_LOCK: Mutex<Option<EdgeGuideLock>> = Mutex::new(None);
-const EDGE_GUIDE_REACQUIRE_TICKS: u8 = 8;
 
 /// Air-strafe budget .
 const STAMINA_SCALE: f32 = 100.0;
@@ -2622,7 +2621,9 @@ pub fn on_create_move_with_tick(
                         origin,
                         vel,
                         camera.yaw,
-                        extra.edge_fov,
+                        // Edgebug owns target selection; the menu FOV is not a
+                        // hidden limiter on the approach planner.
+                        360.0,
                         pawn.address,
                         physics,
                     );
@@ -2635,18 +2636,16 @@ pub fn on_create_move_with_tick(
                         });
                         Some(found)
                     } else if let Some(mut held) = *lock {
-                        if held.misses < EDGE_GUIDE_REACQUIRE_TICKS {
-                            held.misses = held.misses.saturating_add(1);
-                            *lock = Some(held);
-                            Some(super::forecast::Guide {
-                                direction: held.direction,
-                                duck: held.duck,
-                                score: f32::NEG_INFINITY,
-                            })
-                        } else {
-                            *lock = None;
-                            None
-                        }
+                        // No wall-clock cutoff: keep the plan while airborne and
+                        // let the next live forecast replace it or the state gate
+                        // (ground/death) clear it.
+                        held.misses = held.misses.saturating_add(1);
+                        *lock = Some(held);
+                        Some(super::forecast::Guide {
+                            direction: held.direction,
+                            duck: held.duck,
+                            score: f32::NEG_INFINITY,
+                        })
                     } else {
                         None
                     }
