@@ -872,7 +872,6 @@ fn movement_enabled(settings: &yandere_config::Settings) -> bool {
         || mv.edgebug
         || mv.mini_jump
         || mv.pixel_surf
-        || mv.auto_peek
         || settings.combat.quickpeek.enabled
         || mv.slow_walk
         || mv.fast_ladder

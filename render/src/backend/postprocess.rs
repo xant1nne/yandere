@@ -11,7 +11,7 @@ const POSTPROCESS_VS_BC: &[u8] = include_bytes!("../shaders/postprocess_vs.cso")
 const POSTPROCESS_PS_BC: &[u8] = include_bytes!("../shaders/postprocess_ps.cso");
 const BLUR_SHUTTER_SECONDS: f32 = 1.0 / 120.0;
 const BLUR_SMOOTH_SECONDS: f32 = 0.018;
-const BLUR_MAX_PIXELS: f32 = 16.0;
+const BLUR_MAX_PIXELS: f32 = 32.0;
 const BLUR_MAX_GAP: Duration = Duration::from_millis(100);
 const BLUR_TELEPORT_DISTANCE_SQ: f32 = 128.0 * 128.0;
 
@@ -292,7 +292,19 @@ struct MotionHistory {
     smooth: [f32; 3],
 }
 impl MotionHistory {
+    #[cfg(test)]
     fn sample(&mut self, frame: MotionFrame, strength: f32, radial: bool) -> [f32; 4] {
+        self.sample_ex(frame, strength, radial, 180.0, BLUR_MAX_PIXELS)
+    }
+
+    fn sample_ex(
+        &mut self,
+        frame: MotionFrame,
+        strength: f32,
+        radial: bool,
+        shutter_angle: f32,
+        max_pixels: f32,
+    ) -> [f32; 4] {
         let previous = self.previous.replace(frame);
         let Some(previous) = previous else {
             self.smooth = [0.0; 3];
@@ -321,7 +333,17 @@ impl MotionHistory {
             return [0.0; 4];
         }
         let dt = gap.as_secs_f32().max(0.0001);
-        let shutter = BLUR_SHUTTER_SECONDS * strength.clamp(0.0, 1.0) / dt;
+        let angle = if shutter_angle.is_finite() {
+            shutter_angle.clamp(45.0, 360.0)
+        } else {
+            180.0
+        };
+        let max_pixels = if max_pixels.is_finite() {
+            max_pixels.clamp(4.0, 96.0)
+        } else {
+            BLUR_MAX_PIXELS
+        };
+        let shutter = BLUR_SHUTTER_SECONDS * (angle / 180.0) * strength.clamp(0.0, 1.0) / dt;
         let depth = dot3(previous.forward, frame.forward).max(0.1);
         let mut target = [
             dot3(previous.forward, frame.right) / depth * frame.focal[0] * 0.5 * shutter,
@@ -331,15 +353,19 @@ impl MotionHistory {
         let width = frame.viewport[0].max(1) as f32;
         let height = frame.viewport[1].max(1) as f32;
         let length_px = (target[0] * width).hypot(target[1] * height);
-        if length_px > BLUR_MAX_PIXELS {
-            let scale = BLUR_MAX_PIXELS / length_px;
+        if length_px > max_pixels {
+            let scale = max_pixels / length_px;
             target[0] *= scale;
             target[1] *= scale;
         }
         if radial {
-            let speed = dot3(frame.velocity, frame.forward);
-            target[2] =
-                ((speed - 210.0) / 400.0).clamp(0.0, 1.0) * 0.006 * strength.clamp(0.0, 1.0);
+            let speed = dot3(frame.velocity, frame.forward).abs();
+            target[2] = (((speed - 210.0) / 400.0).clamp(0.0, 1.0)
+                * 0.012
+                * strength.clamp(0.0, 1.0)
+                * angle
+                / 180.0)
+                .min(max_pixels / (width.max(height) * 0.5));
         }
         if target.iter().any(|v| !v.is_finite()) {
             self.smooth = [0.0; 3];
@@ -403,8 +429,13 @@ fn compute_motion_blur(st: &mut PostProcessState, cfg: &PostProcessSettings) -> 
         pawn: snap.local_address,
         time: Instant::now(),
     };
-    st.motion
-        .sample(frame, cfg.motion_blur_strength, cfg.motion_blur_forward)
+    st.motion.sample_ex(
+        frame,
+        cfg.motion_blur_strength,
+        cfg.motion_blur_forward,
+        cfg.motion_blur_shutter,
+        cfg.motion_blur_max_pixels,
+    )
 }
 
 /// Applies fullscreen color grading / post-processing to the swapchain backbuffer.
@@ -532,6 +563,28 @@ pub fn reset() {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn shutter_angle_controls_exposure_and_pixel_budget_is_bounded() {
+        let start = Instant::now();
+        let simulate = |angle: f32, cap: f32| {
+            let mut history = MotionHistory::default();
+            let mut result = [0.0; 4];
+            for index in 0..=120 {
+                let seconds = index as f32 / 120.0;
+                result = history.sample_ex(
+                    frame(start + Duration::from_secs_f32(seconds), seconds * 0.05),
+                    1.0,
+                    false,
+                    angle,
+                    cap,
+                );
+            }
+            result[0].abs()
+        };
+        assert!((simulate(360.0, 96.0) / simulate(90.0, 96.0) - 4.0).abs() < 0.001);
+        assert!(simulate(360.0, 4.0) * 1920.0 <= 4.001);
+    }
     fn frame(time: Instant, yaw: f32) -> MotionFrame {
         MotionFrame {
             forward: [yaw.cos(), yaw.sin(), 0.0],

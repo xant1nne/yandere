@@ -535,7 +535,9 @@ pub fn sync_skybox_game_thread(state: &GameState) {
         return;
     };
     let night = settings.visual.ambience.night_shader;
-    let enabled = settings.misc.allow_writes && (settings.visual.ambience.skybox || night);
+    // Night is a render-side override. It must not depend on the inventory
+    // mutation gate; only the explicit custom/selected skybox remains gated.
+    let enabled = night || (settings.misc.allow_writes && settings.visual.ambience.skybox);
     // Rain Night is the physical night pass fallback; an explicitly selected
     // skybox always wins, including a user supplied cubemap.
     let idx = if night && !settings.visual.ambience.skybox {
@@ -682,7 +684,9 @@ pub fn sync_settings(state: &GameState) {
     let settings = state.settings();
     let ambience = &settings.visual.ambience;
     let allowed = settings.misc.allow_writes;
-    let night = allowed && ambience.night_shader;
+    // Night shader is a render-side scene override; do not silently disable it
+    // because the unrelated inventory/mutation gate is closed.
+    let night = ambience.night_shader;
     let night_strength = if ambience.night_shader_strength.is_finite() {
         ambience.night_shader_strength.clamp(0.0, 1.0)
     } else {

@@ -399,6 +399,9 @@ impl Dx11 {
             .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
         self.rtv.take();
         self.context1.SwapDeviceContextState(previous, None);
+        // State-block transitions can change the runtime's context dispatch
+        // table. Snow must follow the restored game context, not our overlay.
+        crate::deep_snow::install_hook(&self.context);
     }
 
     pub unsafe fn draw_music_art(&mut self) {

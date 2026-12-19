@@ -1207,11 +1207,48 @@ fn wallbang_strafe_steps(
     wire_yaw: f32,
     max_subticks: usize,
 ) -> Vec<(f32, f32, f32)> {
+    wallbang_strafe_steps_from(
+        seq,
+        velocity,
+        real_yaw,
+        raw,
+        physics,
+        wire_yaw,
+        max_subticks,
+        -1.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wallbang_strafe_steps_from(
+    seq: i64,
+    velocity: Vec3,
+    real_yaw: f32,
+    raw: (f32, f32),
+    physics: super::forecast::Physics,
+    wire_yaw: f32,
+    max_subticks: usize,
+    start_when: f32,
+) -> Vec<(f32, f32, f32)> {
     let speed_2d = velocity.x.hypot(velocity.y);
-    if !speed_2d.is_finite() || speed_2d < WALLBANG_MIN_STRAFE_SPEED || max_subticks == 0 {
+    if !speed_2d.is_finite()
+        || speed_2d < WALLBANG_MIN_STRAFE_SPEED
+        || max_subticks == 0
+        || !start_when.is_finite()
+        || start_when >= 1.0
+    {
         return Vec::new();
     }
-    let count = max_subticks.min(WALLBANG_MAX_SUBTICKS);
+    let start_tick = if start_when < 0.0 {
+        0
+    } else {
+        ((start_when * 64.0).floor() as usize + 1).min(63)
+    };
+    let remaining_ticks = 64usize.saturating_sub(start_tick);
+    let count = max_subticks.min(WALLBANG_MAX_SUBTICKS).min(remaining_ticks);
+    if count == 0 {
+        return Vec::new();
+    }
     let player_move = if raw.0 == 0.0 && raw.1 == 0.0 {
         (1.0f32, 0.0f32)
     } else {
@@ -1226,8 +1263,13 @@ fn wallbang_strafe_steps(
     let mut sim_vx = velocity.x;
     let mut sim_vy = velocity.y;
     for i in 0..count {
-        let when_frac = (i * 64 / count) as f32 / 64.0;
-        let end_when = ((i + 1) * 64 / count) as f32 / 64.0;
+        let when_tick = start_tick + i * remaining_ticks / count;
+        let end_tick = start_tick + (i + 1) * remaining_ticks / count;
+        if end_tick <= when_tick {
+            continue;
+        }
+        let when_frac = when_tick as f32 / 64.0;
+        let end_when = end_tick as f32 / 64.0;
         let sub_frame = TICK_INTERVAL * (end_when - when_frac);
         let wishdir_yaw = ref_air_strafer(
             sim_vx,
@@ -1859,7 +1901,11 @@ impl QuantizedStrafe {
     }
 
     pub fn publish(self) {
-        if !self.active || !mutation::is_allowed() || self.cmd.base() == 0 {
+        if !self.active
+            || !mutation::is_allowed()
+            || self.cmd.base() == 0
+            || self.cmd.is_base_movement_owner()
+        {
             return;
         }
         let Some(pawn) = live_pawn().filter(|pawn| pawn.address == self.pawn) else {
@@ -1975,7 +2021,12 @@ impl QuantizedStrafe {
             let max_steps = WALLBANG_MAX_SUBTICKS
                 .min(yandere_core::usercmd::MAX_MOVEMENT_TRAJECTORY_STEPS.saturating_sub(1))
                 .min(23usize.saturating_sub(existing_subticks));
-            let steps = wallbang_strafe_steps(
+            let start_when = self
+                .cmd
+                .max_non_movement_subtick_when()
+                .map(|when| when.min(63.0 / 64.0))
+                .unwrap_or(-1.0);
+            let steps = wallbang_strafe_steps_from(
                 self.cmd.command_number(),
                 self.velocity,
                 real_yaw,
@@ -1983,6 +2034,7 @@ impl QuantizedStrafe {
                 physics,
                 wire_yaw,
                 max_steps,
+                start_when,
             );
             if !steps.is_empty() {
                 let base_axes = if self.raw_fwd == 0.0 && self.raw_left == 0.0 {
@@ -2028,7 +2080,12 @@ impl QuantizedStrafe {
         let max_steps = WALLBANG_MAX_SUBTICKS
             .min(yandere_core::usercmd::MAX_MOVEMENT_TRAJECTORY_STEPS)
             .min(24usize.saturating_sub(existing_subticks));
-        let steps = wallbang_strafe_steps(
+        let start_when = self
+            .cmd
+            .max_non_movement_subtick_when()
+            .map(|when| when.min(63.0 / 64.0))
+            .unwrap_or(-1.0);
+        let steps = wallbang_strafe_steps_from(
             self.cmd.command_number(),
             self.velocity,
             real_yaw,
@@ -2036,6 +2093,7 @@ impl QuantizedStrafe {
             physics,
             wire_yaw,
             max_steps,
+            start_when,
         );
         if steps.is_empty() {
             return;
@@ -2195,7 +2253,13 @@ fn edge_stop_lookahead_ticks(speed: f32, friction: f32, stop_speed: f32) -> u32 
 /// Dump `0x103c60` lines 691-934 -> `0x2d0840`: Edge Stop.
 /// When approaching an edge on the ground (and not jumping or edge-jumping), brakes
 /// using the exact `0x2d0840` subtick-timed counter-strafe.
-fn run_edge_stop(cmd: UserCmd, enabled: bool, edgejump_on: bool, initial: (f32, f32)) -> bool {
+fn run_edge_stop(
+    cmd: UserCmd,
+    enabled: bool,
+    edgejump_on: bool,
+    initial: (f32, f32),
+    lag: Option<crate::combat::lagcomp::SelfForecast>,
+) -> bool {
     if !enabled || edgejump_on || !trace::available() {
         return false;
     }
@@ -2206,11 +2270,14 @@ fn run_edge_stop(cmd: UserCmd, enabled: bool, edgejump_on: bool, initial: (f32, 
     if !grounded || (cmd.buttons() | cmd.base_buttons()) & IN_JUMP != 0 {
         return false;
     }
-    let (Some(origin), Some(vel), Some(angles)) =
+    let (Some(raw_origin), Some(raw_vel), Some(angles)) =
         (pawn.origin(), pawn.velocity(), cmd.view_angles())
     else {
         return false;
     };
+    // Plan the brake where the server will process this command, not where the
+    // networked snapshot (one-way delay behind) shows the player.
+    let (origin, vel) = lag.map_or((raw_origin, raw_vel), |f| (f.origin, f.velocity));
     let speed = vel.x.hypot(vel.y);
     if speed < 1.0 {
         return false;
@@ -2289,6 +2356,9 @@ fn run_fast_ladder(cmd: UserCmd, enabled: bool) -> bool {
     else {
         return false;
     };
+    let previous_angles = cmd.view_angles();
+    let previous_forward = cmd.forward_move();
+    let previous_side = cmd.side_move();
     let sol = read_ladder_normal(pawn)
         .and_then(|normal| fast_ladder_solve(view, fwd, side, normal))
         .unwrap_or_else(|| {
@@ -2312,18 +2382,26 @@ fn run_fast_ladder(cmd: UserCmd, enabled: bool) -> bool {
             }
         });
 
-    cmd.clear_analog_movement_events();
-    cmd.set_forward_move(sol.forward);
-    cmd.set_side_move(sol.left);
-    cmd.clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
-    cmd.set_button(IN_FORWARD, sol.forward > 0.0);
-    cmd.set_button(IN_BACK, sol.forward < 0.0);
-    cmd.set_button(IN_MOVELEFT, sol.left > 0.0);
-    cmd.set_button(IN_MOVERIGHT, sol.left < 0.0);
-    cmd.mark_base_movement_owner();
     if !cmd.write_base_view_angles_only(QAngle::new(sol.pitch, sol.yaw, 0.0)) {
         return false;
     }
+    let mut movement_ok = cmd.clear_analog_movement_events();
+    movement_ok &= cmd.set_forward_move(sol.forward);
+    movement_ok &= cmd.set_side_move(sol.left);
+    cmd.clear_button_events(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+    movement_ok &= cmd.set_button(IN_FORWARD, sol.forward > 0.0);
+    movement_ok &= cmd.set_button(IN_BACK, sol.forward < 0.0);
+    movement_ok &= cmd.set_button(IN_MOVELEFT, sol.left > 0.0);
+    movement_ok &= cmd.set_button(IN_MOVERIGHT, sol.left < 0.0);
+    if !movement_ok {
+        let _ = cmd.set_forward_move(previous_forward);
+        let _ = cmd.set_side_move(previous_side);
+        if let Some(angles) = previous_angles {
+            let _ = cmd.write_base_view_angles_only(angles);
+        }
+        return false;
+    }
+    cmd.mark_base_movement_owner();
     crate::misc::camera::request_silent_view();
     true
 }
@@ -2431,6 +2509,8 @@ pub fn on_create_move_with_tick(
     before: Option<MovementTick>,
 ) -> bool {
     if yandere_render::menu::is_menu_open() || !game_has_input_focus() {
+        yandere_core::state::set_movement_bind_activity([false; 6]);
+        yandere_core::state::set_nade_aim_bind_activity(false);
         reset_bhop_cycle();
         super::pixelsurf::reset_for_skipped_tick();
         yandere_core::state::set_movement_activity(false, false, false);
@@ -2451,6 +2531,7 @@ pub fn on_create_move_with_tick(
         return false;
     };
     if !allow_writes || !mutation::is_allowed() || cmd.base() == 0 {
+        yandere_core::state::set_movement_bind_activity([false; 6]);
         reset_bhop_cycle();
         super::pixelsurf::reset_for_skipped_tick();
         yandere_core::state::set_movement_activity(false, false, false);
@@ -2467,6 +2548,23 @@ pub fn on_create_move_with_tick(
             binds.active(4, extra.surf_bind, extra.pixel_surf),
             binds.active(5, extra.slow_walk_bind, extra.slow_walk),
         )
+    };
+    yandere_core::state::set_movement_bind_activity([
+        bhop_on,
+        edgejump_on,
+        jumpbug_on,
+        edge_guide,
+        surf_guide,
+        slow_walk_on,
+    ]);
+    // Ping compensation (lagcomp::SelfForecast): the networked pawn state
+    // trails the server by the one-way delay, so ground/edge gates read the
+    // state the server will have when this command executes. Only computed
+    // when a ping-sensitive controller is active; `None` on negligible ping.
+    let lag = if bhop_on || extra.edgestop {
+        crate::combat::lagcomp::self_forecast(state)
+    } else {
+        None
     };
     let initial = before.and_then(|t| t.impulses()).unwrap_or((0.0, 0.0));
 
@@ -2495,12 +2593,10 @@ pub fn on_create_move_with_tick(
             let camera = crate::misc::camera::real_view()
                 .map(|(_, a)| a)
                 .or_else(|| cmd.view_angles());
-            if let (Some(origin), Some(vel), Some(camera), Some(physics)) = (
-                pawn.origin(),
-                pawn.velocity(),
-                camera,
-                super::forecast::Physics::live(),
-            ) {
+            if let (Some(origin), Some(vel), Some(camera)) =
+                (pawn.origin(), pawn.velocity(), camera)
+            {
+                let physics = strafe_physics(pawn);
                 if let Some(guide) = super::forecast::edge(
                     origin,
                     vel,
@@ -2561,7 +2657,7 @@ pub fn on_create_move_with_tick(
     }
 
     // 5. Edge Stop : exclusive on ground when braking before an edge.
-    if run_edge_stop(cmd, extra.edgestop, edgejump_on, initial) {
+    if run_edge_stop(cmd, extra.edgestop, edgejump_on, initial, lag) {
         yandere_core::state::set_movement_activity(false, false, false);
         return true;
     }
@@ -2569,7 +2665,7 @@ pub fn on_create_move_with_tick(
     // 6. Cooperative movement controllers :
     // bhop -> mini_jump -> edge_jump -> jumpbug. None of these cancel `QuantizedStrafe`
     // so post-AA 1/64-quantized autostrafe (0x2cdde0 / 0x2cd860) runs on the same tick.
-    let _ = super::bhop::run(cmd, bhop_on, extra.prediction_bhop);
+    let _ = super::bhop::run(cmd, bhop_on, lag);
     let _ = run_mini_jump(cmd, extra.mini_jump);
     let _ = run_edge_jump(cmd, edgejump_on);
     let jumpbug_ready = jumpbug_on

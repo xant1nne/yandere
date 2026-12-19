@@ -1,5 +1,6 @@
 // Config: selected-target HC feedback braking on ground and in air; no apex gate.
 // No raw offsets: pawn and command accessors own the verified layout.
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use yandere_core::math::Vec3;
 use yandere_core::pawn::Pawn;
@@ -10,6 +11,30 @@ static APPLIED_GROUND: AtomicU64 = AtomicU64::new(0);
 static APPLIED_AIR: AtomicU64 = AtomicU64::new(0);
 static APPLIED_BETWEEN: AtomicU64 = AtomicU64::new(0);
 static APPLIED_ON_LAND: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct WeaponCycle {
+    pawn: usize,
+    weapon: u32,
+    seen_ready: bool,
+}
+impl WeaponCycle {
+    fn observe(&mut self, pawn: usize, weapon: u32, ready: bool) -> bool {
+        if self.pawn != pawn || self.weapon != weapon {
+            *self = Self {
+                pawn,
+                weapon,
+                seen_ready: false,
+            };
+        }
+        self.seen_ready |= ready;
+        self.seen_ready
+    }
+}
+static WEAPON_CYCLE: Mutex<WeaponCycle> = Mutex::new(WeaponCycle {
+    pawn: 0,
+    weapon: 0,
+    seen_ready: false,
+});
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AutoStopOptions {
@@ -225,7 +250,12 @@ pub fn apply_with_options(
     let Some(weapon) = super::weapon::Weapon::read_for_scan(cmd.client_tick(), false) else {
         return false;
     };
-    if !weapon.ready && !options.between_shots {
+    let deployed = WEAPON_CYCLE
+        .lock()
+        .observe(pawn.address, weapon.identity, weapon.ready);
+    // A newly picked-up/deploying weapon and a reload are not a shot cycle.
+    // Wait for this exact weapon handle to become usable before braking its cooldown.
+    if !weapon.ready && (!options.between_shots || !deployed || !weapon.cycling) {
         return false;
     }
     let (Some(velocity), Some(angles)) = (pawn.abs_velocity(), cmd.view_angles()) else {
@@ -339,6 +369,19 @@ fn write_brake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_is_not_a_between_shots_cycle() {
+        let mut cycle = WeaponCycle::default();
+        for _ in 0..80 {
+            assert!(!cycle.observe(1, 100, false));
+        }
+        assert!(cycle.observe(1, 100, true));
+        assert!(cycle.observe(1, 100, false));
+        assert!(!cycle.observe(1, 101, false));
+        assert!(cycle.observe(1, 101, true));
+        assert!(!cycle.observe(2, 101, false));
+    }
     #[test]
     fn source_ground_budget_uses_live_speed_and_friction_cannot_reverse_velocity() {
         let velocity = Vec3::new(10.0, 0.0, 0.0);

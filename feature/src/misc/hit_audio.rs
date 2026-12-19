@@ -7,6 +7,12 @@ use std::f32::consts::TAU;
 use std::path::PathBuf;
 
 const SAMPLE_RATE: u32 = 44_100;
+const ATTACK_SECONDS: f32 = 0.0014;
+const RELEASE_SECONDS: f32 = 0.006;
+const MAX_CUSTOM_WAV_BYTES: u64 = 8 * 1024 * 1024;
+const SOUND_VARIANTS: usize = 7 * 4;
+const HEADSHOT_ACCENT_HZ: f32 = 3520.0;
+const KILL_CHIME_HZ: f32 = 880.0;
 const SND_ASYNC: u32 = 0x0001;
 const SND_NODEFAULT: u32 = 0x0002;
 const SND_MEMORY: u32 = 0x0004;
@@ -17,6 +23,8 @@ extern "system" {
 }
 
 static ACTIVE_WAV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static SYNTH_CACHE: Mutex<[Option<Vec<u8>>; SOUND_VARIANTS]> =
+    Mutex::new([const { None }; SOUND_VARIANTS]);
 
 fn encode_wav_i16(samples: &[i16]) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -42,7 +50,11 @@ fn encode_wav_i16(samples: &[i16]) -> Vec<u8> {
 }
 
 fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
-    let vol = volume.clamp(0.0, 1.0);
+    let vol = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let pitch_mul = if headshot {
         1.14
     } else if kill {
@@ -65,8 +77,8 @@ fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
 
     for i in 0..count {
         let t = i as f32 / SAMPLE_RATE as f32;
-        let attack = (t / 0.0014).min(1.0);
-        let raw = match kind {
+        let attack = (t / ATTACK_SECONDS).min(1.0);
+        let mut raw = match kind {
             // 0: Metallic — crisp bright high-Q ping
             0 => {
                 let env = attack * (-t * 44.0).exp();
@@ -123,11 +135,101 @@ fn synth_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
                 (TAU * 2200.0 * pitch_mul * t).sin() * env
             }
         };
-        let v = (raw * vol * 28000.0).clamp(-32767.0, 32767.0) as i16;
+        if kill {
+            raw += ((TAU * KILL_CHIME_HZ * t).sin() * 0.16
+                + (TAU * KILL_CHIME_HZ * 1.5 * t).sin() * 0.10)
+                * attack
+                * (-t * 36.0).exp();
+        }
+        if headshot {
+            raw += (TAU * HEADSHOT_ACCENT_HZ * t).sin() * 0.14 * attack * (-t * 95.0).exp();
+        }
+        // Mild soft limiting avoids harsh clipping when confirmation layers overlap.
+        raw /= 1.0 + raw.abs() * 0.15;
+        let release = ((count - 1 - i) as f32 / (SAMPLE_RATE as f32 * RELEASE_SECONDS)).min(1.0);
+        let v = (raw * vol * release * 28000.0).clamp(-32767.0, 32767.0) as i16;
         samples.push(v);
     }
 
     encode_wav_i16(&samples)
+}
+
+fn cached_hit(kind: usize, volume: f32, headshot: bool, kill: bool) -> Vec<u8> {
+    let kind = kind.min(6);
+    let key = kind * 4 + usize::from(headshot) * 2 + usize::from(kill);
+    let mut cache = SYNTH_CACHE.lock();
+    let mut wav = cache[key]
+        .get_or_insert_with(|| synth_hit(kind, 1.0, headshot, kill))
+        .clone();
+    drop(cache);
+    let _ = scale_pcm_wav(&mut wav, volume);
+    wav
+}
+
+// RIFF chunks may include metadata before fmt/data and odd-byte padding.
+// Validate the entire layout before changing samples, rather than assuming
+// the common 44-byte header also describes arbitrary user WAVs.
+fn scale_pcm_wav(wav: &mut [u8], volume: f32) -> Option<()> {
+    if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" || !volume.is_finite() {
+        return None;
+    }
+    let limit = (u32::from_le_bytes(wav[4..8].try_into().ok()?) as usize).checked_add(8)?;
+    if limit > wav.len() || limit < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut pcm16 = false;
+    let mut has_format = false;
+    let mut has_data = false;
+    while pos < limit {
+        let start = pos.checked_add(8)?;
+        if start > limit {
+            return None;
+        }
+        let size = u32::from_le_bytes(wav[pos + 4..start].try_into().ok()?) as usize;
+        let end = start.checked_add(size)?;
+        if end > limit {
+            return None;
+        }
+        if &wav[pos..pos + 4] == b"fmt " {
+            if size < 16 {
+                return None;
+            }
+            pcm16 = u16::from_le_bytes(wav[start..start + 2].try_into().ok()?) == 1
+                && u16::from_le_bytes(wav[start + 14..start + 16].try_into().ok()?) == 16;
+            has_format = true;
+        } else if &wav[pos..pos + 4] == b"data" {
+            if !size.is_multiple_of(2) {
+                return None;
+            }
+            has_data = true;
+        }
+        pos = end.checked_add(size & 1)?;
+        if pos > limit {
+            return None;
+        }
+    }
+    let gain = volume.clamp(0.0, 1.0);
+    if !has_format || !has_data {
+        return None;
+    }
+    if !pcm16 {
+        return (gain == 1.0).then_some(());
+    }
+    pos = 12;
+    while pos < limit {
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let start = pos + 8;
+        let end = start + size;
+        if &wav[pos..pos + 4] == b"data" {
+            for sample in wav[start..end].as_chunks_mut::<2>().0 {
+                let value = i16::from_le_bytes([sample[0], sample[1]]);
+                sample.copy_from_slice(&((value as f32 * gain) as i16).to_le_bytes());
+            }
+        }
+        pos = end + (size & 1);
+    }
+    Some(())
 }
 
 fn load_custom_wav(name: &str, volume: f32) -> Option<Vec<u8>> {
@@ -144,6 +246,12 @@ fn load_custom_wav(name: &str, volume: f32) -> Option<Vec<u8>> {
     ];
     let mut bytes = None;
     for path in candidates {
+        if std::fs::metadata(&path)
+            .ok()
+            .is_none_or(|meta| !meta.is_file() || meta.len() > MAX_CUSTOM_WAV_BYTES)
+        {
+            continue;
+        }
         if let Ok(data) = std::fs::read(&path) {
             if data.len() > 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
                 bytes = Some(data);
@@ -152,48 +260,23 @@ fn load_custom_wav(name: &str, volume: f32) -> Option<Vec<u8>> {
         }
     }
     let mut wav = bytes?;
-    let vol = volume.clamp(0.0, 1.0);
-    if (vol - 1.0).abs() > 0.01 && wav.len() >= 44 {
-        let bits = u16::from_le_bytes([wav[34], wav[35]]);
-        let fmt = u16::from_le_bytes([wav[20], wav[21]]);
-        if fmt == 1 && bits == 16 {
-            // Find "data" chunk and scale 16-bit PCM samples cleanly.
-            let mut pos = 12usize;
-            while pos + 8 <= wav.len() {
-                let chunk_id = &wav[pos..pos + 4];
-                let chunk_len =
-                    u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]])
-                        as usize;
-                let data_start = pos + 8;
-                let data_end = data_start.saturating_add(chunk_len).min(wav.len());
-                if chunk_id == b"data" {
-                    let mut i = data_start;
-                    while i + 1 < data_end {
-                        let s = i16::from_le_bytes([wav[i], wav[i + 1]]);
-                        let scaled = (s as f32 * vol).clamp(-32768.0, 32767.0) as i16;
-                        let le = scaled.to_le_bytes();
-                        wav[i] = le[0];
-                        wav[i + 1] = le[1];
-                        i += 2;
-                    }
-                    break;
-                }
-                pos = data_end + (chunk_len & 1);
-            }
-        }
-    }
+    scale_pcm_wav(&mut wav, volume)?;
     Some(wav)
 }
 
 pub fn play_hit(kind: usize, volume_pct: f32, custom_file: &str, headshot: bool, kill: bool) {
-    let vol = (volume_pct / 100.0).clamp(0.0, 1.0);
+    let vol = if volume_pct.is_finite() {
+        (volume_pct / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if vol <= 0.001 {
         return;
     }
     let wav = if kind == 4 {
-        load_custom_wav(custom_file, vol).unwrap_or_else(|| synth_hit(1, vol, headshot, kill))
+        load_custom_wav(custom_file, vol).unwrap_or_else(|| cached_hit(1, vol, headshot, kill))
     } else {
-        synth_hit(kind, vol, headshot, kill)
+        cached_hit(kind, vol, headshot, kill)
     };
     let mut guard = ACTIVE_WAV.lock();
     unsafe {
@@ -207,6 +290,38 @@ pub fn play_hit(kind: usize, volume_pct: f32, custom_file: &str, headshot: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_audio_has_silent_endpoints_and_volume_scaling() {
+        for kind in [0, 1, 2, 3, 5, 6] {
+            let full = cached_hit(kind, 1.0, true, true);
+            let quiet = cached_hit(kind, 0.5, true, true);
+            assert_eq!(&full[44..46], &[0, 0]);
+            assert_eq!(&full[full.len() - 2..], &[0, 0]);
+            for (a, b) in full[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(quiet[44..].as_chunks::<2>().0)
+            {
+                let a = i16::from_le_bytes([a[0], a[1]]);
+                let b = i16::from_le_bytes([b[0], b[1]]);
+                assert!((b as f32 - a as f32 * 0.5).abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wav_parser_handles_metadata_padding_and_rejects_truncation() {
+        let mut wav = encode_wav_i16(&[1000, -1000]);
+        wav.splice(12..12, [b'J', b'U', b'N', b'K', 1, 0, 0, 0, 42, 0]);
+        let len = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&len.to_le_bytes());
+        assert!(scale_pcm_wav(&mut wav, 0.5).is_some());
+        assert_eq!(&wav[wav.len() - 4..], &[244, 1, 12, 254]);
+        wav.pop();
+        assert!(scale_pcm_wav(&mut wav, 0.5).is_none());
+    }
 
     #[test]
     fn synthesized_wavs_have_valid_riff_headers() {

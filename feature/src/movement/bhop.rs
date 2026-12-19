@@ -3,6 +3,7 @@
 // - On ground (`grounded_at_start == true`): leave native Spacebar `IN_JUMP` untouched.
 // - Airborne (`grounded_at_start == false`): strip `IN_JUMP` from all 3 button words
 //   (both `CUserCmd::buttons` and `CBaseUserCmdPB::buttons_pb`) and all subtick steps.
+use crate::combat::lagcomp::SelfForecast;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicI8, AtomicU64, Ordering};
 use yandere_core::{
     math::Vec3,
@@ -17,8 +18,8 @@ static AIR_CLEARS: AtomicU64 = AtomicU64::new(0);
 static GROUND_PASSES: AtomicU64 = AtomicU64::new(0);
 static SUBTICK_LANDS: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
-// Mirrors the `predictive` argument of the latest `run` call: with the
-// `prediction_bhop` setting off, `hop_subtick_lands` stays 0 by design.
+// Bhop prediction is intrinsic to bhop. This is diagnostic state, not a user
+// option: when bhop is active the controller always tries the landing pass.
 static PREDICTIVE: AtomicBool = AtomicBool::new(false);
 static LANDING_JUMP_THIS_TICK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -104,9 +105,14 @@ pub(super) fn predict_landing_fraction(vel_z: f32, gravity: f32, dist: f32) -> O
 
 /// Runs ground-preserving + subtick-predictive bhop. Does not claim exclusive
 /// movement ownership so autostrafe runs alongside bhop on the same tick.
-pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
+/// `lag` is the lagcomp ping forecast (`None` on negligible ping / invalid
+/// state): networked `FL_ONGROUND` trails the server by the one-way delay, so
+/// when the forecast says grounded within that horizon the ground pass still
+/// fires on the server's actual landing command instead of after `ping/2`
+/// ticks of landing friction.
+pub(super) fn run(cmd: UserCmd, enabled: bool, lag: Option<SelfForecast>) -> bool {
     LANDING_JUMP_THIS_TICK.store(false, Ordering::Release);
-    PREDICTIVE.store(predictive, Ordering::Release);
+    PREDICTIVE.store(enabled, Ordering::Release);
     if !enabled {
         return false;
     }
@@ -134,9 +140,12 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
     }
     let grounded = match PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire) {
         1 => true,
-        0 => false,
+        // Networked airborne, but the server lands within the ping horizon:
+        // widen to grounded so the ground pass is not delayed past the landing.
+        0 => lag.map(|f| f.grounded).unwrap_or(false),
         _ => match pawn.flags() {
-            Some(flags) => flags & FL_ONGROUND != 0,
+            Some(flags) if flags & FL_ONGROUND != 0 => true,
+            Some(_) => lag.map(|f| f.grounded).unwrap_or(false),
             None => return false,
         },
     };
@@ -169,9 +178,15 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, predictive: bool) -> bool {
     LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
     // Predictive subtick bhop: if descending onto walkable ground within this tick,
     // emit a quantized release@(when-1/64) + press@when pair so landing eats 0 friction.
-    if predictive {
-        if let (Some(origin), Some(vel), Some(bounds)) =
-            (pawn.origin(), pawn.velocity(), pawn.collision_bounds())
+    {
+        // Seed the landing probe from the ping-compensated state so the
+        // quantized release/press pair lands on the server's touchdown subtick,
+        // not `ping/2` ticks after it.
+        let probe = lag.map_or_else(
+            || (pawn.origin(), pawn.velocity()),
+            |f| (Some(f.origin), Some(f.velocity)),
+        );
+        if let (Some(origin), Some(vel), Some(bounds)) = (probe.0, probe.1, pawn.collision_bounds())
         {
             if vel.z < -1.0 {
                 let gravity = crate::cvar::read_command_number("sv_gravity")

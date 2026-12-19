@@ -1,9 +1,11 @@
-// Config: Auto Peek (hold bind, On Shot / Default modes, ground circle marker)
-// and Quick Peek (automatic anchor + retrack after a shot with its own colors).
-// Movement writes occur only through UserCmd under MutationGuard; view angles are never modified.
+// Quick Peek Assist (neverlose semantics): saves an anchor before a peek,
+// draws it, retreats to it on a confirmed shot or bind release, with optional
+// auto stop on arrival and duck assist while peeking out. Movement writes occur
+// only through UserCmd under MutationGuard; view angles are never modified.
 use parking_lot::Mutex;
 use std::time::Instant;
 use yandere_core::{
+    input::BindLatch,
     math::{w2s, Vec3},
     memory,
     pawn::Pawn,
@@ -12,11 +14,6 @@ use yandere_core::{
     usercmd::UserCmd,
 };
 use yandere_render::DrawList;
-
-const VK_W: u16 = 0x57;
-const VK_A: u16 = 0x41;
-const VK_S: u16 = 0x53;
-const VK_D: u16 = 0x44;
 
 const MOVETYPE_NONE: u8 = 0;
 const MOVETYPE_NOCLIP: u8 = 7;
@@ -30,9 +27,6 @@ const MAX_VERTICAL_DELTA: f32 = 160.0;
 const MARKER_RADIUS: f32 = 18.0;
 const MARKER_SEGMENTS: usize = 32;
 
-// Menu accent pink (#E0689A).
-const ACCENT_RGBA: [u8; 4] = [224, 104, 154, 255];
-
 #[derive(Clone, Copy, Debug)]
 struct PeekState {
     pawn: usize,
@@ -44,29 +38,34 @@ struct PeekState {
 }
 
 static STATE: Mutex<Option<PeekState>> = Mutex::new(None);
-static QUICK_STATE: Mutex<Option<PeekState>> = Mutex::new(None);
+static BIND_LATCH: Mutex<BindLatch> = Mutex::new(BindLatch::new());
+
+/// Clears the anchor state; the bind latch is kept so toggle binds survive
+/// transient resets (menu open, respawn, ...).
+fn clear_state() {
+    *STATE.lock() = None;
+    yandere_core::state::set_quickpeek_activity(false);
+}
 
 pub fn reset() {
-    *STATE.lock() = None;
-    *QUICK_STATE.lock() = None;
+    clear_state();
 }
 
-fn physical_wasd_held() -> bool {
-    yandere_core::input::key_down(VK_W)
-        || yandere_core::input::key_down(VK_A)
-        || yandere_core::input::key_down(VK_S)
-        || yandere_core::input::key_down(VK_D)
-}
-
-fn read_shots_fired(pawn: usize) -> Option<i32> {
-    let offset = crate::combat::weapon::field("C_CSPlayerPawn", "m_iShotsFired")?;
-    unsafe { memory::read::<i32>(pawn + offset) }
+/// Full reset used when the feature is switched off: also forgets toggle state.
+fn disable() {
+    reset();
+    BIND_LATCH.lock().reset();
 }
 
 /// A missing/unreadable shot count must not reset the baseline to zero or
 /// fabricate a confirmed shot when the next read succeeds.
 fn shot_confirmed(confirmed_rage_shot: bool, shots: Option<i32>, last: Option<i32>) -> bool {
     confirmed_rage_shot || matches!((shots, last), (Some(now), Some(previous)) if now > previous)
+}
+
+fn read_shots_fired(pawn: usize) -> Option<i32> {
+    let offset = crate::combat::weapon::field("C_CSPlayerPawn", "m_iShotsFired")?;
+    unsafe { memory::read::<i32>(pawn + offset) }
 }
 
 fn snap_to_ground(pawn: usize, feet: Vec3) -> Vec3 {
@@ -125,26 +124,17 @@ fn compute_return_move(
     Some((forward, side))
 }
 
-/// Pure Quick Peek anchor update. While nearly stationary (horizontal speed
+/// Pure anchor update. While nearly stationary (horizontal speed
 /// `<= ARRIVE_SPEED`) before leaving, the anchor follows the player; once the
-/// player walks beyond `MOVED_AWAY_DIST` it stays fixed at the peek start even
-/// though each tick moves only a few units. A confirmed shot always switches
-/// to retracking.
-fn update_quick_anchor(
+/// player moves beyond `MOVED_AWAY_DIST` it stays fixed at the peek start even
+/// though each tick moves only a few units.
+fn update_anchor(
     anchor: &mut Vec3,
-    returning: &mut bool,
     moved_away: &mut bool,
     origin: Vec3,
     snapped: Vec3,
     speed: f32,
-    shot_confirmed: bool,
 ) {
-    if shot_confirmed {
-        *returning = true;
-    }
-    if *returning {
-        return;
-    }
     let dist = (origin.x - anchor.x).hypot(origin.y - anchor.y);
     if dist > MOVED_AWAY_DIST {
         *moved_away = true;
@@ -154,101 +144,100 @@ fn update_quick_anchor(
     }
 }
 
-fn write_return_axes(cmd: UserCmd, pawn: Pawn, motion: Option<(f32, f32)>) {
+fn write_return_axes(cmd: UserCmd, pawn: Pawn, motion: Option<(f32, f32)>) -> bool {
     let grounded = super::bhop::pre_original_grounded().unwrap_or_else(|| {
         pawn.flags()
             .is_some_and(|f| f & yandere_core::usercmd::FL_ONGROUND != 0)
     });
-    cmd.clear_analog_movement_events();
-    match motion {
-        Some((forward, side)) => {
-            cmd.set_forward_move(forward);
-            cmd.set_side_move(side);
-        }
-        None => {
-            cmd.set_forward_move(0.0);
-            cmd.set_side_move(0.0);
-        }
-    }
+    let (forward, side) = motion.unwrap_or((0.0, 0.0));
+    let mut written = cmd.clear_analog_movement_events();
+    written &= cmd.set_forward_move(forward);
+    written &= cmd.set_side_move(side);
     if grounded {
-        cmd.sync_movement_buttons();
+        cmd.clear_button_events(
+            yandere_core::usercmd::IN_FORWARD
+                | yandere_core::usercmd::IN_BACK
+                | yandere_core::usercmd::IN_MOVELEFT
+                | yandere_core::usercmd::IN_MOVERIGHT,
+        );
+        written &= cmd.sync_movement_buttons();
     }
+    if written {
+        cmd.mark_base_movement_owner();
+    }
+    written
 }
 
-fn auto_peek_tick(
-    cmd: UserCmd,
-    pawn: Pawn,
-    origin: Vec3,
-    velocity: Vec3,
-    shots: Option<i32>,
-    view_yaw: Option<f32>,
-    mode: usize,
-    confirmed_rage_shot: bool,
-) -> bool {
-    let wasd = physical_wasd_held();
-    let mut slot = STATE.lock();
-    if slot.as_ref().is_some_and(|s| s.pawn != pawn.address) {
-        *slot = None;
-    }
-    let entry = slot.get_or_insert_with(|| PeekState {
-        pawn: pawn.address,
-        anchor: snap_to_ground(pawn.address, origin),
-        returning: false,
-        moved_away: false,
-        last_shots: None,
-        started_at: Instant::now(),
-    });
-
-    let dist_2d = (origin.x - entry.anchor.x).hypot(origin.y - entry.anchor.y);
-    if dist_2d > MOVED_AWAY_DIST {
-        entry.moved_away = true;
-    }
-
-    let shot_fired = shot_confirmed(confirmed_rage_shot, shots, entry.last_shots);
-    if let Some(shots) = shots {
-        entry.last_shots = Some(shots);
-    }
-
-    if mode == 0 {
-        // On Shot: only begin returning after a confirmed shot.
-        if shot_fired {
-            entry.returning = true;
-        }
-    } else {
-        // Default: return immediately when physical WASD is released after moving away.
-        if wasd {
-            entry.returning = false;
-        } else if entry.moved_away {
-            entry.returning = true;
-        }
-    }
-
-    if !entry.returning {
-        return false;
-    }
-    let Some(view_yaw) = view_yaw else {
+/// Runs inside `combat::cmd::on_create_move` under `MutationGuard`.
+/// Returns `true` when Quick Peek Assist is actively driving movement.
+pub fn on_create_move(cmd: UserCmd, state: &GameState, confirmed_rage_shot: bool) -> bool {
+    let Some((allow_writes, enabled, bind, retreat_on_shot, auto_stop, duck_peek)) =
+        state.try_settings().map(|s| {
+            (
+                s.misc.allow_writes,
+                s.combat.quickpeek.enabled,
+                s.combat.quickpeek.bind,
+                s.combat.quickpeek.retreat_on_shot,
+                s.combat.quickpeek.auto_stop,
+                s.combat.quickpeek.duck_peek,
+            )
+        })
+    else {
+        clear_state();
         return false;
     };
-    let motion = compute_return_move(origin, entry.anchor, velocity, view_yaw);
-    write_return_axes(cmd, pawn, motion);
-    if motion.is_none() {
-        entry.returning = false;
-        entry.moved_away = false;
+    if !allow_writes || !enabled || !yandere_core::mutation::is_allowed() {
+        disable();
+        return false;
     }
-    true
-}
+    if yandere_render::menu::is_menu_open()
+        || !super::game_has_input_focus()
+        || state.try_snapshot().is_none_or(|snapshot| !snapshot.valid)
+        || cmd.is_base_movement_owner()
+    {
+        clear_state();
+        return false;
+    }
+    let Some(pawn) = (unsafe { Pawn::local() }) else {
+        clear_state();
+        return false;
+    };
+    if !pawn.alive()
+        || matches!(
+            pawn.move_type(),
+            None | Some(MOVETYPE_NONE | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER | MOVETYPE_LADDER)
+        )
+    {
+        clear_state();
+        return false;
+    }
+    let Some(origin) = pawn.origin() else {
+        clear_state();
+        return false;
+    };
+    let Some(velocity) = pawn.velocity() else {
+        clear_state();
+        return false;
+    };
+    let shots = read_shots_fired(pawn.address);
+    let view_yaw = cmd
+        .view_angles()
+        .map(|a| a.yaw)
+        .or_else(|| crate::misc::camera::real_view().map(|(_, a)| a.yaw));
 
-fn quick_peek_tick(
-    cmd: UserCmd,
-    pawn: Pawn,
-    origin: Vec3,
-    velocity: Vec3,
-    shots: Option<i32>,
-    view_yaw: Option<f32>,
-    confirmed_rage_shot: bool,
-) -> bool {
+    // Bind arming: no key (or Always mode) keeps the assist armed.
+    let armed = if bind.key == 0 {
+        true
+    } else {
+        BIND_LATCH.lock().active(bind.key, bind.mode)
+    };
+    if !armed && (bind.mode != 1 || STATE.lock().is_none()) {
+        clear_state();
+        return false;
+    }
+
     let snapped = snap_to_ground(pawn.address, origin);
-    let mut slot = QUICK_STATE.lock();
+    let mut slot = STATE.lock();
     if slot.as_ref().is_some_and(|s| s.pawn != pawn.address) {
         *slot = None;
     }
@@ -260,110 +249,71 @@ fn quick_peek_tick(
         last_shots: None,
         started_at: Instant::now(),
     });
-    let shot_fired = shot_confirmed(confirmed_rage_shot, shots, entry.last_shots);
+
+    let shot = shot_confirmed(confirmed_rage_shot, shots, entry.last_shots);
     if let Some(shots) = shots {
         entry.last_shots = Some(shots);
     }
-    update_quick_anchor(
-        &mut entry.anchor,
-        &mut entry.returning,
-        &mut entry.moved_away,
-        origin,
-        snapped,
-        velocity.x.hypot(velocity.y),
-        shot_fired,
-    );
+
     if !entry.returning {
+        update_anchor(
+            &mut entry.anchor,
+            &mut entry.moved_away,
+            origin,
+            snapped,
+            velocity.x.hypot(velocity.y),
+        );
+    }
+
+    if !armed {
+        // Hold bind released: retreat only if the peek actually left the anchor.
+        if entry.moved_away && bind.mode == 1 {
+            entry.returning = true;
+        } else if !entry.returning {
+            *slot = None;
+            yandere_core::state::set_quickpeek_activity(false);
+            return false;
+        }
+    }
+
+    if retreat_on_shot && shot {
+        entry.returning = true;
+    }
+
+    // Duck Peek Assist: hold duck while grounded and not firing this tick.
+    if duck_peek && armed && !shot {
+        let grounded = super::bhop::pre_original_grounded().unwrap_or_else(|| {
+            pawn.flags()
+                .is_some_and(|f| f & yandere_core::usercmd::FL_ONGROUND != 0)
+        });
+        if grounded {
+            cmd.set_button(yandere_core::usercmd::IN_DUCK, true);
+        }
+    }
+
+    if !entry.returning {
+        yandere_core::state::set_quickpeek_activity(true);
         return false;
     }
     let Some(view_yaw) = view_yaw else {
+        yandere_core::state::set_quickpeek_activity(true);
         return false;
     };
     let motion = compute_return_move(origin, entry.anchor, velocity, view_yaw);
-    write_return_axes(cmd, pawn, motion);
-    if motion.is_none() {
-        // Arrived (or unreachable): clear so the next peek re-anchors in place.
-        *slot = None;
-    }
-    true
-}
-
-/// Runs inside `combat::cmd::on_create_move` under `MutationGuard`.
-/// Returns `true` when Auto Peek or Quick Peek is actively driving return movement.
-pub fn on_create_move(cmd: UserCmd, state: &GameState, confirmed_rage_shot: bool) -> bool {
-    let Some((allow_writes, auto_enabled, key, mode, quick_enabled)) =
-        state.try_settings().map(|s| {
-            (
-                s.misc.allow_writes,
-                s.misc.movement.auto_peek,
-                s.misc.movement.auto_peek_bind.key,
-                s.misc.movement.auto_peek_mode,
-                s.combat.quickpeek.enabled,
-            )
-        })
-    else {
-        reset();
-        return false;
-    };
-    let auto_active = allow_writes
-        && auto_enabled
-        && key != 0
-        && key <= 0xFF
-        && yandere_core::input::key_down(key);
-    if (!auto_active && !(allow_writes && quick_enabled))
-        || yandere_render::menu::is_menu_open()
-        || !super::game_has_input_focus()
-        || !state.snapshot().valid
-    {
-        reset();
-        return false;
-    }
-    let Some(pawn) = (unsafe { Pawn::local() }) else {
-        reset();
-        return false;
-    };
-    if !pawn.alive()
-        || matches!(
-            pawn.move_type(),
-            None | Some(MOVETYPE_NONE | MOVETYPE_NOCLIP | MOVETYPE_OBSERVER | MOVETYPE_LADDER)
-        )
-    {
-        reset();
-        return false;
-    }
-    let Some(origin) = pawn.origin() else {
-        reset();
-        return false;
-    };
-    let velocity = pawn.velocity().unwrap_or(Vec3::default());
-    let shots = read_shots_fired(pawn.address);
-    let view_yaw = cmd
-        .view_angles()
-        .map(|a| a.yaw)
-        .or_else(|| crate::misc::camera::real_view().map(|(_, a)| a.yaw));
-    if auto_active {
-        *QUICK_STATE.lock() = None;
-        auto_peek_tick(
-            cmd,
-            pawn,
-            origin,
-            velocity,
-            shots,
-            view_yaw,
-            mode,
-            confirmed_rage_shot,
-        )
-    } else {
-        *STATE.lock() = None;
-        quick_peek_tick(
-            cmd,
-            pawn,
-            origin,
-            velocity,
-            shots,
-            view_yaw,
-            confirmed_rage_shot,
-        )
+    match motion {
+        Some((forward, side)) => {
+            let written = write_return_axes(cmd, pawn, Some((forward, side)));
+            yandere_core::state::set_quickpeek_activity(true);
+            written
+        }
+        None => {
+            // Arrived (or unreachable). Auto stop actively brakes this tick;
+            // otherwise release input and let friction carry the remainder.
+            let written = auto_stop && write_return_axes(cmd, pawn, None);
+            *slot = None;
+            yandere_core::state::set_quickpeek_activity(false);
+            written
+        }
     }
 }
 
@@ -438,16 +388,12 @@ fn draw_marker(
     }
 }
 
-/// Draws the ground circle at the saved Auto Peek anchor (menu accent style)
-/// and at the Quick Peek anchor with its configured peek/retrack colors.
+/// Draws the ground circle at the saved anchor with the configured peek/retrack
+/// colors (retreat color while actively returning, like neverlose's alpha bump).
 pub fn draw(dl: &mut DrawList, state: &GameState) {
     let snapshot = state.snapshot();
     if !snapshot.valid {
         return;
-    }
-    let auto_entry = STATE.try_lock().and_then(|s| *s);
-    if let Some(entry) = auto_entry {
-        draw_marker(dl, &snapshot, &entry, ACCENT_RGBA);
     }
     let quick = state.try_settings().map(|s| {
         (
@@ -457,8 +403,8 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
         )
     });
     if let Some((true, color, retrack_color)) = quick {
-        let quick_entry = QUICK_STATE.try_lock().and_then(|s| *s);
-        if let Some(entry) = quick_entry {
+        let entry = STATE.try_lock().and_then(|s| *s);
+        if let Some(entry) = entry {
             let color = if entry.returning {
                 retrack_color
             } else {
@@ -513,62 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn quick_peek_anchor_follows_while_near_and_retracks_only_after_shot() {
+    fn anchor_follows_while_near_and_freezes_after_peeking_out() {
         let mut anchor = Vec3::new(100.0, 0.0, 0.0);
-        let mut returning = false;
         let mut moved_away = false;
         // Standing still: anchor follows the player.
-        update_quick_anchor(
+        update_anchor(
             &mut anchor,
-            &mut returning,
             &mut moved_away,
             Vec3::new(108.0, 0.0, 0.0),
             Vec3::new(108.0, 0.0, 0.0),
             0.0,
-            false,
         );
         assert_eq!(anchor, Vec3::new(108.0, 0.0, 0.0));
-        assert!(!returning);
         assert!(!moved_away);
         // Moving peeks in 4u steps: although every step is below MOVED_AWAY_DIST,
         // the anchor must stay fixed at the peek start instead of chasing the player.
         for step in 1..=4 {
             let origin = Vec3::new(108.0 + step as f32 * 4.0, 0.0, 0.0);
-            update_quick_anchor(
-                &mut anchor,
-                &mut returning,
-                &mut moved_away,
-                origin,
-                origin,
-                250.0,
-                false,
-            );
+            update_anchor(&mut anchor, &mut moved_away, origin, origin, 250.0);
         }
         assert_eq!(anchor, Vec3::new(108.0, 0.0, 0.0));
         assert!(moved_away);
-        assert!(!returning);
-        // A confirmed shot starts retracking and freezes the anchor.
-        update_quick_anchor(
-            &mut anchor,
-            &mut returning,
-            &mut moved_away,
-            Vec3::new(124.0, 0.0, 0.0),
-            Vec3::new(124.0, 0.0, 0.0),
-            0.0,
-            true,
-        );
-        assert!(returning);
-        update_quick_anchor(
-            &mut anchor,
-            &mut returning,
-            &mut moved_away,
-            Vec3::new(109.0, 0.0, 0.0),
-            Vec3::new(109.0, 0.0, 0.0),
-            0.0,
-            false,
-        );
-        assert_eq!(anchor, Vec3::new(108.0, 0.0, 0.0));
-        assert!(returning);
     }
 
     #[test]
@@ -586,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_auto_and_quick_peek_state() {
+    fn disabling_clears_anchor_state_and_bind_latch() {
         let entry = PeekState {
             pawn: 1,
             anchor: Vec3::new(10.0, 20.0, 30.0),
@@ -596,9 +507,10 @@ mod tests {
             started_at: Instant::now(),
         };
         *STATE.lock() = Some(entry);
-        *QUICK_STATE.lock() = Some(entry);
-        reset();
+        BIND_LATCH.lock().active(0x05, 2);
+        disable();
         assert!(STATE.lock().is_none());
-        assert!(QUICK_STATE.lock().is_none());
+        // The toggle latch must forget its state on a full reset.
+        assert!(!BIND_LATCH.lock().active(0, 2));
     }
 }

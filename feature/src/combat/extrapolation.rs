@@ -56,11 +56,22 @@ fn checked(hit: TraceResult) -> Option<TraceResult> {
 /// Does not assume future input or authoritative engine prediction. Missing hull
 /// queries abort the entire forecast, including stationary actors at a ledge.
 pub(super) fn predict(
+    motion: Motion,
+    ticks: usize,
+    physics: Physics,
+    sweep: impl FnMut(Vec3, Vec3, Vec3, Vec3) -> Option<TraceResult>,
+) -> Option<Vec3> {
+    predict_motion(motion, ticks, physics, sweep).map(|out| out.origin)
+}
+
+/// Same integrator, but also returns the final velocity and grounded flag so
+/// callers can gate ground-sensitive logic on the forecast state.
+pub(super) fn predict_motion(
     mut motion: Motion,
     ticks: usize,
     physics: Physics,
     mut sweep: impl FnMut(Vec3, Vec3, Vec3, Vec3) -> Option<TraceResult>,
-) -> Option<Vec3> {
+) -> Option<Motion> {
     if !finite(motion.origin)
         || !finite(motion.velocity)
         || !finite(motion.mins)
@@ -209,7 +220,7 @@ pub(super) fn predict(
             return None;
         }
     }
-    Some(motion.origin)
+    Some(motion)
 }
 
 #[cfg(test)]

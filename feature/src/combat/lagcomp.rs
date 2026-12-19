@@ -3,16 +3,16 @@
 // No server backtrack/prediction is implied by recording local observations.
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use yandere_core::math::{QAngle, Vec3};
-use yandere_core::state::PlayerSnapshot;
+use yandere_core::state::{GameState, PlayerSnapshot};
 
 /// Maximum retained command-observation window; not negotiated server unlag.
 pub const MAX_LAG_TICKS: u32 = 16;
 const MAX_RECORDS_PER_PLAYER: usize = 20;
 const MAX_TRACKED_PLAYERS: usize = 64;
 const TELEPORT_DIST_SQ: f32 = 64.0 * 64.0;
-#[cfg(test)]
 const CLIENT_TICK_INTERVAL: f32 = 1.0 / 64.0;
 const MIN_TICK_INTERVAL: f32 = 1.0 / 256.0;
 const MAX_TICK_INTERVAL: f32 = 1.0 / 16.0;
@@ -75,15 +75,117 @@ fn finite(value: Vec3) -> bool {
 /// Ping adaptation lives inside lag compensation as an autonomous part: the
 /// live local ping always extends the horizon, without a separate toggle.
 pub fn extrapolation_ticks(base: i32, ping_ms: u32) -> usize {
-    const TICKS_PER_SECOND: u64 = 64;
-    const RTT_MILLISECONDS_PER_SECOND: u64 = 2000;
-    let ping_ticks = (u64::from(ping_ms) * TICKS_PER_SECOND)
-        .div_ceil(RTT_MILLISECONDS_PER_SECOND)
-        .min(super::math::MAX_EXTRAPOLATION_TICKS as u64) as i32;
-    base.max(ping_ticks).clamp(
+    base.max(ping_ticks(ping_ms) as i32).clamp(
         super::math::MIN_EXTRAPOLATION_TICKS,
         super::math::MAX_EXTRAPOLATION_TICKS,
     ) as usize
+}
+
+/// One-way network delay of the live scoreboard RTT in ticks (64 tick server),
+/// capped at the retained observation window. Zero ping maps to zero ticks so
+/// consumers fall back to the unmodified networked state.
+pub fn ping_ticks(ping_ms: u32) -> usize {
+    const TICKS_PER_SECOND: u64 = 64;
+    const RTT_MILLISECONDS_PER_SECOND: u64 = 2000;
+    (u64::from(ping_ms) * TICKS_PER_SECOND)
+        .div_ceil(RTT_MILLISECONDS_PER_SECOND)
+        .min(MAX_LAG_TICKS as u64) as usize
+}
+
+/// Local-player state the server will have when the command built right now is
+/// executed: the live networked pawn integrated forward by the one-way delay.
+/// Purely kinematic (current velocity + gravity, hull sweeps); queued input
+/// such as a pending jump is not simulated.
+#[derive(Clone, Copy, Debug)]
+pub struct SelfForecast {
+    pub origin: Vec3,
+    pub velocity: Vec3,
+    pub grounded: bool,
+    pub ticks: usize,
+}
+
+static SELF_FC_HITS: AtomicU64 = AtomicU64::new(0);
+static SELF_FC_REQS: AtomicU64 = AtomicU64::new(0);
+static SELF_FC_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Shared sv_gravity / sv_stepsize resolution for both forecasters.
+fn simulation_environment() -> (f32, f32) {
+    let gravity = crate::cvar::read_command_number("sv_gravity")
+        .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))
+        .map_or(800.0, |v| v as f32);
+    let step_size = crate::cvar::read_command_number("sv_stepsize")
+        .filter(|v| v.is_finite() && (0.0..=36.0).contains(v))
+        .map_or(18.0, |v| v as f32);
+    (gravity, step_size)
+}
+
+/// Movement ping compensation: movement features gate ground/edge decisions on
+/// the networked pawn state, which trails the server by the one-way delay. This
+/// returns the state the server will actually apply to the current command, or
+/// `None` when the ping is negligible or the state cannot be integrated.
+pub fn self_forecast(state: &GameState) -> Option<SelfForecast> {
+    SELF_FC_REQS.fetch_add(1, Ordering::Relaxed);
+    let snapshot = state.snapshot();
+    if !snapshot.valid || !snapshot.local_alive {
+        return None;
+    }
+    let ticks = ping_ticks(snapshot.local_ping);
+    if ticks == 0 {
+        return None;
+    }
+    drop(snapshot);
+    let pawn = unsafe { yandere_core::pawn::Pawn::local() }?;
+    if !pawn.alive() || matches!(pawn.move_type(), None | Some(0 | 7 | 8 | 9)) {
+        return None;
+    }
+    let origin = pawn.origin()?;
+    let velocity = pawn.velocity()?;
+    let grounded = pawn.flags()? & yandere_core::usercmd::FL_ONGROUND != 0;
+    if !finite(origin) || !finite(velocity) {
+        return None;
+    }
+    // m_vecMins/m_vecMaxs are origin-relative OBB bounds, exactly the hull the
+    // forecaster sweeps.
+    let (mins, maxs) = pawn.collision_bounds()?;
+    let (gravity, step_size) = simulation_environment();
+    let out = super::extrapolation::predict_motion(
+        super::extrapolation::Motion {
+            origin,
+            velocity,
+            mins,
+            maxs,
+            grounded,
+        },
+        ticks,
+        super::extrapolation::Physics {
+            interval: CLIENT_TICK_INTERVAL,
+            gravity,
+            acceleration: Vec3::default(),
+            yaw_rate: 0.0,
+            step_size,
+        },
+        |from, delta, mins, maxs| {
+            yandere_core::trace::hull_trace_checked(
+                from,
+                delta,
+                mins,
+                maxs,
+                pawn.address,
+                yandere_core::trace::MASK_SOLID,
+            )
+        },
+    )?;
+    if !finite(out.origin) || !finite(out.velocity) {
+        return None;
+    }
+    SELF_FC_HITS.fetch_add(1, Ordering::Relaxed);
+    SELF_FC_TICKS.store(ticks as u64, Ordering::Relaxed);
+    Some(SelfForecast {
+        origin: out.origin,
+        velocity: out.velocity,
+        grounded: out.grounded,
+        ticks,
+    })
 }
 
 impl LagComp {
@@ -305,12 +407,7 @@ impl LagComp {
         ) {
             return None;
         }
-        let gravity = crate::cvar::read_command_number("sv_gravity")
-            .filter(|v| v.is_finite() && (0.0..=4000.0).contains(v))
-            .map_or(800.0, |v| v as f32);
-        let step_size = crate::cvar::read_command_number("sv_stepsize")
-            .filter(|v| v.is_finite() && (0.0..=36.0).contains(v))
-            .map_or(18.0, |v| v as f32);
+        let (gravity, step_size) = simulation_environment();
         super::extrapolation::predict(
             super::extrapolation::Motion {
                 origin: player.origin,
@@ -392,6 +489,13 @@ impl LagComp {
                     let rate = dyaw / dt;
                     if rate.is_finite() {
                         yaw_rate = rate.clamp(-4.5, 4.5);
+                        // Rotation already supplies lateral acceleration in the
+                        // integrator. Adding the full velocity derivative as
+                        // well doubles curvature and invents speed on circles.
+                        let speed_acceleration = ((cur_spd - prev_spd) / dt)
+                            .clamp(-MAX_OBSERVED_ACCELERATION, MAX_OBSERVED_ACCELERATION);
+                        acceleration = Vec3::new(latest.velocity.x, latest.velocity.y, 0.0)
+                            .scale(speed_acceleration / cur_spd);
                     }
                 }
             }
@@ -590,7 +694,12 @@ pub fn diagnostics() -> String {
     let self_records = lc.self_records.len();
     let last = lc.self_records.back().copied();
     drop(lc);
-    format!("history tracks={tracks} fresh_records={valid} self_records={self_records} self_last={last:?} rewind=unavailable")
+    format!(
+        "history tracks={tracks} fresh_records={valid} self_records={self_records} self_last={last:?} rewind=unavailable selffc={}/{} ticks={}",
+        SELF_FC_HITS.swap(0, Ordering::Relaxed),
+        SELF_FC_REQS.swap(0, Ordering::Relaxed),
+        SELF_FC_TICKS.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]
@@ -610,6 +719,18 @@ mod tests {
         assert_eq!(extrapolation_ticks(5, 100), 5);
         assert_eq!(extrapolation_ticks(1, 0), 1);
         assert_eq!(extrapolation_ticks(0, 200), 7);
+    }
+
+    #[test]
+    fn self_ping_ticks_round_trip_and_zero_ping_means_no_compensation() {
+        assert_eq!(ping_ticks(0), 0);
+        // 40 ms RTT -> one-way 20 ms -> ceil(1.28) = 2 ticks.
+        assert_eq!(ping_ticks(40), 2);
+        assert_eq!(ping_ticks(100), 4);
+        assert_eq!(ping_ticks(200), 7);
+        // Beyond the retained window it clamps instead of extrapolating further.
+        assert_eq!(ping_ticks(1000), 16);
+        assert_eq!(ping_ticks(u32::MAX), 16);
     }
 
     #[test]
@@ -726,6 +847,31 @@ mod tests {
         player.flags = 0;
         lc.record_at(&player, 104, at + Duration::from_millis(4));
         assert_eq!(lc.forecast_context(&player).unwrap().1, Vec3::default());
+    }
+
+    #[test]
+    fn constant_speed_turn_does_not_add_lateral_acceleration_twice() {
+        let mut lc = LagComp::new();
+        let at = Instant::now() - Duration::from_millis(20);
+        let mut player = mock_player(1, 0x1000, 0.0);
+        player.flags = 0;
+        for i in 0..4 {
+            let angle = i as f32 * 0.02;
+            player.simulation_tick = 100 + i;
+            player.simulation_time = (100 + i) as f32 * CLIENT_TICK_INTERVAL;
+            player.velocity = Vec3::new(angle.cos() * 100.0, angle.sin() * 100.0, -50.0);
+            lc.record_at(
+                &player,
+                (100 + i) as u32,
+                at + Duration::from_millis(i as u64),
+            );
+        }
+        let (_, acceleration, rate) = lc.forecast_context(&player).unwrap();
+        assert!(
+            acceleration.length() < 0.01,
+            "acceleration={acceleration:?}"
+        );
+        assert!((rate - 0.02 / CLIENT_TICK_INTERVAL).abs() < 0.001);
     }
 
     fn mock_player(index: usize, address: usize, x: f32) -> PlayerSnapshot {

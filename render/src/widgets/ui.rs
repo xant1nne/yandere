@@ -437,6 +437,11 @@ impl Ui {
         self.active_text = None;
     }
 
+    pub(crate) fn reset_scroll(&mut self) {
+        self.scroll.clear();
+        self.scroll_max.clear();
+    }
+
     #[inline]
     pub fn set_cursor(&mut self, x: f32, y: f32) {
         self.cursor = Vec2::new(x, y);
@@ -2184,17 +2189,8 @@ impl Ui {
             self.popup_owners.insert(self.last_id.clone());
         }
         let is_nested = self.in_popup;
-        if !id.starts_with("##bind") {
-            for offset in [0.0, 5.0, 10.0] {
-                dl.rect(
-                    anchor.0 + anchor.2 - 49.0 + offset,
-                    anchor.1 + 11.0,
-                    2.0,
-                    2.0,
-                    s.text_dim,
-                );
-            }
-        }
+        // Bind panels open with RMB on the whole function row; no three-dot
+        // affordance is rendered anymore.
         let own_open =
             self.open_popup.as_deref() == Some(id) || self.open_sub_popup.as_deref() == Some(id);
         let can_open = !self.overlay_blocking() || is_nested || own_open;

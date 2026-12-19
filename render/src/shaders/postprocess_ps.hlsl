@@ -35,7 +35,7 @@ float hud_protection_mask(float2 uv) {
 float4 main(PS_IN i) : SV_Target {
     float3 col = gScene.Sample(gSampler, i.uv).rgb;
 
-    // 0. Deterministic 9-tap blur: bounded exposure, no temporal jitter/grain.
+    // Bounded 17-tap shutter integration, stable weights and protected HUD.
     if (p4.w > 0.5f) {
         float2 centered = i.uv - 0.5f;
         float dist = length(centered);
@@ -43,17 +43,17 @@ float4 main(PS_IN i) : SV_Target {
         float hud_mask = hud_protection_mask(i.uv);
         float2 direction = (p4.xy * lerp(0.35f, 1.0f, edge_mask) + centered * (p4.z * edge_mask)) * hud_mask;
         if (dot(direction, direction) > 1e-8f) {
-            const float weights[4] = { 0.18f, 0.12f, 0.07f, 0.03f };
-            float3 sum = col * 0.20f;
-            [unroll] for (int tap = 0; tap < 4; ++tap) {
-                float t = ((float)tap + 1.0f) * 0.25f;
-                float w = weights[tap];
-                float2 offset = direction * t;
-                float3 s_pos = gScene.Sample(gSampler, saturate(i.uv + offset)).rgb;
-                float3 s_neg = gScene.Sample(gSampler, saturate(i.uv - offset)).rgb;
-                sum += (s_pos + s_neg) * w;
+            float3 sum = 0.0f;
+            float total = 0.0f;
+            float center_luma = luma709(col);
+            [unroll] for (int tap = -8; tap <= 8; ++tap) {
+                float t = (float)tap / 8.0f;
+                float3 sample_color = gScene.Sample(gSampler, saturate(i.uv + direction * t)).rgb;
+                float weight = exp(-2.0f * t * t) / (1.0f + 3.0f * abs(luma709(sample_color) - center_luma));
+                sum += sample_color * weight;
+                total += weight;
             }
-            col = sum;
+            col = sum / max(total, 0.001f);
         }
     }
 

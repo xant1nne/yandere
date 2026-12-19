@@ -470,6 +470,10 @@ pub fn on_frame(state: &GameState) {
         return;
     }
     sync_shader_epoch();
+    let native_wanted = state.try_settings().is_some_and(|settings| {
+        let cfg = &settings.visual.tracers;
+        settings.misc.allow_writes && (cfg.bullet_tracers || cfg.bullet_impacts || cfg.hit_effect)
+    });
     let (wanted, mode, color, wind, wet, density, speed, particle_density, particle_speed) = {
         let Some(settings) = state.try_settings() else {
             return;
@@ -539,12 +543,14 @@ pub fn on_frame(state: &GameState) {
     let clock = CLOCK_START.get_or_init(Instant::now);
     RAIN_TIME_BITS.store(clock.elapsed().as_secs_f32().to_bits(), Ordering::Relaxed);
     let shader_wanted = wet_wanted || wind_wanted;
-    if (wanted && !installed()) || (shader_wanted && SHADER_HOOKS.lock().is_empty()) {
+    if ((wanted || native_wanted) && !installed())
+        || (shader_wanted && SHADER_HOOKS.lock().is_empty())
+    {
         let now = Instant::now();
         let mut last = LAST_INSTALL.lock();
         if last.is_none_or(|previous| now.duration_since(previous) >= INSTALL_RETRY) {
             *last = Some(now);
-            if wanted && !installed() {
+            if (wanted || native_wanted) && !installed() {
                 install();
             }
             if shader_wanted {
@@ -578,7 +584,8 @@ pub fn on_frame(state: &GameState) {
     };
     let mut guard = state_lock().lock();
 
-    if manager != guard.last_manager || current_map != guard.last_map {
+    let epoch_changed = manager != guard.last_manager || current_map != guard.last_map;
+    if epoch_changed {
         SHADER_MAPS.lock().clear();
         guard.effect = INVALID_EFFECT;
         guard.active_mode = None;
@@ -589,6 +596,16 @@ pub fn on_frame(state: &GameState) {
         guard.retry_count = 0;
         ACTIVE_EFFECT_ID.store(INVALID_EFFECT, Ordering::Relaxed);
     }
+
+    // Release the weather lock: beam precaching uses the same state lock.
+    drop(guard);
+    crate::misc::bullet_tracers::native_frame(
+        state,
+        manager,
+        valid && in_map && live_pawn.is_some() && local_address != 0,
+        epoch_changed,
+    );
+    let mut guard = state_lock().lock();
 
     if !wanted || !valid || !in_map || live_pawn.is_none() || local_address == 0 || manager == 0 {
         if in_map && live_pawn.is_some() {
@@ -716,6 +733,7 @@ pub fn request_shutdown() {
 /// Client-thread only: destroy native effects and restore observed shader values.
 pub fn shutdown() {
     request_shutdown();
+    crate::misc::bullet_tracers::native_shutdown();
     sync_shader_epoch();
     restore_shader_state();
     if let Some(api) = API.get().and_then(Option::as_ref) {
@@ -756,7 +774,7 @@ pub(crate) fn manager_token() -> usize {
 pub(crate) fn lightning_beam(from: Vec3, to: Vec3, color: Vec3, width: f32) -> Option<u32> {
     let api = API.get().and_then(Option::as_ref)?;
     let manager = manager_token();
-    if manager == 0 || !is_active() {
+    if manager == 0 || STOPPING.load(Ordering::Acquire) || !yandere_core::mutation::is_allowed() {
         return None;
     }
     let key = "particles/embedded/tracer.vpcf";

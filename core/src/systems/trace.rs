@@ -5,6 +5,7 @@
 use crate::math::Vec3;
 use crate::pattern::Pattern;
 use crate::{memory, modules};
+use parking_lot::Mutex;
 use std::sync::OnceLock;
 use yandere_config::offsets::{ENTITY_IDENTITY, IDENTITY_FLAGS, IDENTITY_HANDLE};
 use yandere_config::signatures::{
@@ -771,17 +772,20 @@ impl Default for TraceResult {
 
 /// Резолвит пять trace-функций один раз; `None`-поля означают, что подпись не
 /// нашлась и трассировка недоступна (edgejump/jumpbug тогда просто не работают).
-static FNS: OnceLock<TraceFns> = OnceLock::new();
+static FNS: Mutex<Option<TraceFns>> = Mutex::new(None);
 fn functions() -> TraceFns {
-    FNS.get().copied().unwrap_or_default()
+    if let Some(fns) = *FNS.lock() {
+        return fns;
+    }
+    bind_world_trace()
 }
 pub fn initialize_world_trace() -> bool {
     bind_world_trace();
     available()
 }
 fn bind_world_trace() -> TraceFns {
-    if let Some(fns) = FNS.get() {
-        return *fns;
+    if let Some(fns) = *FNS.lock() {
+        return fns;
     }
     // Missing modules during startup are transient, not a permanent failed binding.
     let Some(base) = modules::module_base("client.dll") else {
@@ -790,32 +794,39 @@ fn bind_world_trace() -> TraceFns {
     let Some(size) = modules::module_size("client.dll") else {
         return TraceFns::default();
     };
-    *FNS.get_or_init(|| {
-        let resolve = |text: &str| -> usize {
-            Pattern::parse(text)
-                .and_then(|pattern| pattern.scan(base, size))
-                .unwrap_or(0)
-        };
-        let fns = TraceFns {
-            destroy: trace_destructor(),
-            init_data: unsafe {
-                std::mem::transmute::<usize, Option<FnInitData>>(resolve(SIG_TRACE_INIT_DATA))
-            },
-            init_info: unsafe {
-                std::mem::transmute::<usize, Option<FnInitInfo>>(resolve(SIG_TRACE_INIT_INFO))
-            },
-            init_filter: unsafe {
-                std::mem::transmute::<usize, Option<FnInitFilter>>(resolve(SIG_TRACE_INIT_FILTER))
-            },
-            create: unsafe {
-                std::mem::transmute::<usize, Option<FnCreate>>(resolve(SIG_TRACE_CREATE))
-            },
-            get_info: unsafe {
-                std::mem::transmute::<usize, Option<FnGetInfo>>(resolve(SIG_TRACE_GET_INFO))
-            },
-        };
-        fns
-    })
+    let resolve = |text: &str| -> usize {
+        Pattern::parse(text)
+            .and_then(|pattern| pattern.scan(base, size))
+            .unwrap_or(0)
+    };
+    let fns = TraceFns {
+        destroy: trace_destructor(),
+        init_data: unsafe {
+            std::mem::transmute::<usize, Option<FnInitData>>(resolve(SIG_TRACE_INIT_DATA))
+        },
+        init_info: unsafe {
+            std::mem::transmute::<usize, Option<FnInitInfo>>(resolve(SIG_TRACE_INIT_INFO))
+        },
+        init_filter: unsafe {
+            std::mem::transmute::<usize, Option<FnInitFilter>>(resolve(SIG_TRACE_INIT_FILTER))
+        },
+        create: unsafe {
+            std::mem::transmute::<usize, Option<FnCreate>>(resolve(SIG_TRACE_CREATE))
+        },
+        get_info: unsafe {
+            std::mem::transmute::<usize, Option<FnGetInfo>>(resolve(SIG_TRACE_GET_INFO))
+        },
+    };
+    if fns.destroy.is_some()
+        && fns.init_data.is_some()
+        && fns.init_info.is_some()
+        && fns.init_filter.is_some()
+        && fns.create.is_some()
+        && fns.get_info.is_some()
+    {
+        *FNS.lock() = Some(fns);
+    }
+    fns
 }
 
 /// Порт `world_trace::get()`: все пять функций обязательны.

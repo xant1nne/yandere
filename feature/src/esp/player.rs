@@ -240,8 +240,12 @@ fn draw_local_cosmetics(dl: &mut DrawList, state: &GameState) {
     let (head_pos, spine_pos) = unsafe {
         if let Some(bones) = BoneArray::from_pawn(local_addr) {
             let pos = bones.read_positions::<8>();
-            let head = pos[6].unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 64.0));
-            let spine = pos[4].unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 46.0));
+            let head = pos[yandere_core::bone::ids::HEAD]
+                .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+                .unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 64.0));
+            let spine = pos[yandere_core::bone::ids::SPINE_2]
+                .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+                .unwrap_or(Vec3::new(origin.x, origin.y, origin.z + 46.0));
             (head, spine)
         } else {
             (

@@ -89,6 +89,7 @@ type FnSetDynamicAttr = unsafe extern "system" fn(usize, usize, *const core::ffi
 type FnEquipItemInLoadout = unsafe extern "system" fn(usize, i32, i32, u64) -> bool;
 type FnGetItemInLoadout = unsafe extern "system" fn(usize, i32, i32) -> usize;
 
+#[derive(Clone, Copy)]
 struct Backend {
     inv_manager_get: usize,
     create_base_type_cache: usize,
@@ -121,7 +122,9 @@ struct InventoryState {
     last_gloves_id: u64,
 }
 
-static BACKEND: OnceLock<Option<Backend>> = OnceLock::new();
+// A failed pattern scan is recoverable after client.dll finishes loading.
+// Do not cache the first None forever.
+static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 static STATE: OnceLock<Mutex<InventoryState>> = OnceLock::new();
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
@@ -164,27 +167,72 @@ pub fn initialize() -> bool {
         status::update(status::BUILD_MISMATCH, 0, 0, 0);
         return false;
     }
-    let ok = BACKEND
-        .get_or_init(|| {
-            let scan = |sig| pattern::scan_module("client.dll", sig);
-            Some(Backend {
-                inv_manager_get: scan(SIG_INV_MANAGER_GET)?,
-                create_base_type_cache: scan(SIG_CREATE_BASE_TYPE_CACHE)?,
-                create_econ_item: scan(SIG_CREATE_ECON_ITEM)?,
-                find_so_cache: scan(SIG_FIND_SO_CACHE)?,
-                get_client_system: scan(SIG_GET_CLIENT_SYSTEM)?,
-                get_item_schema: scan(SIG_GET_ITEM_SCHEMA)?,
-                get_attr_def: scan(SIG_GET_ATTR_DEF_INTERFACE)?,
-                set_dynamic_attr: scan(SIG_SET_DYNAMIC_ATTR_VALUE)?,
-                equip_in_loadout: scan(SIG_EQUIP_ITEM_IN_LOADOUT)?,
-                get_item_in_loadout: scan(SIG_GET_ITEM_IN_LOADOUT)?,
-                set_model: scan(SIG_SET_MODEL),
-                set_mesh: scan(SIG_SET_MESH_GROUP),
-                update_subclass: scan(SIG_UPDATE_SUBCLASS),
-                regenerate: scan(SIG_REGENERATE_SKIN),
-            })
-        })
-        .is_some();
+    let mut backend = BACKEND.lock();
+    if backend.is_none() {
+        let scan = |sig| pattern::scan_module("client.dll", sig);
+        *backend = Some(Backend {
+            inv_manager_get: match scan(SIG_INV_MANAGER_GET) {
+                Some(v) => v,
+                None => 0,
+            },
+            create_base_type_cache: match scan(SIG_CREATE_BASE_TYPE_CACHE) {
+                Some(v) => v,
+                None => 0,
+            },
+            create_econ_item: match scan(SIG_CREATE_ECON_ITEM) {
+                Some(v) => v,
+                None => 0,
+            },
+            find_so_cache: match scan(SIG_FIND_SO_CACHE) {
+                Some(v) => v,
+                None => 0,
+            },
+            get_client_system: match scan(SIG_GET_CLIENT_SYSTEM) {
+                Some(v) => v,
+                None => 0,
+            },
+            get_item_schema: match scan(SIG_GET_ITEM_SCHEMA) {
+                Some(v) => v,
+                None => 0,
+            },
+            get_attr_def: match scan(SIG_GET_ATTR_DEF_INTERFACE) {
+                Some(v) => v,
+                None => 0,
+            },
+            set_dynamic_attr: match scan(SIG_SET_DYNAMIC_ATTR_VALUE) {
+                Some(v) => v,
+                None => 0,
+            },
+            equip_in_loadout: match scan(SIG_EQUIP_ITEM_IN_LOADOUT) {
+                Some(v) => v,
+                None => 0,
+            },
+            get_item_in_loadout: match scan(SIG_GET_ITEM_IN_LOADOUT) {
+                Some(v) => v,
+                None => 0,
+            },
+            set_model: scan(SIG_SET_MODEL),
+            set_mesh: scan(SIG_SET_MESH_GROUP),
+            update_subclass: scan(SIG_UPDATE_SUBCLASS),
+            regenerate: scan(SIG_REGENERATE_SKIN),
+        });
+        if backend.as_ref().is_some_and(|b| {
+            b.inv_manager_get == 0
+                || b.create_base_type_cache == 0
+                || b.create_econ_item == 0
+                || b.find_so_cache == 0
+                || b.get_client_system == 0
+                || b.get_item_schema == 0
+                || b.get_attr_def == 0
+                || b.set_dynamic_attr == 0
+                || b.equip_in_loadout == 0
+                || b.get_item_in_loadout == 0
+        }) {
+            *backend = None;
+        }
+    }
+    let ok = backend.is_some();
+    drop(backend);
     if !ok {
         status::update(status::BACKEND_MISSING, 0, 0, 0);
     }
@@ -193,7 +241,7 @@ pub fn initialize() -> bool {
 
 pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
-    if BACKEND.get().and_then(Option::as_ref).is_none() || inv_state().lock().added.is_empty() {
+    if BACKEND.lock().is_none() || inv_state().lock().added.is_empty() {
         SHUTDOWN_COMPLETE.store(true, Ordering::Release);
     }
 }
@@ -203,7 +251,7 @@ pub fn shutdown_complete() -> bool {
 }
 
 pub fn take_profile() -> String {
-    let ready = BACKEND.get().is_some_and(Option::is_some);
+    let ready = BACKEND.lock().is_some();
     let live = inv_state().try_lock().map_or(0, |s| s.added.len());
     let slot = LAST_EQUIP_SLOT.load(Ordering::Relaxed);
     format!(
@@ -753,10 +801,10 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
         return;
     }
     if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-        if let Some(backend) = BACKEND.get().and_then(Option::as_ref) {
+        if let Some(backend) = BACKEND.lock().as_ref().copied() {
             let mut st = inv_state().lock();
-            if let Some((_, inventory)) = unsafe { local_inventory(backend) } {
-                unsafe { remove_all_added(backend, inventory, &mut st) };
+            if let Some((_, inventory)) = unsafe { local_inventory(&backend) } {
+                unsafe { remove_all_added(&backend, inventory, &mut st) };
             } else {
                 st.added.clear();
             }
@@ -766,7 +814,12 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
         return;
     }
 
-    let Some(backend) = BACKEND.get().and_then(Option::as_ref) else {
+    if BACKEND.lock().is_none() {
+        // client.dll and its schema may become ready after the first frame.
+        // Retry here instead of leaving the changer dead until process restart.
+        let _ = initialize();
+    }
+    let Some(backend) = BACKEND.lock().as_ref().copied() else {
         status::update(status::BACKEND_MISSING, 0, 0, 0);
         return;
     };
@@ -784,7 +837,7 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
     let Some(guard) = mutation::acquire() else {
         return;
     };
-    let Some((manager, inventory)) = (unsafe { local_inventory(backend) }) else {
+    let Some((manager, inventory)) = (unsafe { local_inventory(&backend) }) else {
         status::update(status::BACKEND_MISSING, 0, 0, 0);
         return;
     };
@@ -792,7 +845,7 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
 
     if !skins_cfg.enabled {
         if !st.added.is_empty() {
-            unsafe { remove_all_added(backend, inventory, &mut st) };
+            unsafe { remove_all_added(&backend, inventory, &mut st) };
             st.fingerprint = 0;
         }
         LAST_STAGE.store(STAGE_DISABLED, Ordering::Relaxed);
@@ -804,8 +857,8 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
     if fp != st.fingerprint {
         status::update(status::APPLYING, skins_cfg.applied.len(), st.added.len(), 0);
         unsafe {
-            remove_all_added(backend, inventory, &mut st);
-            let Some((owner, type_cache)) = resolve_type_cache(backend, inventory) else {
+            remove_all_added(&backend, inventory, &mut st);
+            let Some((owner, type_cache)) = resolve_type_cache(&backend, inventory) else {
                 LAST_STAGE.store(STAGE_NO_TYPE_CACHE, Ordering::Relaxed);
                 status::update(status::BACKEND_MISSING, 0, 0, 0);
                 return;
@@ -842,7 +895,7 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
 
             for skin in &desired {
                 if let Some(added) = add_and_equip(
-                    backend,
+                    &backend,
                     manager,
                     inventory,
                     owner,
@@ -871,7 +924,7 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
         );
         if let Some(owner) = unsafe { memory::read::<SoId>(inventory + INV_OWNER_OFFSET) } {
             unsafe {
-                sync_live_entities(backend, inventory, owner.id as u32, &mut st, &guard);
+                sync_live_entities(&backend, inventory, owner.id as u32, &mut st, &guard);
             }
         }
     } else {

@@ -84,7 +84,6 @@ fn requires_non_bhop_command(settings: &yandere_config::Settings) -> bool {
                 || misc.movement.pixel_surf
                 || misc.movement.fast_ladder
                 || misc.movement.edgestop
-                || misc.movement.auto_peek
                 || settings.combat.quickpeek.enabled
                 || misc.movement.slow_walk
                 || settings.combat.ragebot.enabled
@@ -281,6 +280,7 @@ pub fn on_create_move_with_movement(
     let exclusive_movement = crate::movement::on_create_move_with_tick(cmd, state, before);
     if exclusive_movement {
         quantized_strafe.cancel();
+        crate::movement::autopeek::reset();
     }
     PROFILE_MOVE_US.fetch_add(move_started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
@@ -300,7 +300,7 @@ pub fn on_create_move_with_movement(
         PROFILE_LEGIT_US.fetch_add(elapsed, Ordering::Relaxed);
         PROFILE_LEGIT_MAX.fetch_max(elapsed, Ordering::Relaxed);
         PROFILE_LEGIT_CALLS.fetch_add(1, Ordering::Relaxed);
-        if crate::movement::autopeek::on_create_move(cmd, state, false) {
+        if !exclusive_movement && crate::movement::autopeek::on_create_move(cmd, state, false) {
             quantized_strafe.cancel();
         }
         if !exclusive_movement {
@@ -321,7 +321,7 @@ pub fn on_create_move_with_movement(
     if rage_fired {
         quantized_strafe.cancel();
     }
-    if crate::movement::autopeek::on_create_move(cmd, state, rage_fired) {
+    if !exclusive_movement && crate::movement::autopeek::on_create_move(cmd, state, rage_fired) {
         quantized_strafe.cancel();
     }
     if !rage_fired && !exclusive_movement {

@@ -227,6 +227,20 @@ fn render_one(
 fn main() {
     let (atlas, aw, ah) = atlas_rgba();
     let state = GameState::new();
+    let arguments: Vec<String> = std::env::args().collect();
+    if let Some(index) = arguments.iter().position(|argument| argument == "--world") {
+        let output = arguments
+            .get(index + 1)
+            .expect("--world requires an output PNG path");
+        {
+            let mut settings = state.settings_mut();
+            settings.menu.x = 120.0;
+            settings.menu.y = 50.0;
+        }
+        let mut menu = Menu::new();
+        render_one(&mut menu, &state, atlas, aw, ah, 1360, 800, 1, 2, output);
+        return;
+    }
     if std::env::args().any(|argument| argument == "--legit") {
         {
             let mut settings = state.settings_mut();

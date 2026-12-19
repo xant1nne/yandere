@@ -59,6 +59,12 @@ const LAST_SUBTICK_WHEN: f32 = f32::from_bits(1.0f32.to_bits() - 1);
 /// The Command pipeline: finalize must then neither zero the base axes nor synthesize
 /// an analog sync step, or the base write is lost.
 static BASE_MOVEMENT_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn local_grounded() -> bool {
+    unsafe { crate::pawn::Pawn::local() }
+        .and_then(|pawn| pawn.flags())
+        .is_some_and(|flags| flags & FL_ONGROUND != 0)
+}
+
 fn movement_buttons(original: u64, forward: f32, side: f32) -> u64 {
     let mut buttons = original & !MOVEMENT_DIRECTION_MASK;
     if forward > MOVEMENT_EPSILON {
@@ -1430,6 +1436,39 @@ impl UserCmd {
         }
     }
 
+    /// Highest valid non-movement event time already present in the command.
+    /// Movement producers use the next 1/64 slot so a new trajectory never
+    /// overlaps a jump, duck, or another feature's subtick event, while their
+    /// own analog/yaw events remain reusable on command replay.
+    pub fn max_non_movement_subtick_when(self) -> Option<f32> {
+        unsafe {
+            let base = self.base();
+            if base == 0 {
+                return None;
+            }
+            let field = base + BASE_SUBTICK_FIELD;
+            let count = read_command::<i32>(field + REPEATED_COUNT)?;
+            if !(0..=MAX_SUBTICK_STEPS).contains(&count) || count == 0 {
+                return None;
+            }
+            let rep = read_command_ptr(field + REPEATED_REP)?;
+            let mut max_when = None;
+            for index in 0..count as usize {
+                let step = read_command_ptr(rep + REPEATED_ELEMENTS + index * 8)?;
+                let flags = read_command::<u32>(step + PB_HAS_BITS)?;
+                let button = read_command::<u64>(step + SUBTICK_BUTTON)?;
+                if button & !MOVEMENT_DIRECTION_MASK == 0 && flags & !0x58 == 0 {
+                    continue;
+                }
+                let when = read_command::<f32>(step + SUBTICK_WHEN)?;
+                if when.is_finite() && (0.0..=1.0).contains(&when) {
+                    max_when = Some(max_when.map_or(when, |max: f32| max.max(when)));
+                }
+            }
+            max_when
+        }
+    }
+
     /// Raw `base.nHasBits` word (`0` when unreadable). Diagnostic read-back only.
     pub fn base_has_bits(self) -> u32 {
         unsafe { read_command::<u32>(self.base() + BASE_HAS_BITS).unwrap_or(0) }
@@ -2493,7 +2532,7 @@ impl UserCmd {
                 // Fresh commands can have no indexed sample. Publish the same
                 // base aim plus an actual attack edge, not an invalid history index.
                 let backup = CommandStateBackup::capture(self);
-                let result = self.set_base_view_angles(angles)
+                let result = self.write_view_angles_ex(angles, false, local_grounded(), true)
                     && self.press_button(IN_ATTACK)
                     && self.push_subtick_button(IN_ATTACK, 0.0, true);
                 if !result {
@@ -2792,7 +2831,7 @@ impl UserCmd {
                     };
                     Some((entry, pb))
                 };
-                if !self.set_base_view_angles(angles) {
+                if !self.write_view_angles_ex(angles, false, local_grounded(), true) {
                     return false;
                 }
                 if let Some((entry, pb)) = history_angles {
@@ -2846,7 +2885,37 @@ impl UserCmd {
             if entry_bits & HISTORY_BITS_VIEW_ANGLES == 0 {
                 return false;
             }
-            self.set_base_view_angles(pose)
+            let backup = CommandStateBackup::capture(self);
+            let result = (|| -> bool {
+                // Rotate base and subtick movement once, then pose non-shot
+                // history samples. The indexed shot remains byte-for-byte intact.
+                if !self.write_view_angles_ex(pose, false, local_grounded(), true) {
+                    return false;
+                }
+                for other in 0..count as usize {
+                    if other == index as usize {
+                        continue;
+                    }
+                    let Some(other_entry) = read_command_ptr(rep + REPEATED_ELEMENTS + other * 8)
+                    else {
+                        return false;
+                    };
+                    let Some(other_pb) = read_command_ptr(other_entry + HISTORY_VIEW_ANGLES) else {
+                        return false;
+                    };
+                    if !guarded_write(other_pb + PB_ANGLE_VALUE, [pose.pitch, pose.yaw, pose.roll])
+                        || !try_set_bits(other_pb, 7)
+                        || !try_set_bits(other_entry, HISTORY_BITS_VIEW_ANGLES)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })();
+            if !result {
+                backup.restore();
+            }
+            result
         }
     }
 
@@ -5201,6 +5270,12 @@ mod shot_history_tests {
             let pose = QAngle::new(89.0, -160.0, 0.0);
             assert!(cmd.set_onshot_base_angles(shot, pose));
             assert_eq!(cmd.view_angles(), Some(pose));
+            for i in [0, 2] {
+                assert_eq!(
+                    memory::read::<[f32; 3]>(angles[i].as_ptr() as usize + PB_ANGLE_VALUE),
+                    Some([pose.pitch, pose.yaw, pose.roll])
+                );
+            }
             assert_eq!(
                 memory::read::<[f32; 3]>(angles[1].as_ptr() as usize + PB_ANGLE_VALUE),
                 Some([12.0, 34.0, 0.0])

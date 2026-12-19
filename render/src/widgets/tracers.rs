@@ -2,7 +2,10 @@
 use crate::{Color, DrawList};
 use yandere_core::math::{w2s, Vec2, Vec3};
 
-pub const STYLE_NAMES: [&str; 2] = ["Line", "Yandere"];
+pub const STYLE_NAMES: [&str; 5] = ["Beam", "Yandere", "Laser", "Pulse", "Lightning"];
+const BEAM_GLOW_WIDTH: f32 = 5.0;
+const LIGHTNING_SEGMENTS: usize = 18;
+const PULSE_SEGMENTS: usize = 12;
 pub const HEARTS_PER_FRAME: usize = 32;
 const HEARTS_PER_TRACE: usize = 8;
 const HEART_SPACING: f32 = 100.0;
@@ -228,16 +231,54 @@ pub fn draw_trace(
     } else {
         1.5
     };
-    if style == 1 {
-        let mut glow = color;
-        glow[3] /= 5;
-        dl.line(a.x, a.y, b.x, b.y, thickness + 3.0, glow);
-    } else {
-        // Line: a dark outline keeps the tracer readable over bright surfaces
-        // (otherwise a thin light-coloured line vanishes against the sky).
-        dl.line(a.x, a.y, b.x, b.y, thickness + 2.0, [0, 0, 0, color[3]]);
+    let mut glow = color;
+    glow[3] /= 7;
+    if style == 3 || style == 4 {
+        let count = if style == 4 {
+            LIGHTNING_SEGMENTS
+        } else {
+            PULSE_SEGMENTS
+        };
+        let delta = end.sub(start);
+        let horizontal = Vec3::new(-delta.y, delta.x, 0.0).normalized();
+        let perpendicular = if horizontal.length_sqr() > 0.5 {
+            horizontal
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let seed = start.x.to_bits() ^ end.y.to_bits().rotate_left(13);
+        let mut previous = start;
+        for i in 1..=count {
+            let t = i as f32 / count as f32;
+            let next = if style == 4 {
+                let noise = seed.wrapping_add(i as u32 * 7919).rotate_left(7);
+                let offset =
+                    ((noise % 1024) as f32 / 511.5 - 1.0) * (std::f32::consts::PI * t).sin() * 5.0;
+                start.add(delta.scale(t)).add(perpendicular.scale(offset))
+            } else {
+                start.add(delta.scale(t))
+            };
+            if style == 4 || i % 2 == 1 {
+                if let Some((p, q)) =
+                    project_segment(matrix, previous, next, viewport.0, viewport.1)
+                {
+                    dl.line(p.x, p.y, q.x, q.y, thickness + BEAM_GLOW_WIDTH, glow);
+                    dl.line(p.x, p.y, q.x, q.y, thickness, color);
+                }
+            }
+            previous = next;
+        }
+        return;
     }
+    let glow_width = if style == 2 { 1.5 } else { BEAM_GLOW_WIDTH };
+    dl.line(a.x, a.y, b.x, b.y, thickness + glow_width, glow);
+    glow[3] = color[3] / 3;
+    dl.line(a.x, a.y, b.x, b.y, thickness + glow_width * 0.4, glow);
     dl.line(a.x, a.y, b.x, b.y, thickness, color);
+    let core = [255, 248, 240, (u16::from(color[3]) * 3 / 4) as u8];
+    if style != 1 {
+        dl.line(a.x, a.y, b.x, b.y, (thickness * 0.35).max(0.5), core);
+    }
     if style != 1 || *heart_budget == 0 {
         return;
     }
@@ -313,7 +354,15 @@ pub fn draw_impact_styled(
         return;
     }
     if style == 0 {
-        draw_impact(dl, matrix, viewport, point, age);
+        // Match the lifetime control instead of disappearing at the fixed
+        // particle age regardless of the selected impact duration.
+        draw_impact(
+            dl,
+            matrix,
+            viewport,
+            point,
+            age / lifetime * IMPACT_LIFETIME,
+        );
         return;
     }
     let fade = if age > lifetime * 0.7 {
@@ -451,6 +500,14 @@ fn draw_hitmarker_at(
         [color[0], color[1], color[2], (base_a as f32 * fade) as u8]
     };
     let outline = [0, 0, 0, (190.0 * fade) as u8];
+
+    // A brief expanding confirmation ring differentiates headshots and kills
+    // without covering the center of the crosshair during sustained fire.
+    if (headshot || kill) && t < 0.65 {
+        let mut halo = col;
+        halo[3] = (halo[3] as f32 * (1.0 - t / 0.65) * 0.4) as u8;
+        ring(dl, cx, cy, (10.0 + t * 20.0) * boost, 1.0, halo);
+    }
 
     for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
         let x0 = cx + dx * gap;
@@ -754,9 +811,8 @@ pub fn draw_china_hat(
     }
     let radius = radius.clamp(8.0, 32.0);
     let height = radius * 0.48;
-    // `head_0` sits near the skull base/neck in CS2; +6.4u seats the brim cleanly
-    // on top of the crown/helmet without floating high above the model.
-    let base_z = head_pos.z + 6.4;
+    // Caller supplies HEAD, not NECK. Keep the brim close to the crown.
+    let base_z = head_pos.z + 2.0;
     let apex = Vec3::new(head_pos.x, head_pos.y, base_z + height);
     let Some(apex_2d) = w2s(matrix, apex, viewport.0, viewport.1) else {
         return;
@@ -769,9 +825,9 @@ pub fn draw_china_hat(
     let center_depth = depth_of(Vec3::new(head_pos.x, head_pos.y, base_z));
 
     const SEGS: usize = 48;
-    let mut rim_3d = Vec::with_capacity(SEGS + 1);
-    let mut rim_2d: Vec<Option<(f32, f32)>> = Vec::with_capacity(SEGS + 1);
-    let mut rim_w = Vec::with_capacity(SEGS + 1);
+    let mut rim_3d = [Vec3::default(); SEGS + 1];
+    let mut rim_2d = [None; SEGS + 1];
+    let mut rim_w = [0.0; SEGS + 1];
     for i in 0..=SEGS {
         let ang = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
         let wp = Vec3::new(
@@ -782,23 +838,18 @@ pub fn draw_china_hat(
         let p2 = w2s(matrix, wp, viewport.0, viewport.1)
             .filter(|p| p.x.is_finite() && p.y.is_finite())
             .map(|p| (p.x, p.y));
-        rim_3d.push(wp);
-        rim_2d.push(p2);
-        rim_w.push(depth_of(wp));
+        rim_3d[i] = wp;
+        rim_2d[i] = p2;
+        rim_w[i] = depth_of(wp);
     }
 
     let base_a = if color[3] == 0 { 165u8 } else { color[3] };
 
     // Sort cone facets back-to-front by camera depth so front faces always layer
     // cleanly over back faces instead of flattening into a 2D triangle.
-    let mut order: Vec<(usize, f32)> = (0..SEGS)
-        .filter(|&i| rim_2d[i].is_some() && rim_2d[i + 1].is_some())
-        .map(|i| (i, 0.5 * (rim_w[i] + rim_w[i + 1])))
-        .collect();
-    if order.is_empty() {
-        return;
-    }
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut order: [(usize, f32); SEGS] =
+        std::array::from_fn(|i| (i, 0.5 * (rim_w[i] + rim_w[i + 1])));
+    order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
     // Pass 1: subtle back rim arc (further than hat center).
     for &(i, mid_w) in &order {
@@ -957,24 +1008,43 @@ pub fn draw_angel_wings(
                 let f_wid = width * scale;
 
                 let tip = root.add(dir.scale(f_len));
-                let mid = root.add(dir.scale(f_len * 0.42));
                 // Tangent perpendicular to feather axis for plume width.
                 let perp = Vec3::new(-dir.y, dir.x, 0.35);
                 let perp_len = perp.length_sqr().sqrt().max(1e-4);
                 let perp = perp.scale(f_wid / perp_len);
 
-                let p_root = w2s(matrix, root, viewport.0, viewport.1);
-                let p_left = w2s(matrix, mid.add(perp), viewport.0, viewport.1);
-                let p_tip = w2s(matrix, tip, viewport.0, viewport.1);
-                let p_right = w2s(matrix, mid.sub(perp), viewport.0, viewport.1);
-
-                let (Some(a), Some(b), Some(c), Some(d)) = (p_root, p_left, p_tip, p_right) else {
+                // A rounded, tapered plume replaces the old four-point diamond.
+                // Width peaks below the midpoint and closes smoothly at the tip.
+                const PLUME_POINTS: usize = 12;
+                let mut poly = [(0.0, 0.0); PLUME_POINTS];
+                let mut projected = true;
+                for (index, point) in poly.iter_mut().enumerate() {
+                    let (t, side) = if index < PLUME_POINTS / 2 {
+                        (index as f32 / (PLUME_POINTS / 2) as f32, 1.0)
+                    } else {
+                        (
+                            (PLUME_POINTS - index) as f32 / (PLUME_POINTS / 2) as f32,
+                            -1.0,
+                        )
+                    };
+                    let width = (std::f32::consts::PI * t).sin() * (1.0 - t * 0.45);
+                    let world = root.add(dir.scale(f_len * t)).add(perp.scale(side * width));
+                    if let Some(screen) = w2s(matrix, world, viewport.0, viewport.1)
+                        .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    {
+                        *point = (screen.x, screen.y);
+                    } else {
+                        projected = false;
+                        break;
+                    }
+                }
+                let (Some(a), Some(c)) = (
+                    w2s(matrix, root, viewport.0, viewport.1),
+                    w2s(matrix, tip, viewport.0, viewport.1),
+                ) else {
                     continue;
                 };
-                if ![a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]
-                    .iter()
-                    .all(|v| v.is_finite())
-                {
+                if !projected || ![a.x, a.y, c.x, c.y].iter().all(|v| v.is_finite()) {
                     continue;
                 }
 
@@ -1004,20 +1074,16 @@ pub fn draw_angel_wings(
                     )
                 };
 
-                let poly = [(a.x, a.y), (b.x, b.y), (c.x, c.y), (d.x, d.y)];
                 dl.convex_poly(&poly, fill_col);
-                // Crisp outer edge + luminous central quill.
-                dl.line(a.x, a.y, b.x, b.y, 1.1, edge_col);
-                dl.line(b.x, b.y, c.x, c.y, 1.1, edge_col);
-                dl.line(c.x, c.y, d.x, d.y, 1.1, edge_col);
-                dl.line(d.x, d.y, a.x, a.y, 1.1, edge_col);
+                // Restrained contour and a fine luminous quill.
+                dl.polyline(&poly, 0.65, edge_col);
                 dl.line(
                     a.x,
                     a.y,
                     c.x,
                     c.y,
-                    1.25,
-                    [255, 255, 255, (edge_a as f32 * 0.75) as u8],
+                    0.75,
+                    [255, 255, 255, (edge_a as f32 * 0.48) as u8],
                 );
             }
         }

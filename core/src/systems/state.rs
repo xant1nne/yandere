@@ -40,6 +40,31 @@ static BUILD_WARNED: AtomicBool = AtomicBool::new(false);
 static VIEWPORT_W: AtomicU32 = AtomicU32::new(0);
 static VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
 static MOVEMENT_ACTIVITY: AtomicU32 = AtomicU32::new(0);
+static MOVEMENT_BINDS: AtomicU32 = AtomicU32::new(0);
+static NADE_AIM_BIND: AtomicBool = AtomicBool::new(false);
+
+pub fn set_movement_bind_activity(active: [bool; 6]) {
+    let bits = active
+        .iter()
+        .enumerate()
+        .fold(0u32, |bits, (index, &active)| {
+            bits | ((active as u32) << index)
+        });
+    MOVEMENT_BINDS.store(bits, Ordering::Relaxed);
+}
+
+pub fn movement_bind_activity() -> [bool; 6] {
+    let bits = MOVEMENT_BINDS.load(Ordering::Relaxed);
+    std::array::from_fn(|index| bits & (1 << index) != 0)
+}
+
+pub fn set_nade_aim_bind_activity(active: bool) {
+    NADE_AIM_BIND.store(active, Ordering::Relaxed);
+}
+
+pub fn nade_aim_bind_activity() -> bool {
+    NADE_AIM_BIND.load(Ordering::Relaxed)
+}
 static COMBAT_STATUS: Mutex<&'static str> = Mutex::new("disabled");
 pub fn set_combat_status(status: &'static str) {
     *COMBAT_STATUS.lock() = status;
@@ -58,6 +83,18 @@ pub fn set_movement_activity(bhop: bool, edgejump: bool, jumpbug: bool) {
 pub fn movement_activity() -> (bool, bool, bool) {
     let bits = MOVEMENT_ACTIVITY.load(Ordering::Relaxed);
     (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)
+}
+
+/// Live Quick Peek Assist state (armed or actively returning), published by the
+/// movement feature each tick so the HUD hotkey list can highlight it.
+static QUICKPEEK_ACTIVITY: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_quickpeek_activity(active: bool) {
+    QUICKPEEK_ACTIVITY.store(active as u32, Ordering::Relaxed);
+}
+
+pub fn quickpeek_activity() -> bool {
+    QUICKPEEK_ACTIVITY.load(Ordering::Relaxed) != 0
 }
 
 /// Called from `render::hooks` once the swapchain size is known.
@@ -337,7 +374,11 @@ impl GameState {
 
         unsafe {
             if let Some(matrix) = crate::memory::read_unchecked::<Mat4>(client + DW_VIEW_MATRIX) {
-                snap.view_matrix = matrix;
+                if matrix.iter().all(|value| value.is_finite()) {
+                    snap.view_matrix = matrix;
+                } else {
+                    trace("refresh: view matrix contains non-finite values");
+                }
             }
             let t = std::time::Instant::now();
             if let Some(local) = Pawn::local() {

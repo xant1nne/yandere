@@ -27,9 +27,12 @@ const SCRIPT: &str = r#"
         host.style.zIndex = 10000;
         var panel = $.CreatePanel('MapItemPreviewPanel', host, key + 'Model', {
             'require-composition-layer': 'true',
+            'composition-layer-texture-name': 'yandere_preview_layer',
             'transparent-background': 'false',
             'disable-depth-of-field': 'true',
+            'hide_while_waiting_for_composite_materials': 'true',
             'pin-fov': 'vertical',
+            player: 'true',
             map: 'ui/acknowledge_item',
             camera: 'cam_default',
             initial_entity: 'item',
@@ -82,7 +85,13 @@ const SCRIPT: &str = r#"
         try {
             var faux = InventoryAPI.GetFauxItemIDFromDefAndPaintIndex(a.def, a.paint);
             if (faux) {
-                state.panel.SetItemItemId(faux, '');
+                state.panel.SetActiveItem(0);
+                if (state.panel.SetItemItemId(faux, '') === false) {
+                    $.Msg('[yandere] item preview: SetItemItemId failed for ' + itemKey);
+                }
+                if (typeof state.panel.SetReadyForDisplay === 'function') {
+                    state.panel.SetReadyForDisplay(true);
+                }
             }
             if (typeof state.panel.TransitionToCamera === 'function') {
                 state.panel.TransitionToCamera('cam_default', 0);

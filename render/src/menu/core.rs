@@ -136,20 +136,58 @@ const DEFAULT_H: f32 = 620.0;
 /// inventory, movement, then persistence/UI settings.
 const NEW_SIDEBAR_W: f32 = 184.0;
 const PREVIEW_TAB: usize = 1;
-const NEW_TABS: [&str; 6] = [
-    "Combat",
-    "Players",
-    "World",
-    "Inventory",
-    "Movement",
-    "Settings",
-];
+const NEW_TABS: [&str; 5] = ["Combat", "Visuals", "Movement", "Inventory", "Settings"];
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+
+    #[test]
+    fn delegated_players_and_config_pages_release_the_settings_lock() {
+        let (completed, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let state = GameState::new();
+            let style = Style::new(state.settings().menu.accent);
+            for (tab, subtab, child) in [
+                (0, 0, 0),
+                (0, 1, 0),
+                (0, 2, 0),
+                (1, 0, 0),
+                (1, 1, 0),
+                (1, 2, 0),
+                (1, 2, 1),
+                (1, 2, 2),
+                (1, 3, 0),
+                (1, 4, 0),
+                (1, 4, 1),
+                (1, 4, 2),
+                (2, 0, 0),
+                (2, 1, 0),
+                (4, 0, 0),
+                (4, 1, 0),
+            ] {
+                let mut menu = Menu::new();
+                menu.tab = tab;
+                menu.subtab = subtab;
+                menu.world_page = child;
+                menu.camera_page = child;
+                menu.need_refresh = false;
+                menu.ui.test_pointer(-1000.0, -1000.0, false, 0.0);
+                let mut list = DrawList::new();
+                list.begin(1280.0, 720.0);
+                menu.draw_content_v2(&mut list, &state, 0.0, 0.0, 900.0, 600.0, &style);
+                assert!(state.try_settings().is_some());
+            }
+            completed.send(()).unwrap();
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a delegated page retained its parent's settings lock");
+        worker.join().unwrap();
+    }
+
     #[test]
     fn saved_inspect_selection_does_not_open_without_a_card_click() {
         let state = GameState::new();
@@ -180,9 +218,63 @@ mod panel_tests {
         menu.ui.test_pointer(50.0, HEADER_H + 18.0 + 8.0, true, 0.0);
         menu.draw_sidebar_v2(&mut list, 0.0, 0.0, 620.0, &style);
         assert_eq!(menu.tab, 0);
-        assert_eq!(NEW_TABS.len(), 6);
-        assert_eq!(NEW_TABS[0], "Combat");
+        assert_eq!(NEW_TABS.len(), 5);
+        assert_eq!(
+            NEW_TABS,
+            ["Combat", "Visuals", "Movement", "Inventory", "Settings"]
+        );
         assert_eq!(SUBTABS[0], &["rage", "legit", "anti-aim"]);
+        assert_eq!(SUBTABS[1][0], "enemies");
+        assert_eq!(SUBTABS[1][2], "world");
+        assert_eq!(
+            SUBTABS[1],
+            &["enemies", "teammates", "world", "effects", "camera"]
+        );
+        assert_eq!(SUBTABS[2], &["assists & binds", "recorder"]);
+        assert_eq!(SUBTABS[4], &["interface", "configs"]);
+    }
+
+    #[test]
+    fn world_navigation_selects_weather_without_leaving_world() {
+        let state = GameState::new();
+        let style = Style::new(state.settings().menu.accent);
+        let mut menu = Menu::new();
+        menu.tab = PREVIEW_TAB;
+        menu.subtab = 2;
+        let mut list = DrawList::new();
+        let weather_x = 20.0
+            + list.text_width("World /", 0.85)
+            + 16.0
+            + (list.text_width(WORLD_PAGES[0], 0.9) + 24.0).max(76.0)
+            + 6.0;
+        list.begin(1280.0, 720.0);
+        menu.ui.test_pointer(weather_x + 10.0, 28.0, true, 0.0);
+        category_navigation(
+            &mut menu.ui,
+            &mut list,
+            "World /",
+            &mut menu.world_page,
+            &WORLD_PAGES,
+            (20.0, 20.0, 900.0),
+            &style,
+        );
+        assert_eq!(menu.subtab, 2);
+        assert_eq!(menu.world_page, 1);
+    }
+
+    #[test]
+    fn world_and_camera_cannot_commit_hidden_player_controls() {
+        let state = GameState::new();
+        let mut menu = Menu::new();
+        menu.tab = PREVIEW_TAB;
+        menu.load_ui_settings(&state);
+        menu.ext.overlays[0].box_on = false;
+        state.settings_mut().esp.r#box = true;
+        for subtab in [2, 3, 4] {
+            menu.subtab = subtab;
+            menu.commit_ui_settings(&state);
+            assert!(state.settings().esp.r#box);
+        }
     }
 
     #[test]
@@ -211,14 +303,7 @@ mod panel_tests {
 pub fn is_menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
-const PAGE_TITLES: [&str; 6] = [
-    "Combat",
-    "Players",
-    "World",
-    "Inventory",
-    "Movement",
-    "Settings",
-];
+const PAGE_TITLES: [&str; 5] = NEW_TABS;
 
 fn random_pattern_seed() -> i32 {
     let nanos = std::time::SystemTime::now()
@@ -269,6 +354,19 @@ fn anti_aim_controls(
     ui.heading(dl, "Anti-aim", s);
     ui.separator(dl, s);
     ui.checkbox(dl, "Enabled##aa", &mut cfg.enabled, s);
+    ui.checkbox(dl, "Spin", &mut cfg.spin, s);
+    if cfg.spin {
+        ui.slider_f32(
+            dl,
+            "Spin speed",
+            &mut cfg.spin_speed,
+            -1440.0,
+            1440.0,
+            0,
+            "deg/s",
+            s,
+        );
+    }
     ui.checkbox(dl, "Hide shots exploit", &mut cfg.hide_shots, s);
     if cfg.hide_shots {
         ui.text(dl, "Separates indexed shot and AA pose", s.text_dim, 0.8);
@@ -400,18 +498,83 @@ fn applied_for(skins: &SkinSettings, definition: i16) -> Option<AppliedSkin> {
         .cloned()
 }
 
-const SUBTABS: [&[&str]; 6] = [
+const SUBTABS: [&[&str]; 5] = [
     &["rage", "legit", "anti-aim"],
-    &["enemies", "teammates"],
-    &["effects", "environment", "weather", "removals", "camera"],
+    &["enemies", "teammates", "world", "effects", "camera"],
+    &["assists & binds", "recorder"],
     &["guns", "knives", "gloves", "agents"],
-    &["general", "recorder", "interface"],
-    &["configs"],
+    &["interface", "configs"],
 ];
+
+const WORLD_PAGES: [&str; 3] = ["Environment", "Weather", "Grenades"];
+const CAMERA_PAGES: [&str; 3] = ["View & cosmetics", "Image & motion", "Removals & scope"];
+const CATEGORY_BAR_HEIGHT: f32 = 38.0;
+const CINEMATIC_CAMERA_SECONDS: f32 = 0.06;
+const CINEMATIC_BLUR_STRENGTH: f32 = 0.85;
+const CINEMATIC_SHUTTER_DEGREES: f32 = 270.0;
+const CINEMATIC_BLUR_PIXELS: f32 = 48.0;
+
+fn category_navigation(
+    ui: &mut Ui,
+    dl: &mut DrawList,
+    title: &str,
+    selected: &mut usize,
+    pages: &[&str],
+    bounds: (f32, f32, f32),
+    s: &Style,
+) {
+    let (x, y, w) = bounds;
+    *selected = (*selected).min(pages.len().saturating_sub(1));
+    dl.text(x, y + 6.0, title, s.text_dim, 0.85);
+    let mut bx = x + dl.text_width(title, 0.85) + 16.0;
+    for (index, name) in pages.iter().enumerate() {
+        let width = (dl.text_width(name, 0.9) + 24.0).max(76.0);
+        if bx + width > x + w {
+            break;
+        }
+        let hover = !ui.overlay_blocking() && ui.inside(bx, y, width, 26.0);
+        if hover && ui.mouse_clicked() {
+            if *selected != index {
+                ui.reset_scroll();
+            }
+            *selected = index;
+            ui.close_overlays();
+        }
+        let active = *selected == index;
+        if active || hover {
+            dl.rect_rounded(
+                bx,
+                y,
+                width,
+                26.0,
+                4.0,
+                if active { s.active } else { s.hovered },
+            );
+        }
+        dl.text(
+            bx + 12.0,
+            y + (26.0 - dl.text_height(0.9)) * 0.5,
+            name,
+            if active { s.accent } else { s.text_dim },
+            0.9,
+        );
+        bx += width + 6.0;
+    }
+    dl.line(
+        x,
+        y + CATEGORY_BAR_HEIGHT - 6.0,
+        x + w,
+        y + CATEGORY_BAR_HEIGHT - 6.0,
+        1.0,
+        s.border,
+    );
+}
 
 pub struct Menu {
     open: bool,
     top_nav: bool,
+    world_page: usize,
+    camera_page: usize,
     tab: usize,
     subtab: usize,
     ui: Ui,
@@ -592,8 +755,10 @@ impl Menu {
             // INSERT по-прежнему переключает его в рантайме.
             open: true,
             top_nav: true,
-            tab: 5,
-            subtab: 0,
+            world_page: 0,
+            camera_page: 0,
+            tab: 4,
+            subtab: 1,
             ui: Ui::new(),
             cursor: CursorController::new(),
             storage: Storage::new(yandere_config::storage::default_dir()),
@@ -772,7 +937,7 @@ impl Menu {
         settings.ui = ext.clone();
         // Only controls owned by the active page may update typed state.
         // Other pages edit typed Settings directly and must never be mirrored back.
-        if self.tab == PREVIEW_TAB {
+        if self.tab == PREVIEW_TAB && self.subtab <= 1 {
             let esp = &mut settings.esp;
             let ov = &ext.overlays[0];
             esp.enabled = ov.enabled;
@@ -835,7 +1000,7 @@ impl Menu {
             settings.ui.hud_pos = self.ext.hud_pos;
             settings.ui.spotify_pos = self.ext.spotify_pos;
         }
-        if !self.open || self.tab != PREVIEW_TAB {
+        if !self.open || self.tab != PREVIEW_TAB || self.subtab > 1 {
             crate::native_preview::clear_request();
             crate::preview::clear_model_request();
         }
@@ -933,7 +1098,7 @@ impl Menu {
         );
         // Player preview remains detached; inventory inspect is integrated into
         // the widening shell so the browser and model read as one workspace.
-        if self.tab == PREVIEW_TAB {
+        if self.tab == PREVIEW_TAB && self.subtab <= 1 {
             if screen_w >= mw + 356.0 {
                 let fits_right = mx + mw + 332.0 <= screen_w - 8.0;
                 let fits_left = mx >= 340.0;
@@ -973,11 +1138,13 @@ impl Menu {
             self.draw_sidebar_v2(dl, mx, my, mh, &style);
         }
         self.draw_content_v2(dl, state, mx, my, mw, mh, &style);
-        self.preview.set_enemy(self.subtab == 0);
+        if self.tab == PREVIEW_TAB && self.subtab <= 1 {
+            self.preview.set_enemy(self.subtab == 0);
+        }
         self.preview.sync_settings(state);
 
-        // Панель ESP открывается только на вкладке Players.
-        if self.tab == PREVIEW_TAB {
+        // Панель ESP открывается на Players/Teammates вкладки Visuals.
+        if self.tab == PREVIEW_TAB && self.subtab <= 1 {
             let pw = 320.0;
             let ph = mh;
             let mut px = mx + mw + 12.0;
@@ -1030,6 +1197,9 @@ impl Menu {
                 && self.ui.inside(x, y, width, 44.0)
                 && self.ui.mouse_clicked()
             {
+                if self.tab != idx {
+                    self.ui.reset_scroll();
+                }
                 self.tab = idx;
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
@@ -1065,6 +1235,9 @@ impl Menu {
                 1.0,
             );
             if self.ui.inside(x, y, width, 30.0) && self.ui.mouse_clicked() {
+                if self.tab != idx {
+                    self.ui.reset_scroll();
+                }
                 self.tab = idx;
                 self.subtab = 0;
                 self.ext.skins_browsing = None;
@@ -1102,43 +1275,37 @@ impl Menu {
         self.draw_top_bar(dl, x, y, w, s);
         let content_y = y + SUBTAB_BAR_H;
         let content_h = (h - SUBTAB_BAR_H).max(80.0);
-        if self.tab == 0 {
-            match self.subtab.min(2) {
+        match self.tab {
+            0 => match self.subtab.min(2) {
                 0 => self.draw_rage(dl, state, x, content_y, w, content_h, s),
                 1 => self.draw_legit(dl, state, x, content_y, w, content_h, s),
                 _ => self.draw_anti_aim(dl, state, x, content_y, w, content_h, s),
+            },
+            PREVIEW_TAB => self.draw_visuals(dl, state, x, content_y, w, content_h, s),
+            2 => self.draw_misc(dl, state, x, content_y, w, content_h, s, self.subtab.min(1)),
+            3 => self.draw_skins(dl, state, x, content_y, w, content_h, s),
+            4 => self.draw_misc(
+                dl,
+                state,
+                x,
+                content_y,
+                w,
+                content_h,
+                s,
+                self.subtab.min(1) + 2,
+            ),
+            _ => {
+                let empty = "No features available yet";
+                let tw = dl.text_width(empty, 1.0);
+                dl.text(
+                    x + (w - tw) * 0.5,
+                    content_y + content_h * 0.5 - 8.0,
+                    empty,
+                    s.text_dim,
+                    1.0,
+                );
             }
-            return;
         }
-        if self.tab == PREVIEW_TAB {
-            self.draw_players(dl, state, x, content_y, w, content_h, s);
-            return;
-        }
-        if self.tab == 3 {
-            self.draw_skins(dl, state, x, content_y, w, content_h, s);
-            return;
-        }
-        if self.tab == 2 {
-            self.draw_visuals(dl, state, x, content_y, w, content_h, s);
-            return;
-        }
-        if self.tab == 4 {
-            self.draw_misc(dl, state, x, content_y, w, content_h, s);
-            return;
-        }
-        if self.tab == 5 {
-            self.draw_config(dl, state, x, content_y, w, content_h, s);
-            return;
-        }
-        let empty = "No features available yet";
-        let tw = dl.text_width(empty, 1.0);
-        dl.text(
-            x + (w - tw) * 0.5,
-            content_y + content_h * 0.5 - 8.0,
-            empty,
-            s.text_dim,
-            1.0,
-        );
     }
 
     fn menu_covers(&self, x: f32, y: f32) -> bool {
@@ -1355,72 +1522,60 @@ impl Menu {
             dl.pop_clip();
         }
 
-        // 2) Keybinds HUD: configured features and live movement activity.
+        // 2) Keybinds HUD: only features that carry a bind, with their live
+        //    key and mode (neverlose hotkey list style). Unbindable toggles
+        //    (autostrafe, edgestop, fastladder, ...) are intentionally absent.
         let show_binds = state.settings().visual.hud.binds || self.ext.hotkeys_hud;
         if show_binds {
             let settings = state.settings();
             let movement = &settings.misc.movement;
-            let (bhop, edgejump, jumpbug) = yandere_core::state::movement_activity();
+            let armed = yandere_core::state::movement_bind_activity();
+            let quick_peek_live = yandere_core::state::quickpeek_activity();
             let mut rows = Vec::with_capacity(10);
-            for (name, enabled, active, bind) in [
+            for (name, enabled, live, bind) in [
+                ("bhop", settings.misc.bhop, armed[0], movement.bhop_bind),
                 (
-                    "bhop",
-                    settings.misc.bhop,
-                    bhop || settings.misc.bhop,
-                    movement.bhop_bind,
+                    "edgebug",
+                    movement.edgebug,
+                    armed[3],
+                    movement.edge_guide_bind,
                 ),
                 (
-                    "autostrafe",
-                    settings.misc.autostrafe,
-                    settings.misc.autostrafe,
-                    yandere_config::settings::MovementBind { key: 0, mode: 0 },
+                    "pixel surf",
+                    movement.pixel_surf,
+                    armed[4],
+                    movement.surf_bind,
                 ),
                 (
                     "edgejump",
                     movement.edgejump,
-                    edgejump || movement.edgejump,
+                    armed[1],
                     movement.edgejump_bind,
                 ),
-                (
-                    "jumpbug",
-                    movement.jumpbug,
-                    jumpbug || movement.jumpbug,
-                    movement.jumpbug_bind,
-                ),
-                (
-                    "edgestop",
-                    movement.edgestop,
-                    movement.edgestop,
-                    yandere_config::settings::MovementBind { key: 0, mode: 0 },
-                ),
+                ("jumpbug", movement.jumpbug, armed[2], movement.jumpbug_bind),
                 (
                     "slowwalk",
                     movement.slow_walk,
-                    movement.slow_walk,
+                    armed[5],
                     movement.slow_walk_bind,
                 ),
                 (
-                    "fastladder",
-                    movement.fast_ladder,
-                    movement.fast_ladder,
-                    yandere_config::settings::MovementBind { key: 0, mode: 0 },
+                    "quick peek",
+                    settings.combat.quickpeek.enabled,
+                    quick_peek_live,
+                    settings.combat.quickpeek.bind,
                 ),
                 (
-                    "thirdperson",
-                    settings.visual.viewmodel.thirdperson,
-                    settings.visual.viewmodel.thirdperson,
-                    yandere_config::settings::MovementBind { key: 0, mode: 0 },
-                ),
-                (
-                    "legitbot",
-                    settings.combat.legit.enabled,
-                    settings.combat.legit.enabled,
-                    yandere_config::settings::MovementBind { key: 0, mode: 0 },
+                    "nade aim",
+                    settings.misc.nade_helper.enabled,
+                    yandere_core::state::nade_aim_bind_activity(),
+                    settings.misc.nade_helper.aim_bind,
                 ),
             ] {
                 if !enabled {
                     continue;
                 }
+                let held = bind.key != 0 && yandere_core::input::key_down(bind.key);
                 let mode = if bind.key == 0 || bind.mode == 0 {
                     "always"
                 } else if bind.mode == 2 {
@@ -1437,7 +1592,9 @@ impl Menu {
                     name,
                     key,
                     mode,
-                    active,
+                    active: bind.key == 0
+                        || bind.mode == 0
+                        || if bind.mode == 2 { live } else { held || live },
                 });
             }
             drop(settings);
@@ -1608,6 +1765,7 @@ impl Menu {
             let hover = !self.ui.overlay_blocking() && self.ui.inside(bx, seg_y, btn_w, seg_h);
             if hover && self.ui.mouse_clicked() {
                 if self.subtab != i {
+                    self.ui.reset_scroll();
                     self.ext.skins_browsing = None;
                     self.skin_scroll = 0;
                 }
@@ -2239,8 +2397,9 @@ impl Menu {
         w: f32,
         h: f32,
         s: &Style,
+        sub: usize,
     ) {
-        let sub = self.subtab.min(1);
+        let sub = sub.min(1);
         let top_y = y + 14.0;
         let card_h = (h - 14.0).max(160.0);
         let col_w = ((w - GAP) * 0.5).max(180.0);
@@ -2529,7 +2688,7 @@ impl Menu {
         } else {
             crate::item_preview::clear_request();
         }
-        let ctrl_h = 116.0;
+        let ctrl_h = 64.0;
         let paints_y = y + inspect_h + if inspect_h > 0.0 { GAP } else { 30.0 };
         let paints_h = (h - inspect_h - ctrl_h - GAP * 2.0).max(80.0);
         let ctrl_y = paints_y + paints_h + GAP;
@@ -2664,29 +2823,6 @@ impl Menu {
                     return;
                 };
                 let def = def as u32;
-                if !agents {
-                    ui.wear_slider(
-                        dl,
-                        &format!("Wear##skins_wear_{def}"),
-                        &mut self.skin_draft.wear,
-                        s,
-                    );
-                    ui.slider_i32(
-                        dl,
-                        &format!("Seed##skins_seed_{def}"),
-                        &mut self.skin_draft.seed,
-                        0,
-                        1000,
-                        "",
-                        s,
-                    );
-                    ui.checkbox(
-                        dl,
-                        &format!("StatTrak##skins_st_{def}"),
-                        &mut self.skin_draft.stattrak,
-                        s,
-                    );
-                }
                 let half = (ui.avail_w() - 8.0) * 0.5;
                 if ui.button(dl, "Apply", half, 30.0, s) {
                     apply = true;
@@ -2759,6 +2895,9 @@ impl Menu {
             .and_then(|def| CATALOG_ITEMS.iter().find(|i| i.def_index == def))
             .map(|item| item.name)
             .unwrap_or("Preview");
+        let agents_item = selected
+            .and_then(|def| CATALOG_ITEMS.iter().find(|i| i.def_index == def))
+            .is_some_and(|item| item.category == 3);
         let mut label = title.to_string();
         if let Some(def) = selected {
             if self.skin_draft.def_index == def {
@@ -2780,6 +2919,69 @@ impl Menu {
             s.text_dim,
             0.75,
         );
+
+        // Gear button in the bottom-right corner of the scene: wear, seed and
+        // StatTrak live in its popup instead of eating editor rows.
+        if let Some(def) = selected {
+            if !agents_item {
+                let gx = x + w - 32.0;
+                let gy = y + h - foot_h - 26.0;
+                let gear = self.ui.popup_button(
+                    dl,
+                    "",
+                    "##inspect_gear",
+                    (gx, gy, 22.0, 20.0),
+                    POPUP_W,
+                    148.0,
+                    s,
+                    |ui, dl| {
+                        ui.wear_slider(
+                            dl,
+                            &format!("Wear##skins_gear_{def}"),
+                            &mut self.skin_draft.wear,
+                            s,
+                        );
+                        ui.slider_i32(
+                            dl,
+                            &format!("Seed##skins_gear_{def}"),
+                            &mut self.skin_draft.seed,
+                            0,
+                            1000,
+                            "",
+                            s,
+                        );
+                        if ui.button(dl, "Random seed", (POPUP_W - 20.0) * 0.5, 22.0, s) {
+                            self.skin_draft.seed = random_pattern_seed();
+                        }
+                        ui.same_line();
+                        ui.checkbox(
+                            dl,
+                            &format!("StatTrak##skins_gear_st_{def}"),
+                            &mut self.skin_draft.stattrak,
+                            s,
+                        );
+                    },
+                );
+                let _ = gear;
+                // Gear glyph on top of the plain button.
+                let cx = gx + 11.0;
+                let cy = gy + 10.0;
+                dl.circle_filled(cx, cy, 4.0, s.text_dim);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::TAU / 8.0 + 0.35;
+                    let (sn, cs) = a.sin_cos();
+                    dl.line(
+                        cx + cs * 4.5,
+                        cy + sn * 4.5,
+                        cx + cs * 7.0,
+                        cy + sn * 7.0,
+                        2.0,
+                        s.text_dim,
+                    );
+                }
+                dl.circle_filled(cx, cy, 1.5, s.bg);
+            }
+        }
 
         let (screen_w, screen_h) = dl.size();
         match selected {
@@ -2830,19 +3032,51 @@ impl Menu {
         h: f32,
         s: &Style,
     ) {
-        let sub = self.subtab.min(4);
-        let top_y = y + 14.0;
-        let card_h = (h - 14.0).max(160.0);
+        let mut top_y = y + 14.0;
+        let sub = match self.subtab.min(4) {
+            2 => {
+                category_navigation(
+                    &mut self.ui,
+                    dl,
+                    "World /",
+                    &mut self.world_page,
+                    &WORLD_PAGES,
+                    (x, top_y, w),
+                    s,
+                );
+                top_y += CATEGORY_BAR_HEIGHT;
+                [2, 4, 7][self.world_page]
+            }
+            4 => {
+                category_navigation(
+                    &mut self.ui,
+                    dl,
+                    "Camera /",
+                    &mut self.camera_page,
+                    &CAMERA_PAGES,
+                    (x, top_y, w),
+                    s,
+                );
+                top_y += CATEGORY_BAR_HEIGHT;
+                [6, 8, 5][self.camera_page]
+            }
+            sub => sub,
+        };
+        let card_h = (h - (top_y - y)).max(160.0);
         let col_w = ((w - GAP) * 0.5).max(180.0);
         let right_x = x + col_w + GAP;
         let mut settings = state.settings_mut();
 
         match sub {
-            0 => {
-                // ESP: tracers, impacts, hitsounds, fire area, grenades
+            0 | 1 => {
+                // Players / Teammates: ESP and chams (neverlose Visuals > Players).
+                drop(settings);
+                self.draw_players(dl, state, x, y, w, h, s, sub);
+            }
+            3 => {
                 self.ui
                     .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
-                        ui.heading(dl, "Tracers & Hits", s);
+                        ui.heading(dl, "Bullet trails & impacts", s);
                         let tr = &mut settings.visual.tracers;
                         ui.checkbox(dl, "Bullet tracers", &mut tr.bullet_tracers, s);
                         if tr.bullet_tracers {
@@ -2850,7 +3084,7 @@ impl Menu {
                                 dl,
                                 "Tracer style",
                                 &mut tr.tracer_style,
-                                &["Line", "Yandere"],
+                                &crate::tracers::STYLE_NAMES,
                                 s,
                             );
                             ui.slider_f32(
@@ -2896,7 +3130,11 @@ impl Menu {
                             );
                             ui.color_picker(dl, "Impact color", &mut tr.bullet_impact_color, s);
                         }
-                        ui.separator(dl, s);
+                    });
+                self.ui
+                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Hit feedback & audio", s);
+                        let tr = &mut settings.visual.tracers;
                         ui.checkbox(dl, "Hit marker", &mut tr.hit_marker, s);
                         if tr.hit_marker {
                             ui.combo(
@@ -2996,92 +3234,28 @@ impl Menu {
                                 );
                             }
                         }
-                    });
-                self.ui
-                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
-                        ui.heading(dl, "Fire & Grenades", s);
-                        ui.checkbox(dl, "Fire area", &mut settings.visual.fire_area, s);
-                        if settings.visual.fire_area {
+                        ui.separator(dl, s);
+                        let pen = &mut settings.combat.penetration_crosshair;
+                        ui.checkbox(dl, "Penetration crosshair", &mut pen.enabled, s);
+                        if pen.enabled {
+                            ui.slider_f32(dl, "Size##pen", &mut pen.half_size, 1.0, 16.0, 1, "", s);
+                            ui.color_picker(dl, "Penetrable fill", &mut pen.can_penetrate_fill, s);
                             ui.color_picker(
                                 dl,
-                                "Fire area color",
-                                &mut settings.visual.fire_area_color,
+                                "Penetrable outline",
+                                &mut pen.can_penetrate_outline,
                                 s,
                             );
-                        }
-                        let gr = &mut settings.visual.grenade;
-                        ui.checkbox(dl, "Grenade trajectory", &mut gr.trajectory, s);
-                        if gr.trajectory {
-                            ui.color_picker(dl, "Trajectory color", &mut gr.trajectory_color, s);
-                            ui.checkbox(dl, "Trajectory glow", &mut gr.trajectory_glow, s);
-                            ui.slider_f32(
-                                dl,
-                                "Trajectory width",
-                                &mut gr.trajectory_width,
-                                0.5,
-                                4.0,
-                                1,
-                                "px",
-                                s,
-                            );
-                        }
-                        ui.checkbox(dl, "Grenade warnings", &mut gr.warnings, s);
-                        if gr.warnings {
-                            ui.slider_f32(
-                                dl,
-                                "Warning radius",
-                                &mut gr.warning_radius,
-                                2.0,
-                                15.0,
-                                1,
-                                "m",
-                                s,
-                            );
-                        }
-                        ui.separator(dl, s);
-                        let nh = &mut settings.misc.nade_helper;
-                        ui.checkbox(dl, "Nade helper", &mut nh.enabled, s);
-                        if nh.enabled {
-                            ui.text(
-                                dl,
-                                &format!("Lineups: {}", crate::movement_ui::nade_status()),
-                                s.text_dim,
-                                1.0,
-                            );
-                            if ui.button(dl, "Reload nades", 130.0, 24.0, s) {
-                                crate::movement_ui::nade_reload();
-                            }
-                            ui.checkbox(dl, "Paths", &mut nh.paths, s);
-                            ui.checkbox(dl, "Stand markers", &mut nh.stand, s);
-                            ui.checkbox(dl, "Aim guides", &mut nh.aim, s);
-                            ui.checkbox(dl, "Labels", &mut nh.labels, s);
-                            ui.slider_f32(
-                                dl,
-                                "Max distance",
-                                &mut nh.max_distance,
-                                5.0,
-                                150.0,
-                                0,
-                                "m",
-                                s,
-                            );
-                            for (i, name) in ["HE", "Flash", "Smoke", "Molotov", "Decoy"]
-                                .iter()
-                                .enumerate()
-                            {
-                                ui.checkbox(dl, name, &mut nh.filters[i], s);
-                            }
-                            ui.popup(dl, "##nh_aim", POPUP_W, 90.0, s, |ui, dl| {
-                                movement_binding(ui, dl, "nh_aim", &mut nh.aim_bind, s);
-                            });
+                            ui.color_picker(dl, "Blocked fill", &mut pen.blocked_fill, s);
+                            ui.color_picker(dl, "Blocked outline", &mut pen.blocked_outline, s);
                         }
                     });
             }
-            1 => {
+            2 => {
                 // World: world color, world material, lighting, fog, skybox, color grading & motion blur
                 self.ui
                     .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
-                        ui.heading(dl, "World & Skybox", s);
+                        ui.heading(dl, "Surfaces & lighting", s);
                         let s_ref = &mut *settings;
                         let a = &mut s_ref.visual.ambience;
                         let pp = &mut s_ref.postprocess;
@@ -3147,6 +3321,11 @@ impl Menu {
                                 pp.exposure = 0.0;
                             }
                         }
+                    });
+                self.ui
+                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Sky & atmosphere", s);
+                        let a = &mut settings.visual.ambience;
                         ui.checkbox(dl, "Fog", &mut a.fog, s);
                         if a.fog {
                             ui.slider_f32(
@@ -3188,12 +3367,18 @@ impl Menu {
                                 );
                             }
                         }
+                        ui.separator(dl, s);
+                        let a = &mut settings.visual.ambience;
+                        ui.checkbox(dl, "Remove 3D skybox", &mut a.remove_3d_skybox, s);
+                        ui.checkbox(dl, "Remove skybox fog", &mut a.remove_skybox_fog, s);
                     });
+            }
+            8 => {
                 self.ui
-                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
-                        ui.heading(dl, "Color Grading & Motion Blur", s);
+                    .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Color grading", s);
                         let pp = &mut settings.postprocess;
-                        ui.checkbox(dl, "Color grading (NVIDIA style)", &mut pp.enabled, s);
+                        ui.checkbox(dl, "Color grading", &mut pp.enabled, s);
                         if pp.enabled {
                             ui.combo(
                                 dl,
@@ -3279,6 +3464,35 @@ impl Menu {
                             ui.slider_f32(dl, "Bloom##pp", &mut pp.bloom, 0.0, 1.0, 2, "", s);
                             ui.slider_f32(dl, "Vignette##pp", &mut pp.vignette, 0.0, 1.0, 2, "", s);
                         }
+                    });
+                self.ui
+                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Cinematic motion", s);
+                        let controls = &mut *settings;
+                        let vm = &mut controls.visual.viewmodel;
+                        let pp = &mut controls.postprocess;
+                        if ui.button(dl, "Cinematic preset", 0.0, 26.0, s) {
+                            vm.camera_smoothing = true;
+                            vm.camera_smoothing_seconds = CINEMATIC_CAMERA_SECONDS;
+                            pp.motion_blur = true;
+                            pp.motion_blur_strength = CINEMATIC_BLUR_STRENGTH;
+                            pp.motion_blur_shutter = CINEMATIC_SHUTTER_DEGREES;
+                            pp.motion_blur_max_pixels = CINEMATIC_BLUR_PIXELS;
+                        }
+                        ui.checkbox(dl, "Camera smoothing", &mut vm.camera_smoothing, s);
+                        if vm.camera_smoothing {
+                            ui.slider_f32(
+                                dl,
+                                "Camera response",
+                                &mut vm.camera_smoothing_seconds,
+                                0.01,
+                                0.25,
+                                3,
+                                "s",
+                                s,
+                            );
+                            ui.text(dl, "Smooth view; aim stays immediate", s.text_dim, 0.8);
+                        }
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Motion blur", &mut pp.motion_blur, s);
                         if pp.motion_blur {
@@ -3294,9 +3508,31 @@ impl Menu {
                             );
                             ui.checkbox(dl, "Forward blur##mb", &mut pp.motion_blur_forward, s);
                         }
+                        if pp.motion_blur {
+                            ui.slider_f32(
+                                dl,
+                                "Shutter angle",
+                                &mut pp.motion_blur_shutter,
+                                45.0,
+                                360.0,
+                                0,
+                                "deg",
+                                s,
+                            );
+                            ui.slider_f32(
+                                dl,
+                                "Blur limit",
+                                &mut pp.motion_blur_max_pixels,
+                                4.0,
+                                96.0,
+                                0,
+                                "px",
+                                s,
+                            );
+                        }
                     });
             }
-            2 => {
+            4 => {
                 super::weather::draw(
                     &mut self.ui,
                     dl,
@@ -3308,29 +3544,11 @@ impl Menu {
                     s,
                 );
             }
-            3 => {
+            5 => {
                 // Removals & Custom Scope
                 self.ui
                     .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "Removals", s);
-                        let pen = &mut settings.combat.penetration_crosshair;
-                        ui.checkbox(dl, "Penetration crosshair", &mut pen.enabled, s);
-                        if pen.enabled {
-                            ui.slider_f32(dl, "Size##pen", &mut pen.half_size, 1.0, 16.0, 1, "", s);
-                            ui.color_picker(dl, "Penetrable fill", &mut pen.can_penetrate_fill, s);
-                            ui.color_picker(
-                                dl,
-                                "Penetrable outline",
-                                &mut pen.can_penetrate_outline,
-                                s,
-                            );
-                            ui.color_picker(dl, "Blocked fill", &mut pen.blocked_fill, s);
-                            ui.color_picker(dl, "Blocked outline", &mut pen.blocked_outline, s);
-                        }
-                        ui.separator(dl, s);
-                        let a = &mut settings.visual.ambience;
-                        ui.checkbox(dl, "Remove 3D skybox", &mut a.remove_3d_skybox, s);
-                        ui.checkbox(dl, "Remove skybox fog", &mut a.remove_skybox_fog, s);
                         ui.checkbox(
                             dl,
                             "Disable scope overlay",
@@ -3393,6 +3611,90 @@ impl Menu {
                         }
                     });
             }
+            7 => {
+                self.ui
+                    .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Fire areas & grenade prediction", s);
+                        ui.checkbox(dl, "Fire area", &mut settings.visual.fire_area, s);
+                        if settings.visual.fire_area {
+                            ui.color_picker(
+                                dl,
+                                "Fire area color",
+                                &mut settings.visual.fire_area_color,
+                                s,
+                            );
+                        }
+                        let gr = &mut settings.visual.grenade;
+                        ui.checkbox(dl, "Grenade trajectory", &mut gr.trajectory, s);
+                        if gr.trajectory {
+                            ui.color_picker(dl, "Trajectory color", &mut gr.trajectory_color, s);
+                            ui.checkbox(dl, "Trajectory glow", &mut gr.trajectory_glow, s);
+                            ui.slider_f32(
+                                dl,
+                                "Trajectory width",
+                                &mut gr.trajectory_width,
+                                0.5,
+                                4.0,
+                                1,
+                                "px",
+                                s,
+                            );
+                        }
+                        ui.checkbox(dl, "Grenade warnings", &mut gr.warnings, s);
+                        if gr.warnings {
+                            ui.slider_f32(
+                                dl,
+                                "Warning radius",
+                                &mut gr.warning_radius,
+                                2.0,
+                                15.0,
+                                1,
+                                "m",
+                                s,
+                            );
+                        }
+                    });
+                self.ui
+                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Grenade lineups", s);
+                        let nh = &mut settings.misc.nade_helper;
+                        ui.checkbox(dl, "Nade helper", &mut nh.enabled, s);
+                        if nh.enabled {
+                            ui.text(
+                                dl,
+                                &format!("Lineups: {}", crate::movement_ui::nade_status()),
+                                s.text_dim,
+                                1.0,
+                            );
+                            if ui.button(dl, "Reload nades", 130.0, 24.0, s) {
+                                crate::movement_ui::nade_reload();
+                            }
+                            ui.checkbox(dl, "Paths", &mut nh.paths, s);
+                            ui.checkbox(dl, "Stand markers", &mut nh.stand, s);
+                            ui.checkbox(dl, "Aim guides", &mut nh.aim, s);
+                            ui.checkbox(dl, "Labels", &mut nh.labels, s);
+                            ui.slider_f32(
+                                dl,
+                                "Max distance",
+                                &mut nh.max_distance,
+                                5.0,
+                                150.0,
+                                0,
+                                "m",
+                                s,
+                            );
+                            for (i, name) in ["HE", "Flash", "Smoke", "Molotov", "Decoy"]
+                                .iter()
+                                .enumerate()
+                            {
+                                ui.checkbox(dl, name, &mut nh.filters[i], s);
+                            }
+                            ui.popup(dl, "##nh_aim", POPUP_W, 90.0, s, |ui, dl| {
+                                movement_binding(ui, dl, "nh_aim", &mut nh.aim_bind, s);
+                            });
+                        }
+                    });
+            }
             _ => {
                 super::camera::draw(
                     &mut self.ui,
@@ -3417,8 +3719,9 @@ impl Menu {
         w: f32,
         h: f32,
         s: &Style,
+        sub: usize,
     ) {
-        let sub = self.subtab.min(2);
+        let sub = sub.min(3);
         let top_y = y + 14.0;
         let card_h = (h - 14.0).max(160.0);
         let col_w = ((w - GAP) * 0.5).max(180.0);
@@ -3427,21 +3730,19 @@ impl Menu {
 
         match sub {
             0 => {
-                // Movement
+                // General movement (neverlose Miscellaneous > General).
                 let yandere_config::Settings { misc, combat, .. } = &mut *settings;
                 let quick_peek = &mut combat.quickpeek;
+                let col3 = ((w - GAP * 2.0) / 3.0).max(170.0);
+                let mid_x = x + col3 + GAP;
+                let third_x = mid_x + col3 + GAP;
                 self.ui
-                    .child(dl, x, top_y, col_w, card_h, true, s, |ui, dl| {
+                    .child(dl, x, top_y, col3, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "Core Movement", s);
                         ui.checkbox(dl, "Bunnyhop", &mut misc.bhop, s);
-                        ui.popup(dl, "##bhop_bind", POPUP_W, 120.0, s, |ui, dl| {
+                        ui.popup(dl, "##bind_bhop", POPUP_W, 120.0, s, |ui, dl| {
                             movement_binding(ui, dl, "bhop", &mut misc.movement.bhop_bind, s);
-                            ui.checkbox(
-                                dl,
-                                "Predictive bhop##mv",
-                                &mut misc.movement.prediction_bhop,
-                                s,
-                            );
+                            ui.text(dl, "Prediction: built into bhop", s.text_dim, 0.8);
                         });
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Auto strafe", &mut misc.autostrafe, s);
@@ -3486,14 +3787,14 @@ impl Menu {
                         ui.text(dl, "Movement correction: always on", s.text_dim, 0.85);
                     });
                 self.ui
-                    .child(dl, right_x, top_y, col_w, card_h, true, s, |ui, dl| {
+                    .child(dl, mid_x, top_y, col3, card_h, true, s, |ui, dl| {
                         ui.heading(dl, "Tech & Binds", s);
                         ui.checkbox(dl, "Jumpbug", &mut misc.movement.jumpbug, s);
-                        ui.popup(dl, "##jb_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.popup(dl, "##bind_jumpbug", POPUP_W, 90.0, s, |ui, dl| {
                             movement_binding(ui, dl, "jumpbug", &mut misc.movement.jumpbug_bind, s);
                         });
                         ui.checkbox(dl, "Edgejump", &mut misc.movement.edgejump, s);
-                        ui.popup(dl, "##ej_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.popup(dl, "##bind_edgejump", POPUP_W, 90.0, s, |ui, dl| {
                             movement_binding(
                                 ui,
                                 dl,
@@ -3504,7 +3805,7 @@ impl Menu {
                         });
                         ui.checkbox(dl, "Edgestop", &mut misc.movement.edgestop, s);
                         ui.checkbox(dl, "Edgebug", &mut misc.movement.edgebug, s);
-                        ui.popup(dl, "##eb_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.popup(dl, "##bind_edgebug", POPUP_W, 90.0, s, |ui, dl| {
                             movement_binding(
                                 ui,
                                 dl,
@@ -3528,44 +3829,10 @@ impl Menu {
                         ui.checkbox(dl, "Mini jump", &mut misc.movement.mini_jump, s);
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Pixel surf", &mut misc.movement.pixel_surf, s);
-                        if misc.movement.pixel_surf {
-                            ui.checkbox(
-                                dl,
-                                "Silent pixel surf",
-                                &mut misc.movement.pixel_surf_silent,
-                                s,
-                            );
-                        }
-                        ui.popup(dl, "##ps_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.text(dl, "Camera view is preserved", s.text_dim, 0.8);
+                        ui.popup(dl, "##bind_pixelsurf", POPUP_W, 90.0, s, |ui, dl| {
                             movement_binding(ui, dl, "pixel_surf", &mut misc.movement.surf_bind, s);
                         });
-                        ui.checkbox(dl, "Auto peek", &mut misc.movement.auto_peek, s);
-                        ui.popup(dl, "##ap_bind", POPUP_W, 120.0, s, |ui, dl| {
-                            movement_binding(
-                                ui,
-                                dl,
-                                "auto_peek",
-                                &mut misc.movement.auto_peek_bind,
-                                s,
-                            );
-                            ui.combo(
-                                dl,
-                                "Mode##ap",
-                                &mut misc.movement.auto_peek_mode,
-                                &["On Shot", "Default"],
-                                s,
-                            );
-                        });
-                        ui.checkbox(dl, "Quick peek", &mut quick_peek.enabled, s);
-                        if quick_peek.enabled {
-                            ui.color_picker(dl, "Quick peek color", &mut quick_peek.color, s);
-                            ui.color_picker(
-                                dl,
-                                "Quick peek retrack color",
-                                &mut quick_peek.retrack_color,
-                                s,
-                            );
-                        }
                         ui.checkbox(dl, "Slow walk", &mut misc.movement.slow_walk, s);
                         if misc.movement.slow_walk {
                             ui.slider_f32(
@@ -3579,7 +3846,7 @@ impl Menu {
                                 s,
                             );
                         }
-                        ui.popup(dl, "##sw_bind", POPUP_W, 90.0, s, |ui, dl| {
+                        ui.popup(dl, "##bind_slowwalk", POPUP_W, 90.0, s, |ui, dl| {
                             movement_binding(
                                 ui,
                                 dl,
@@ -3588,6 +3855,24 @@ impl Menu {
                                 s,
                             );
                         });
+                    });
+                self.ui
+                    .child(dl, third_x, top_y, col3, card_h, true, s, |ui, dl| {
+                        ui.heading(dl, "Quick Peek", s);
+                        ui.checkbox(dl, "Enabled##qp", &mut quick_peek.enabled, s);
+                        ui.popup(dl, "##bind_quickpeek", POPUP_W, 96.0, s, |ui, dl| {
+                            movement_binding(ui, dl, "quick_peek", &mut quick_peek.bind, s);
+                            ui.text(dl, "No bind: always armed", s.text_dim, 0.8);
+                        });
+                        ui.checkbox(dl, "Retreat on shot", &mut quick_peek.retreat_on_shot, s);
+                        ui.checkbox(dl, "Auto stop", &mut quick_peek.auto_stop, s);
+                        ui.checkbox(dl, "Duck peek assist", &mut quick_peek.duck_peek, s);
+                        ui.color_picker(dl, "Peek color", &mut quick_peek.color, s);
+                        ui.color_picker(dl, "Retreat color", &mut quick_peek.retrack_color, s);
+                        ui.separator(dl, s);
+                        ui.text(dl, "Anchor follows while standing still,", s.text_dim, 0.8);
+                        ui.text(dl, "freezes on peek, retreats on shot", s.text_dim, 0.8);
+                        ui.text(dl, "or bind release.", s.text_dim, 0.8);
                     });
             }
             1 => {
@@ -3610,7 +3895,7 @@ impl Menu {
                     }
                 });
             }
-            _ => {
+            2 => {
                 // Interface & HUD
                 let s_ref = &mut *settings;
                 self.ui
@@ -3657,6 +3942,12 @@ impl Menu {
                         s_ref.misc.reveal_radar = hud_opts[3];
                     });
             }
+            3 => {
+                // Config profiles
+                drop(settings);
+                self.draw_config(dl, state, x, y, w, h, s);
+            }
+            _ => {}
         }
     }
 

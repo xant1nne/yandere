@@ -12,12 +12,14 @@ use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELE
 
 const RAD_TO_DEG: f32 = 180.0 / PI;
 const DEG_TO_RAD: f32 = PI / 180.0;
-const SCAN_STEP: f32 = 4.0;
+// `find_texture_slide` scan reach (`scan_distance = 5.f`, clamped to >= 5).
+const SCAN_STEP: f32 = 5.0;
 const MAX_SURFACE_NORMAL_Z: f32 = 0.7;
 
 const GROUND_TRACE_LENGTH: f32 = 2048.0;
 const GROUND_OFFSET: f32 = 8.0;
 const FORECAST_TICKS: usize = 2;
+const HOLD_MISS_GRACE_TICKS: u8 = 2;
 const FORECAST_PLANE_TOLERANCE: f32 = SCAN_STEP + 0.25;
 const FORECAST_PENETRATION_SLOP: f32 = 0.01;
 const SAME_SURFACE_PLANE_TOLERANCE: f32 = 0.5;
@@ -26,8 +28,10 @@ const TICK_INTERVAL: f32 = 1.0 / 64.0;
 const TRACE_MASK: u64 = 0x1c3003;
 const MIN_FORECAST_TANGENT_SPEED: f32 = 30.0;
 
-const SLIP_MIN_Z: f32 = -8.293333;
-const SLIP_MAX_Z: f32 = -5.628_95;
+// `pixel_hold` slip window (amphs pixel_surf_entry.hpp:54): the wall-slide
+// hover band where the lean side, magic selection and encoding apply.
+const SLIP_MIN_Z: f32 = -7.0;
+const SLIP_MAX_Z: f32 = -6.0;
 
 /// `pixel_surf_entry.hpp::pixel_hold_side_keep`: the tangent side stays sticky
 /// across commands of the same wall while it is within this many degrees of the
@@ -359,14 +363,48 @@ fn forecast_samples(
     let mut samples: [Option<SurfaceCandidate>; FORECAST_TICKS] = [None; FORECAST_TICKS];
     let mut probes = 0u64;
     let mut found = 0u64;
+    let pawn = Pawn::new(pawn_address);
+    let Some(bounds) = pawn.collision_bounds() else {
+        return (samples, probes, found);
+    };
+    let (mins, maxs) = super::bhop::engine_hull_bounds(pawn_address, bounds);
+    let mask = super::bhop::pawn_interact_mask(pawn_address);
+    let mut predicted_origin = origin;
+    let mut predicted_vel = velocity;
     for tick in 1..=FORECAST_TICKS {
-        let t = TICK_INTERVAL * tick as f32;
-        let predicted_origin = Vec3::new(
-            origin.x + velocity.x * t,
-            origin.y + velocity.y * t,
-            origin.z + velocity.z * t - 0.5 * gravity * t * t,
-        );
-        let predicted_vel = Vec3::new(velocity.x, velocity.y, velocity.z - gravity * t);
+        predicted_vel.z -= gravity * TICK_INTERVAL * 0.5;
+        let mut remaining = TICK_INTERVAL;
+        // Resolve contact before probing. An unconstrained arc runs inside a
+        // wall on the second tick and rejects the very wall we want to hold.
+        for _ in 0..2 {
+            probes += 1;
+            let delta = predicted_vel.scale(remaining);
+            let Some(hit) = trace::player_bbox_trace_with_mask(
+                predicted_origin,
+                delta,
+                mins,
+                maxs,
+                pawn_address,
+                mask,
+            ) else {
+                return (samples, probes, found);
+            };
+            if hit.all_solid || !hit.fraction.is_finite() || !(0.0..=1.0).contains(&hit.fraction) {
+                return (samples, probes, found);
+            }
+            predicted_origin = predicted_origin.add(delta.scale(hit.fraction));
+            if hit.fraction >= 1.0 {
+                break;
+            }
+            let normal = hit.normal.normalized();
+            if !finite_vec3(normal) || normal.length_sqr() < 0.99 {
+                return (samples, probes, found);
+            }
+            let into = predicted_vel.dot(normal).min(0.0);
+            predicted_vel = predicted_vel.sub(normal.scale(into));
+            remaining *= 1.0 - hit.fraction;
+        }
+        predicted_vel.z -= gravity * TICK_INTERVAL * 0.5;
         let candidate = scan_surfaces(
             predicted_origin,
             pawn_address,
@@ -425,14 +463,25 @@ fn forecast_contact(
         return None;
     }
     let t = dt * ticks as f32;
-    let predicted = origin
-        .add(velocity.scale(t))
-        .add(Vec3::new(0.0, 0.0, -0.5 * gravity * t * t));
-    let predicted_velocity = velocity.add(Vec3::new(0.0, 0.0, -gravity * t));
+    let mut predicted =
+        origin
+            .add(velocity.scale(t))
+            .add(Vec3::new(0.0, 0.0, -0.5 * gravity * t * t));
+    let mut predicted_velocity = velocity.add(Vec3::new(0.0, 0.0, -gravity * t));
     // Positive = still outside the wall on the approach side. Live trace
     // normals point outward toward the hull, so the probe direction gives
     // `normal · direction < 0` and contact geometry projects positive here.
-    let plane_distance = predicted.sub(plane.point).dot(unit);
+    let initial_distance = origin.sub(plane.point).dot(unit);
+    if initial_distance < -FORECAST_PENETRATION_SLOP || initial_distance > tolerance {
+        return None;
+    }
+    let mut plane_distance = predicted.sub(plane.point).dot(unit);
+    if plane_distance < 0.0 {
+        predicted = predicted.sub(unit.scale(plane_distance));
+        predicted_velocity =
+            predicted_velocity.sub(unit.scale(predicted_velocity.dot(unit).min(0.0)));
+        plane_distance = 0.0;
+    }
     (plane_distance >= -FORECAST_PENETRATION_SLOP
         && plane_distance <= tolerance
         && finite_vec3(predicted)
@@ -477,6 +526,7 @@ impl Default for SurfaceCandidate {
 #[derive(Clone, Copy, Default)]
 struct HoldLock {
     normal: Vec3,
+    point: Vec3,
     side: bool,
     valid: bool,
 }
@@ -489,6 +539,7 @@ struct PixelSurfState {
     active_this_tick: bool,
     hold: HoldLock,
     key: i32,
+    hold_miss_ticks: u8,
 }
 
 impl PixelSurfState {
@@ -499,6 +550,7 @@ impl PixelSurfState {
         self.active_this_tick = false;
         self.hold = HoldLock::default();
         self.key = -1;
+        self.hold_miss_ticks = 0;
     }
 }
 
@@ -509,10 +561,12 @@ static STATE: Mutex<PixelSurfState> = Mutex::new(PixelSurfState {
     active_this_tick: false,
     hold: HoldLock {
         normal: Vec3::new(0.0, 0.0, 0.0),
+        point: Vec3::new(0.0, 0.0, 0.0),
         side: false,
         valid: false,
     },
     key: -1,
+    hold_miss_ticks: 0,
 });
 
 /// Live pixelsurf counters so a surf test is measurable: how many bound ticks
@@ -534,11 +588,12 @@ static PS_SILENT: AtomicU64 = AtomicU64::new(0);
 static PS_HANDBACK: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-pub fn normalize_angle(mut angle: f32) -> f32 {
-    while angle > 180.0 {
+pub fn normalize_angle(angle: f32) -> f32 {
+    let mut angle = angle % 360.0;
+    if angle > 180.0 {
         angle -= 360.0;
     }
-    while angle < -180.0 {
+    if angle < -180.0 {
         angle += 360.0;
     }
     angle
@@ -590,9 +645,9 @@ pub(super) fn diagnostics() -> String {
     )
 }
 
-/// `pixel_surf_entry.hpp::pixel_hold` heading (steering half only; the W/A/S/D
-/// encoding is unused by our base-angle output). Chooses the wall tangent nearer
-/// the camera, keeps the side sticky while the wall is unchanged (within
+/// `pixel_surf_entry.hpp::pixel_hold` heading (steering half; the W/A/S/D
+/// encoding comes from `command_wish`). Chooses the wall tangent nearer the
+/// camera, keeps the side sticky while the wall is unchanged (within
 /// `PIXEL_HOLD_SIDE_KEEP`), leans the wish by `turn_angle` off that tangent, and
 /// takes the lean from the actual tangential velocity when there is some
 /// (`>= 5`), falling back to the view-relative test otherwise. Returns `None`
@@ -646,6 +701,35 @@ fn hold_heading(
         },
     );
     Some((target, side))
+}
+
+/// `pixel_surf_entry.hpp::pixel_hold` wish conversion: the pedal heading
+/// `target` with pure A (left=+1) or D (left=-1) gives the world wish
+/// `remainder(target + 90 * reference_left, 360)`.
+fn reference_wish_yaw(command_yaw: f32, surface_side: bool, slipping: bool) -> f32 {
+    normalize_angle(command_yaw + if surface_side ^ slipping { -90.0 } else { 90.0 })
+}
+
+/// Reference A/D pedal command (test helper): same world wish as
+/// `reference_wish_yaw`, expressed as a pure side move with the command yaw at
+/// the pedal heading.
+#[cfg(test)]
+fn reference_command(
+    wish_yaw: f32,
+    surface_side: bool,
+    slipping: bool,
+) -> (super::forecast::WishEncoding, f32) {
+    let left = if surface_side ^ slipping { -1.0 } else { 1.0 };
+    let yaw = normalize_angle(wish_yaw - left * 90.0);
+    (
+        super::forecast::WishEncoding {
+            forward: 0.0,
+            left,
+            yaw_delta: 0.0,
+            index: if left > 0.0 { 2 } else { 6 },
+        },
+        yaw,
+    )
 }
 
 fn scan_surfaces(
@@ -759,7 +843,9 @@ fn scan_surfaces(
     ) {
         Some((target_yaw, side)) => {
             best.normal = best_normal;
-            best.target_yaw = target_yaw;
+            // Reference output combines command yaw with a pure A/D pedal.
+            // Encode their resultant WORLD direction, not command yaw alone.
+            best.target_yaw = reference_wish_yaw(target_yaw, side, slipping);
             best.surface_side = side;
         }
         // Degenerate normal: report a miss so no steer is produced.
@@ -790,6 +876,12 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         was_active
     };
     PS_TICKS.fetch_add(1, Ordering::Relaxed);
+    if silent && !crate::misc::camera::silent_view_available() {
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
+        reset_detection();
+        note_handback(was_active);
+        return false;
+    }
 
     let Some(pawn) = (unsafe { Pawn::local() }) else {
         reset_detection();
@@ -869,73 +961,48 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         PS_CANDIDATE.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Bounded two-tick kinematic lookahead along the actual airborne arc. Every
-    // chosen wall — including one already found by the current scan — must
-    // persist on both future ticks, keep the same surface, and retain tangential
-    // speed along the wall.
+    // Commit real one-unit hull contacts immediately, as in the supplied
+    // controller. A free-flight arc cannot invalidate an existing wall hit.
+    // Forecasting is useful only while approaching the wall.
     let gravity = super::impls::strafe_physics(pawn).gravity;
-    let (samples, sample_probes, sample_found) = forecast_samples(
-        origin,
-        velocity,
-        gravity,
-        pawn.address,
-        current_yaw,
-        slipping,
-        turn_angle,
-        previous,
-    );
-    probes += sample_probes;
-    PS_CANDIDATE.fetch_add(sample_found, Ordering::Relaxed);
-    let persistent = persistent_surface(&samples);
     if best.found {
-        let plane = ContactPlane {
-            normal: best.normal,
-            point: best.point,
-        };
-        let accepted = persistent.is_some_and(|first| {
-            same_surface(&best, &first)
-                && forecast_ok(
-                    origin,
-                    velocity,
-                    gravity,
-                    plane,
-                    TICK_INTERVAL,
-                    FORECAST_TICKS,
-                    FORECAST_PLANE_TOLERANCE,
-                )
-        });
-        if accepted {
-            PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
-            PS_FOUND.fetch_add(1, Ordering::Relaxed);
-        } else {
-            PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
-            best = SurfaceCandidate::default();
-        }
-    } else if let Some(first) = persistent {
-        let plane = ContactPlane {
-            normal: first.normal,
-            point: first.point,
-        };
-        if forecast_ok(
+        PS_FOUND.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let (samples, sample_probes, sample_found) = forecast_samples(
             origin,
             velocity,
             gravity,
-            plane,
-            TICK_INTERVAL,
-            FORECAST_TICKS,
-            FORECAST_PLANE_TOLERANCE,
-        ) {
-            best = first;
-            PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
-            PS_FOUND.fetch_add(1, Ordering::Relaxed);
-        } else {
-            PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
+            pawn.address,
+            current_yaw,
+            slipping,
+            turn_angle,
+            previous,
+        );
+        probes += sample_probes;
+        PS_CANDIDATE.fetch_add(sample_found, Ordering::Relaxed);
+        if let Some(first) = persistent_surface(&samples) {
+            let plane = ContactPlane {
+                normal: first.normal,
+                point: first.point,
+            };
+            if forecast_ok(
+                origin,
+                velocity,
+                gravity,
+                plane,
+                TICK_INTERVAL,
+                FORECAST_TICKS,
+                FORECAST_PLANE_TOLERANCE,
+            ) {
+                best = first;
+                PS_FORECAST_OK.fetch_add(1, Ordering::Relaxed);
+                PS_FOUND.fetch_add(1, Ordering::Relaxed);
+            } else {
+                PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
+            }
         }
-    } else if samples.iter().any(Option::is_some) {
-        // Samples existed but did not form a persistent same-surface contact.
-        PS_FORECAST_REJECT.fetch_add(1, Ordering::Relaxed);
     }
-
+    let mut used_hold_grace = false;
     if !best.found {
         // Continuity probe for the same tick: keep the current airborne
         // velocity/gravity forecast and prior hold lock while moving the scan
@@ -949,6 +1016,14 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
                 && classify_normal(ground_trace.normal) == NormalClass::Floor
             {
                 let ground_distance = GROUND_TRACE_LENGTH * ground_trace.fraction;
+                if ground_distance
+                    > GROUND_OFFSET + velocity.z.abs() * TICK_INTERVAL * FORECAST_TICKS as f32
+                {
+                    PS_PROBES.fetch_add(probes, Ordering::Relaxed);
+                    reset_detection();
+                    note_handback(was_active);
+                    return false;
+                }
                 let grounded_origin = Vec3::new(
                     origin.x,
                     origin.y,
@@ -1007,6 +1082,37 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     }
     PS_PROBES.fetch_add(probes, Ordering::Relaxed);
 
+    // Keep the last confirmed wall for two ticks when a hull trace briefly
+    // drops a contact at an oblique edge. Rebuild the heading from the live
+    // velocity so the controller continues its angular correction instead of
+    // handing the tick back and restarting from scratch.
+    if !best.found {
+        if let Some(previous_hold) = previous.filter(|hold| hold.valid) {
+            let within_grace = STATE.lock().hold_miss_ticks < HOLD_MISS_GRACE_TICKS;
+            if within_grace {
+                if let Some((target_yaw, side)) = hold_heading(
+                    previous_hold.normal,
+                    velocity,
+                    current_yaw,
+                    slipping,
+                    turn_angle,
+                    Some(previous_hold),
+                ) {
+                    best = SurfaceCandidate {
+                        target_yaw: reference_wish_yaw(target_yaw, side, slipping),
+                        normal: previous_hold.normal,
+                        point: previous_hold.point,
+                        surface_side: side,
+                        found: true,
+                        ..SurfaceCandidate::default()
+                    };
+                    used_hold_grace = true;
+                    PS_FOUND.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     let dropping = velocity.z <= -NOTIFY_REARM_SPEED;
     if !best.found {
         let mut state = STATE.lock();
@@ -1015,15 +1121,33 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
             state.notified = false;
         }
         state.last_z = velocity.z;
-        // The wall lock only survives while a wall keeps being scanned.
-        state.hold = HoldLock::default();
-        state.key = -1;
+        if was_active && state.hold.valid && state.hold_miss_ticks < HOLD_MISS_GRACE_TICKS {
+            state.hold_miss_ticks = state.hold_miss_ticks.saturating_add(1);
+        } else {
+            state.hold_miss_ticks = 0;
+            state.hold = HoldLock::default();
+            state.key = -1;
+        }
         drop(state);
         note_handback(was_active);
         return false;
     }
 
-    let Some((encoding, command_yaw)) = command_wish(best.target_yaw, current_yaw, previous_key)
+    // `pixel_hold`: the sticky key only carries over while the same wall is
+    // held (`same_wall ? previous->key : -1`); a new wall re-picks the key
+    // nearest the camera.
+    let sticky_key = if previous.is_some_and(|p| {
+        let len = best.normal.x.hypot(best.normal.y);
+        let prev_len = p.normal.x.hypot(p.normal.y);
+        len > 0.1
+            && prev_len > 0.1
+            && (best.normal.x * p.normal.x + best.normal.y * p.normal.y) > 0.99 * len * prev_len
+    }) {
+        previous_key
+    } else {
+        -1
+    };
+    let Some((encoding, command_yaw)) = command_wish(best.target_yaw, current_yaw, sticky_key)
     else {
         PS_FAILS.fetch_add(1, Ordering::Relaxed);
         let mut state = STATE.lock();
@@ -1074,9 +1198,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         (IN_MOVELEFT, encoding.left > 0.0),
         (IN_MOVERIGHT, encoding.left < 0.0),
     ] {
-        if active {
-            movement_ok &= cmd.set_button(bit, true);
-        }
+        movement_ok &= cmd.set_button(bit, active);
     }
     if !movement_ok {
         // Best-effort rollback of the fields we can restore; never report
@@ -1110,10 +1232,16 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         state.active_this_tick = true;
         state.hold = HoldLock {
             normal: best.normal,
+            point: best.point,
             side: best.surface_side,
             valid: true,
         };
         state.key = encoding.index;
+        state.hold_miss_ticks = if used_hold_grace {
+            state.hold_miss_ticks.saturating_add(1)
+        } else {
+            0
+        };
     }
     if silent {
         crate::misc::camera::request_silent_view();
@@ -1127,6 +1255,37 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_side_pedal_and_encoded_world_wish_are_equivalent() {
+        for yaw in [-179.0f32, -90.0, 0.0, 90.0, 179.0] {
+            for surface_side in [false, true] {
+                for slipping in [false, true] {
+                    let left: f32 = if surface_side ^ slipping { -1.0 } else { 1.0 };
+                    let radians = yaw.to_radians();
+                    let reference = Vec3::new(-radians.sin() * left, radians.cos() * left, 0.0);
+                    let wish = reference_wish_yaw(yaw, surface_side, slipping);
+                    let (pedal, reference_yaw) = reference_command(wish, surface_side, slipping);
+                    assert_eq!(pedal.forward, 0.0);
+                    assert_eq!(pedal.left, left);
+                    assert!(normalize_angle(reference_yaw - yaw).abs() < 0.001);
+                    for camera_yaw in [-135.0, 0.0, 63.0, 179.0] {
+                        let (key, command) = command_wish(wish, camera_yaw, -1).unwrap();
+                        let (sin, cos) = command.to_radians().sin_cos();
+                        let encoded = Vec3::new(
+                            cos * key.forward - sin * key.left,
+                            sin * key.forward + cos * key.left,
+                            0.0,
+                        )
+                        .normalized();
+                        assert!(encoded.dot(reference) > 0.9999);
+                    }
+                }
+            }
+        }
+        assert!(normalize_angle(f32::INFINITY).is_nan());
+        assert!((-180.0..=180.0).contains(&normalize_angle(1e30)));
+    }
 
     #[test]
     fn normalize_angle_wraps_into_signed_range() {
@@ -1258,13 +1417,17 @@ mod tests {
             0.01,
         )
         .is_none());
-        // Crossing to the far side of the plane is penetration, not contact,
-        // even inside the live scan-range tolerance.
+        // A wall already beyond the live scan range at the start of the
+        // forecast is rejected, even when the motion would cross its plane.
+        let far = ContactPlane {
+            point: Vec3::new(SCAN_STEP + 2.0, 0.0, 0.0),
+            ..wall
+        };
         assert!(forecast_contact(
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(100.0, 50.0, 0.0),
             800.0,
-            gap,
+            far,
             1.0 / 64.0,
             2,
             FORECAST_PLANE_TOLERANCE,
@@ -1307,6 +1470,7 @@ mod tests {
         // the first and it is still within pixel_hold_side_keep of the camera.
         let previous = HoldLock {
             normal: Vec3::new(1.0, 0.0, 0.0),
+            point: Vec3::default(),
             side: true,
             valid: true,
         };
@@ -1424,7 +1588,7 @@ mod tests {
         // outward normal -X is 2 units outside the hull and inside live range.
         let live_wall = ContactPlane {
             normal: Vec3::new(-1.0, 0.0, 0.0),
-            point: Vec3::new(2.0, 0.0, 0.0),
+            point: Vec3::new(0.5, 0.0, 0.0),
         };
         let live_contact = forecast_contact(
             Vec3::new(0.0, 0.0, 0.0),
@@ -1436,13 +1600,22 @@ mod tests {
             FORECAST_PLANE_TOLERANCE,
         )
         .expect("outside approach side accepted at live tolerance");
-        assert!((live_contact.plane_distance - 2.0).abs() < 1e-4);
-        // Wall reached only on the first forecast tick (x=1.5625 outside x=2,
-        // then x=3.125 on tick 2) is rejected even at the live scan tolerance.
+        assert!((live_contact.plane_distance - 0.5).abs() < 1e-4);
+        // Inward movement reaches the wall on tick two and slides along it;
+        // the collision-constrained forecast must not simulate penetration.
         let onward = live_wall;
-        assert!(!forecast_ok(
+        assert!(forecast_ok(
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(100.0, 50.0, 0.0),
+            800.0,
+            onward,
+            dt,
+            FORECAST_TICKS,
+            FORECAST_PLANE_TOLERANCE,
+        ));
+        assert!(!forecast_ok(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(-200.0, 50.0, 0.0),
             800.0,
             onward,
             dt,
@@ -1571,6 +1744,7 @@ mod tests {
             state.key = 7;
             state.hold = HoldLock {
                 normal: Vec3::new(-1.0, 0.0, 0.0),
+                point: Vec3::default(),
                 side: true,
                 valid: true,
             };

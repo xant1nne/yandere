@@ -321,6 +321,7 @@ pub fn clear_tiles() {
 }
 
 pub fn diag_summary() -> String {
+    let pending = QUEUE.try_lock().map_or(0, |q| q.uploads.len());
     let gpu_tiles = GPU
         .try_lock()
         .map_or(0, |g| g.as_ref().map_or(0, |p| p.tiles.len()));
@@ -329,7 +330,7 @@ pub fn diag_summary() -> String {
     let hooked =
         OM_ORIGINAL.load(Ordering::Relaxed) != 0 && OM_UAV_ORIGINAL.load(Ordering::Relaxed) != 0;
     format!(
-        "hooks={hooked} tiles={gpu_tiles} drawn={drawn} passes={passes} om={} uav={} vp={} trans={} tskip={} binds={} trig={} dcalls={} dbusy={} fskip={} nodev={} gpufail={} notiles={} norte={} upfail={} drained={}",
+        "hooks={hooked} pending={pending} tiles={gpu_tiles} drawn={drawn} passes={passes} om={} uav={} vp={} trans={} tskip={} binds={} trig={} dcalls={} dbusy={} fskip={} nodev={} gpufail={} notiles={} norte={} upfail={} drained={}",
         OM_HOOK_CALLS.load(Ordering::Relaxed),
         OM_UAV_HOOK_CALLS.load(Ordering::Relaxed),
         VP_HOOK_CALLS.load(Ordering::Relaxed),
@@ -479,6 +480,30 @@ pub unsafe fn install_hook(context: &ID3D11DeviceContext) {
     let raw = context.as_raw() as usize;
     if raw == 0 {
         return;
+    }
+    if let Some(vtable) = yandere_core::memory::read_ptr(raw) {
+        let installed = [
+            (
+                OM_SET_RENDER_TARGETS_SLOT,
+                hk_om_set_render_targets as *const () as usize,
+            ),
+            (
+                OM_SET_RENDER_TARGETS_AND_UAVS_SLOT,
+                hk_om_set_render_targets_and_uavs as *const () as usize,
+            ),
+            (
+                RS_SET_VIEWPORTS_SLOT,
+                hk_rs_set_viewports as *const () as usize,
+            ),
+        ]
+        .iter()
+        .all(|&(slot, detour)| {
+            yandere_core::memory::read::<usize>(vtable + slot * std::mem::size_of::<usize>())
+                == Some(detour)
+        });
+        if installed {
+            return;
+        }
     }
     // The game may dispatch through ID3D11DeviceContext1..4. They usually share
     // the base vtable, but some runtimes expose distinct derived vtables; patch
@@ -1365,4 +1390,62 @@ unsafe extern "system" fn hk_rs_set_viewports(
         }
     }
     call(this, num_viewports, viewports);
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+
+    #[test]
+    fn snow_hooks_follow_restored_d3d11_context_state() {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let context = context.unwrap();
+            let device1: ID3D11Device1 = device.cast().unwrap();
+            let context1: ID3D11DeviceContext1 = context.cast().unwrap();
+            let mut state = None;
+            device1
+                .CreateDeviceContextState(
+                    0,
+                    &[D3D_FEATURE_LEVEL_11_0],
+                    D3D11_SDK_VERSION,
+                    &ID3D11Device::IID,
+                    None,
+                    Some(&mut state),
+                )
+                .unwrap();
+            let before = OM_HOOK_CALLS.load(Ordering::Relaxed);
+            install_hook(&context);
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            let mut previous = None;
+            context1.SwapDeviceContextState(state.as_ref().unwrap(), Some(&mut previous));
+            install_hook(&context);
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            context1.SwapDeviceContextState(previous.as_ref().unwrap(), None);
+            install_hook(&context);
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            let observed = OM_HOOK_CALLS.load(Ordering::Relaxed) - before;
+            shutdown();
+            assert!(
+                observed >= 3,
+                "OM calls bypassed snow after context-state restore: {observed}"
+            );
+        }
+    }
 }

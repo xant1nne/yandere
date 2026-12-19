@@ -250,6 +250,8 @@ pub struct Weapon {
     spread: Option<Spread>,
     pub ballistics: Ballistics,
     pub ready: bool,
+    pub(crate) identity: u32,
+    pub(crate) cycling: bool,
     pub tick: i32,
     recoil: f32,
     definition: i16,
@@ -377,6 +379,8 @@ impl Weapon {
                 spread,
                 ballistics,
                 ready,
+                identity: handle,
+                cycling: clip > 0 && !reload,
                 tick,
                 recoil,
                 definition,
@@ -493,6 +497,8 @@ mod tests {
             bullets: 1,
             // No native entry point is callable in this test.
             client: 0,
+            identity: 1,
+            cycling: true,
         };
         assert!(weapon.offset(0).is_none());
         assert!(weapon

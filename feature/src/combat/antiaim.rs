@@ -12,15 +12,21 @@ use yandere_core::{
 
 const IN_ATTACK2: u64 = 1 << 11;
 const PITCH_LIMIT: f32 = 89.0;
+const COMMAND_INTERVAL: f64 = 1.0 / 64.0;
+const MAX_SPIN_SPEED: f32 = 1440.0;
 static POSES: AtomicU64 = AtomicU64::new(0);
+static DELTA_REBUILT: AtomicU64 = AtomicU64::new(0);
+static DELTA_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 pub fn diagnostics() -> String {
     let config = yandere_core::state()
         .try_settings()
         .map(|settings| settings.combat.antiaim.clone());
     format!(
-        "aa poses={} aa_cfg={:?}",
+        "aa poses={} delta=[rebuilt:{} skipped:{}] aa_cfg={:?}",
         POSES.swap(0, Ordering::Relaxed),
+        DELTA_REBUILT.swap(0, Ordering::Relaxed),
+        DELTA_SKIPPED.swap(0, Ordering::Relaxed),
         config
     )
 }
@@ -77,7 +83,7 @@ pub fn apply_with_tick(
 pub fn apply_with_tick_ex(
     cmd: UserCmd,
     state: &GameState,
-    _before: Option<crate::movement::MovementTick>,
+    before: Option<crate::movement::MovementTick>,
     allow_primary_attack: bool,
 ) {
     let Some(target) = desired(cmd, state, allow_primary_attack) else {
@@ -87,11 +93,66 @@ pub fn apply_with_tick_ex(
     // Match neverlose (`usercmd::write_angles`) and wallbang (`antiaim::correct_movement`):
     // rewrite the held directional button word only on the ground so airborne keys keep
     // steering strafe; corrected axes/rotated subtick events still preserve world movement.
-    let grounded = unsafe { Pawn::local() }
-        .and_then(|pawn| pawn.flags())
-        .is_some_and(|flags| flags & yandere_core::usercmd::FL_ONGROUND != 0);
-    if cmd.set_antiaim_angles_grounded(target, true, grounded) {
-        POSES.fetch_add(1, Ordering::Relaxed);
+    let grounded = unsafe { Pawn::local() }.is_some_and(|pawn| {
+        before.and_then(|tick| tick.grounded_for(pawn.address)) == Some(true)
+            || pawn
+                .flags()
+                .is_some_and(|flags| flags & yandere_core::usercmd::FL_ONGROUND != 0)
+    });
+    let native_axes = (cmd.forward_move(), cmd.side_move());
+    let native_yaw = cmd.view_angles().map(|v| v.yaw);
+    if !cmd.set_antiaim_angles_grounded(target, true, grounded) {
+        return;
+    }
+    POSES.fetch_add(1, Ordering::Relaxed);
+    rebuild_analog_delta(cmd, native_axes, native_yaw, target.yaw);
+}
+
+/// Neverlose `fix_movement`/`write_move` (usercmd.cpp:346-372): the server builds
+/// the move from subtick deltas applied on top of the axes the previous command
+/// left in `CPlayer_MovementServices`, so rotating those deltas in place does
+/// not rotate the actual move — with a changed yaw the player walks toward the
+/// fake angle and loses speed (jittery/stuck movement with spinning AA). The
+/// in-place rotation the angle write just performed is replaced by one analog
+/// delta carrying the fully rotated wish against the previous command's axes.
+/// Purely best-effort: on any unavailable input the in-place rotation stays.
+fn rebuild_analog_delta(
+    cmd: UserCmd,
+    native_axes: (f32, f32),
+    native_yaw: Option<f32>,
+    wire_yaw: f32,
+) {
+    let Some(old_yaw) = native_yaw.filter(|v| v.is_finite()) else {
+        return;
+    };
+    if !wire_yaw.is_finite()
+        || !native_axes.0.is_finite()
+        || !native_axes.1.is_finite()
+        || yandere_core::math::angle_diff(wire_yaw, old_yaw).abs() < 0.001
+        || (native_axes.0.abs() < 1e-4 && native_axes.1.abs() < 1e-4)
+    {
+        return;
+    }
+    let Some((forward, side)) =
+        yandere_core::math::correct_movement(native_axes.0, native_axes.1, old_yaw, wire_yaw)
+    else {
+        return;
+    };
+    let limit = forward.abs().max(side.abs()).max(1.0);
+    let moved = (forward / limit, side / limit);
+    let Some(previous) = crate::movement::movement_services_state()
+        .map(|st| (st.forward, st.left))
+        .filter(|(f, s)| f.is_finite() && s.is_finite())
+    else {
+        DELTA_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    // The base axes were already rotated by the angle write with the same
+    // formula; only the subtick deltas need the absolute-delta rebuild.
+    if cmd.movement_trajectory(&[moved], previous) {
+        DELTA_REBUILT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DELTA_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -201,13 +262,13 @@ pub(crate) fn desired(
         None
     };
     let held = |key: u16| key != 0 && key <= 0xff && yandere_core::input::key_down(key);
-    let mut aim = angles(
-        &cfg,
-        view,
-        target_yaw,
-        held(cfg.left_key),
-        held(cfg.right_key),
-    )?;
+    let left = cfg.manual_left || held(cfg.left_key);
+    let right = cfg.manual_right || held(cfg.right_key);
+    let mut aim = angles(&cfg, view, target_yaw, left, right)?;
+    if cfg.spin && left == right {
+        aim.yaw += spin_offset(cmd.command_number(), cfg.spin_speed)?;
+        aim = aim.normalized();
+    }
     if cfg.jitter {
         let airborne = pawn
             .flags()
@@ -223,9 +284,33 @@ pub(crate) fn desired(
     Some(aim)
 }
 
+fn spin_offset(command: i64, speed: f32) -> Option<f32> {
+    if command <= 0 || !speed.is_finite() {
+        return None;
+    }
+    // f64 avoids long-session f32 precision loss. Replaying a command always
+    // produces the same phase, so duplicate CreateMove calls cannot speed it up.
+    Some(
+        ((command as f64 * COMMAND_INTERVAL * speed.clamp(-MAX_SPIN_SPEED, MAX_SPIN_SPEED) as f64)
+            .rem_euclid(360.0)) as f32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spin_is_command_stable_bounded_and_reversible() {
+        assert_eq!(spin_offset(64, 180.0), Some(180.0));
+        assert_eq!(spin_offset(128, 180.0), Some(0.0));
+        assert_eq!(spin_offset(32, -180.0), Some(270.0));
+        assert_eq!(spin_offset(1, f32::INFINITY), None);
+        assert_eq!(spin_offset(0, 180.0), None);
+        let phase = spin_offset(100_000_000, 73.0).unwrap();
+        assert!((0.0..360.0).contains(&phase));
+        assert_eq!(spin_offset(100_000_000, 73.0), Some(phase));
+    }
 
     #[test]
     fn zero_down_and_backward_follow_modes_independently_of_mouse_pitch_and_target() {

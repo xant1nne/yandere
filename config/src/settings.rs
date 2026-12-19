@@ -372,6 +372,9 @@ pub struct ViewmodelSettings {
     /// x, y, z, fov — same layout as the C++ viewmodel offset helper.
     pub offset: [f32; 4],
     pub thirdperson: bool,
+    pub camera_smoothing: bool,
+    /// Visual camera response time; command/aim angles remain immediate.
+    pub camera_smoothing_seconds: f32,
     pub tp_dist: f32,
     pub tp_hull: f32,
     /// Overlay/input layout:/`fov_value`: world FOV override (not while scoped).
@@ -435,6 +438,8 @@ impl Default for ViewmodelSettings {
             fov: 68.0,
             offset: [0.0, 0.0, 0.0, 68.0],
             thirdperson: false,
+            camera_smoothing: false,
+            camera_smoothing_seconds: 0.06,
             tp_dist: 120.0,
             tp_hull: 6.0,
             fov_override: false,
@@ -469,7 +474,7 @@ impl Default for ViewmodelSettings {
 #[serde(default)]
 pub struct TracerSettings {
     pub bullet_tracers: bool,
-    /// 0 = line, 1 = Yandere (menu accent with heart outlines).
+    /// 0 beam, 1 Yandere hearts, 2 laser, 3 pulse, 4 lightning.
     pub tracer_style: usize,
     pub tracer_width: f32,
     pub tracer_lifetime: f32,
@@ -733,6 +738,8 @@ pub struct MovementSettings {
     pub last_input_priority: bool,
     pub fast_ladder: bool,
     pub super_toss: bool,
+    /// Legacy Auto Peek controls. Not shown or used at runtime any more;
+    /// `finalize_binds` migrates them into `combat.quickpeek` once.
     pub auto_peek: bool,
     pub auto_peek_bind: MovementBind,
     /// 0 = On Shot, 1 = Default.
@@ -958,6 +965,8 @@ pub struct PostProcessSettings {
     pub motion_blur: bool,
     pub motion_blur_strength: f32,
     pub motion_blur_forward: bool,
+    pub motion_blur_shutter: f32,
+    pub motion_blur_max_pixels: f32,
 }
 
 impl Default for PostProcessSettings {
@@ -985,6 +994,8 @@ impl Default for PostProcessSettings {
             motion_blur: false,
             motion_blur_strength: 0.8,
             motion_blur_forward: true,
+            motion_blur_shutter: 180.0,
+            motion_blur_max_pixels: 32.0,
         }
     }
 }
@@ -1315,6 +1326,10 @@ pub struct AntiAimSettings {
     /// 0 backward, 1 at target.
     pub yaw_mode: usize,
     pub yaw_offset: f32,
+    /// Continuous command-indexed rotation; independent of render frame rate.
+    pub spin: bool,
+    /// Degrees per second, negative values rotate clockwise.
+    pub spin_speed: f32,
     pub jitter: bool,
     /// 0 offset, 1 center, 2 random, 3 four-way.
     pub jitter_style: usize,
@@ -1339,6 +1354,8 @@ impl Default for AntiAimSettings {
             custom_pitch: 0.0,
             yaw_mode: 0,
             yaw_offset: 0.0,
+            spin: false,
+            spin_speed: 180.0,
             jitter: false,
             jitter_style: 0,
             jitter_range: 0.0,
@@ -1354,10 +1371,21 @@ impl Default for AntiAimSettings {
     }
 }
 
+/// Neverlose-style Quick Peek Assist: save the anchor before a peek, draw it,
+/// retreat to it on a confirmed shot (or bind release) with an optional auto
+/// stop and duck assist. Replaces the separate legacy Auto Peek feature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuickPeekSettings {
     pub enabled: bool,
+    /// Optional arm bind. `key == 0` keeps the assist always armed.
+    pub bind: MovementBind,
+    /// Start returning after a confirmed shot.
+    pub retreat_on_shot: bool,
+    /// Actively stop movement on arrival instead of releasing input.
+    pub auto_stop: bool,
+    /// Hold duck while peeking out (neverlose Duck Peek Assist).
+    pub duck_peek: bool,
     pub color: [u8; 4],
     pub retrack_color: [u8; 4],
 }
@@ -1366,6 +1394,10 @@ impl Default for QuickPeekSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            bind: MovementBind::default(),
+            retreat_on_shot: true,
+            auto_stop: false,
+            duck_peek: false,
             color: [120, 180, 255, 160],
             retrack_color: [255, 120, 120, 160],
         }
@@ -1989,11 +2021,17 @@ mod hide_onshot_profile_tests {
         let old: AntiAimSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(old.enabled);
         assert!(!old.hide_shots);
+        assert!(!old.spin);
+        assert_eq!(old.spin_speed, 180.0);
         let mut config = old;
         config.hide_shots = true;
+        config.spin = true;
+        config.spin_speed = -360.0;
         let encoded = serde_json::to_vec(&config).unwrap();
         let decoded: AntiAimSettings = serde_json::from_slice(&encoded).unwrap();
         assert!(decoded.hide_shots);
+        assert!(decoded.spin);
+        assert_eq!(decoded.spin_speed, -360.0);
         assert!(decoded.enabled);
     }
 }

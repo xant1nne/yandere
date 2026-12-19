@@ -313,6 +313,7 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
 /// Snaps the view angles to the nearest lineup while the aim bind is held.
 /// Called from the CreateMove pipeline (game thread).
 pub fn apply_aim(cmd: UserCmd, state: &GameState) {
+    yandere_core::state::set_nade_aim_bind_activity(false);
     if cmd.base() == 0 {
         return;
     }
@@ -330,6 +331,7 @@ pub fn apply_aim(cmd: UserCmd, state: &GameState) {
     if !latch.active(cfg.aim_bind.key, cfg.aim_bind.mode) {
         return;
     }
+    yandere_core::state::set_nade_aim_bind_activity(true);
     drop(latch);
 
     let Some(map) = yandere_core::engine::map_name() else {

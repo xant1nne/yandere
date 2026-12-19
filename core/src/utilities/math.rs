@@ -217,11 +217,22 @@ pub type Mat4 = [f32; MATRIX_SIZE];
 // Буквальный порт данного сниппета: row-major 4x4, w из последней строки, Y negated.
 #[inline]
 pub fn w2s(m: &[f32; MATRIX_SIZE], p: Vec3, sw: f32, sh: f32) -> Option<Vec2> {
+    if !sw.is_finite()
+        || !sh.is_finite()
+        || sw <= 1.0
+        || sh <= 1.0
+        || !m.iter().all(|value| value.is_finite())
+        || !p.x.is_finite()
+        || !p.y.is_finite()
+        || !p.z.is_finite()
+    {
+        return None;
+    }
     let w = m[12] * p.x + m[13] * p.y + m[14] * p.z + m[15];
     if w < W2S_MIN_W {
         return None;
     }
     let sx = (sw * 0.5) + ((m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]) / w) * (sw * 0.5);
     let sy = (sh * 0.5) - ((m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]) / w) * (sh * 0.5);
-    Some(Vec2::new(sx, sy))
+    (sx.is_finite() && sy.is_finite()).then_some(Vec2::new(sx, sy))
 }

@@ -272,7 +272,17 @@ fn evaluate_at(state: &GameState, tick: u32, shot_tick: Option<i32>) -> Decision
                 state.snapshot().local_ping,
             )
         } else {
-            0
+            // Autonomous ping compensation (same rule as the movement lagcomp):
+            // the live pose trails the server by the one-way delay, so even with
+            // the group toggle off the scan horizon extends by the ping part
+            // once it reaches two ticks (~32 ms RTT). Standing targets cost
+            // nothing: a zero forecast delta is skipped inside the scan.
+            let ticks = super::lagcomp::ping_ticks(state.snapshot().local_ping);
+            if ticks >= 2 {
+                ticks
+            } else {
+                0
+            }
         },
         backtrack_ticks: if group.backtrack {
             group

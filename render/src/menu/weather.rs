@@ -91,7 +91,6 @@ pub(super) fn draw(
         ui.heading(dl, "3D Ground Snow", s);
         ui.checkbox(dl, "Enable 3D ground snow", &mut a.deep_snow, s);
         if a.deep_snow {
-            ui.text(dl, &crate::deep_snow::diag_summary(), s.text_dim, 0.80);
             let mut strength = snow_strength(a);
             if ui.combo(dl, "Snow strength", &mut strength, &SNOW_STRENGTHS, s) {
                 let (depth, ground, drifts) = SNOW_PRESETS[strength.min(SNOW_PRESETS.len() - 1)];

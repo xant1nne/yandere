@@ -25,6 +25,8 @@ const SET_VIEW_ANGLES_RVA: usize = 0xB7B9C0;
 const GET_VIEW_ANGLES_RVA: usize = 0xB6BA70;
 const CVAR_REFRESH: Duration = Duration::from_millis(250);
 const CAMERA_MARGIN: f32 = 2.0;
+const CAMERA_MAX_GAP_SECONDS: f32 = 0.25;
+const CAMERA_COLLISION_RECOVER_SECONDS: f32 = 0.08;
 type ViewFn = unsafe extern "system" fn(usize, usize);
 type SyncAnglesFn = unsafe extern "system" fn(usize, i32);
 type GetAnglesFn = unsafe extern "system" fn(usize, i32) -> usize;
@@ -96,7 +98,12 @@ pub(crate) fn cancel_silent_view() {
 /// Preservation is requested by an actual producer, never by an enabled toggle.
 pub fn begin_command(cmd: UserCmd) {
     PRESERVE_REQUESTED.store(false, Ordering::Release);
-    if let (Some(input), Some(view)) = (modules::csgo_input(), cmd.view_angles()) {
+    if let (Some(input), Some(view)) = (
+        modules::csgo_input(),
+        native_mouse_view()
+            .map(|(_, view)| view)
+            .or_else(|| cmd.view_angles()),
+    ) {
         MOUSE_VIEW.lock().capture(input, view);
         VIEW_CAPTURES.fetch_add(1, Ordering::Relaxed);
     }
@@ -115,6 +122,96 @@ struct ThirdPersonSaved {
 }
 static THIRD_PERSON: Mutex<Option<ThirdPersonSaved>> = Mutex::new(None);
 static LAST_CVARS: Mutex<Option<Instant>> = Mutex::new(None);
+static VIEW_CONFIG: Mutex<Option<yandere_config::settings::ViewmodelSettings>> = Mutex::new(None);
+
+fn camera_config(state: &GameState) -> Option<yandere_config::settings::ViewmodelSettings> {
+    let current = state
+        .try_settings()
+        .map(|settings| settings.visual.viewmodel.clone());
+    let mut cached = VIEW_CONFIG.lock();
+    if let Some(current) = current {
+        *cached = Some(current);
+    }
+    cached.clone()
+}
+
+#[derive(Default)]
+struct VisualCamera {
+    pawn: usize,
+    thirdperson: bool,
+    at: Option<Instant>,
+    angles: QAngle,
+}
+static VISUAL_CAMERA: Mutex<VisualCamera> = Mutex::new(VisualCamera {
+    pawn: 0,
+    thirdperson: false,
+    at: None,
+    angles: QAngle {
+        pitch: 0.0,
+        yaw: 0.0,
+        roll: 0.0,
+    },
+});
+static CAMERA_DISTANCE: Mutex<Option<(usize, f32, Instant)>> = Mutex::new(None);
+
+fn ease_angles(previous: QAngle, target: QAngle, dt: f32, response: f32) -> QAngle {
+    let blend = 1.0 - (-dt / response.clamp(0.01, 0.25)).exp();
+    QAngle::new(
+        previous.pitch + (target.pitch - previous.pitch) * blend,
+        normalize_deg(previous.yaw + normalize_deg(target.yaw - previous.yaw) * blend),
+        0.0,
+    )
+}
+
+fn visual_camera_view(
+    pawn: usize,
+    target: QAngle,
+    cfg: &yandere_config::settings::ViewmodelSettings,
+) -> QAngle {
+    let now = Instant::now();
+    let mut previous = VISUAL_CAMERA.lock();
+    let dt = previous
+        .at
+        .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+    let smooth = cfg.camera_smoothing
+        && cfg.camera_smoothing_seconds.is_finite()
+        && previous.pawn == pawn
+        && pawn != 0
+        && previous.thirdperson == cfg.thirdperson
+        && dt > 0.0
+        && dt < CAMERA_MAX_GAP_SECONDS;
+    let angles = if smooth {
+        ease_angles(previous.angles, target, dt, cfg.camera_smoothing_seconds)
+    } else {
+        target
+    };
+    *previous = VisualCamera {
+        pawn,
+        thirdperson: cfg.thirdperson,
+        at: Some(now),
+        angles,
+    };
+    angles
+}
+
+fn recover_camera_distance(pawn: usize, target: f32) -> f32 {
+    let now = Instant::now();
+    let mut previous = CAMERA_DISTANCE.lock();
+    let distance = match *previous {
+        Some((owner, distance, at)) if owner == pawn && target > distance => {
+            let dt = now.saturating_duration_since(at).as_secs_f32();
+            if dt < CAMERA_MAX_GAP_SECONDS {
+                distance
+                    + (target - distance) * (1.0 - (-dt / CAMERA_COLLISION_RECOVER_SECONDS).exp())
+            } else {
+                target
+            }
+        }
+        _ => target,
+    };
+    *previous = Some((pawn, distance, now));
+    distance
+}
 
 pub fn real_view() -> Option<(usize, QAngle)> {
     let input = modules::csgo_input()?;
@@ -158,10 +255,13 @@ pub fn write_real_view(angles: QAngle) -> bool {
 
 /// Capture mouse input independently of the feature-modified command frame.
 pub fn capture_input_view() {
-    if PRESERVE_REQUESTED.load(Ordering::Acquire) {
+    if modules::build_supported() != Some(true) {
         return;
     }
-    if let (Some(input), Some((_, view))) = (modules::csgo_input(), native_mouse_view()) {
+    if let (Some(input), Some((_, view))) = (
+        modules::csgo_input(),
+        modules::csgo_input().and_then(mouse_store_at),
+    ) {
         MOUSE_VIEW.lock().capture(input, view);
         VIEW_CAPTURES.fetch_add(1, Ordering::Relaxed);
     }
@@ -174,7 +274,7 @@ fn native_mouse_view() -> Option<(usize, QAngle)> {
     let input = modules::csgo_input()?;
     let base = modules::module_base("client.dll")?;
     let get: GetAnglesFn = unsafe { std::mem::transmute(base + GET_VIEW_ANGLES_RVA) };
-    selected_mouse_view(input, get)
+    mouse_store_at(input).or_else(|| selected_mouse_view(input, get))
 }
 
 fn selected_mouse_view(input: usize, get: GetAnglesFn) -> Option<(usize, QAngle)> {
@@ -185,7 +285,6 @@ fn selected_mouse_view(input: usize, get: GetAnglesFn) -> Option<(usize, QAngle)
         .then_some((address, QAngle::new(raw[0], raw[1], raw[2])))
 }
 
-#[cfg(test)]
 fn mouse_store_at(input: usize) -> Option<(usize, QAngle)> {
     // Build 14202 getter 0xB6BA70 selects B58[(B50-1)*0x440]+0x430
     // when a frame exists, and only otherwise falls back to this store.
@@ -290,6 +389,7 @@ unsafe fn restore_mouse_view(
 }
 
 fn restore_thirdperson() {
+    *CAMERA_DISTANCE.lock() = None;
     if let Some(saved) = THIRD_PERSON.lock().take() {
         // A saved override must be restored even after the runtime gate closes.
         unsafe {
@@ -299,11 +399,12 @@ fn restore_thirdperson() {
     }
 }
 
-fn normalize_deg(mut angle: f32) -> f32 {
-    while angle > 180.0 {
+fn normalize_deg(angle: f32) -> f32 {
+    let mut angle = angle % 360.0;
+    if angle > 180.0 {
         angle -= 360.0;
     }
-    while angle < -180.0 {
+    if angle < -180.0 {
         angle += 360.0;
     }
     angle
@@ -349,9 +450,10 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
     // Use the active mouse frame consistently with AA and the surface crosshair.
     let input_view = real_view().map(|(_, angles)| angles);
     let preserve_camera = mutation::is_allowed() && PRESERVE_REQUESTED.load(Ordering::Acquire);
-    let thirdperson_requested = yandere_core::state()
-        .try_settings()
-        .is_some_and(|s| s.visual.viewmodel.thirdperson);
+    // The menu holds the settings write lock while sliders/input update.
+    // Contention is not a request to reset the camera to first-person.
+    let cfg = camera_config(&yandere_core::state());
+    let thirdperson_requested = cfg.as_ref().is_some_and(|cfg| cfg.thirdperson);
     // Observe actual model state before camera isolation touches any eye angles.
     // This is diagnostic only: never substitute a cosmetic pose for server state.
     if preserve_camera || thirdperson_requested {
@@ -428,17 +530,20 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
         restore_thirdperson();
         return;
     }
-    let state = yandere_core::state();
-    let Some(settings) = state.try_settings() else {
-        restore_thirdperson();
+    let Some(cfg) = cfg else {
         return;
     };
-    let cfg = settings.visual.viewmodel.clone();
-    drop(settings);
-    let real_angles = input_view;
-    if cfg.no_visual_recoil || (preserve_camera && !cfg.thirdperson) {
+    let camera_pawn = Pawn::local().map_or(0, |pawn| pawn.address);
+    let real_angles = input_view
+        .or_else(|| {
+            memory::read::<[f32; 3]>(setup + VIEW_SETUP_VIEW_ANGLE)
+                .filter(|angles| angles.iter().all(|v| v.is_finite()))
+                .map(|angles| QAngle::new(angles[0], angles[1], angles[2]))
+        })
+        .map(|angles| visual_camera_view(camera_pawn, angles, &cfg));
+    if cfg.thirdperson || cfg.camera_smoothing || cfg.no_visual_recoil || preserve_camera {
         if let Some(view) = real_angles {
-            let punch = if cfg.no_visual_recoil {
+            let punch = if cfg.no_visual_recoil || cfg.thirdperson {
                 QAngle::default()
             } else {
                 native_view_punch().unwrap_or_default()
@@ -471,21 +576,38 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
                     let delta = Vec3::new(cp * cy, cp * sy, -sp).scale(-dist);
                     let mut fraction = 1.0f32;
                     if trace::available() {
-                        if let Some(hit) =
+                        let radius = if cfg.tp_hull.is_finite() {
+                            cfg.tp_hull.clamp(0.0, 24.0)
+                        } else {
+                            6.0
+                        };
+                        let hit = if radius > 0.0 {
+                            trace::hull_trace_checked(
+                                eye,
+                                delta,
+                                Vec3::new(-radius, -radius, -radius),
+                                Vec3::new(radius, radius, radius),
+                                pawn.address,
+                                trace::MASK_SOLID,
+                            )
+                        } else {
                             trace::trace_checked(eye, delta, pawn.address, trace::MASK_SOLID)
-                        {
+                        };
+                        if let Some(hit) = hit {
                             if hit.fraction < 1.0 {
-                                let radius = if cfg.tp_hull.is_finite() {
-                                    cfg.tp_hull.clamp(0.0, 24.0)
-                                } else {
+                                fraction = if hit.all_solid {
                                     0.0
+                                } else {
+                                    (hit.fraction - CAMERA_MARGIN / dist).max(0.0)
                                 };
-                                fraction =
-                                    (hit.fraction - (CAMERA_MARGIN + radius) / dist).max(0.0);
                             }
                         }
                     }
-                    if guard.write(setup + VIEW_SETUP_ORIGIN, eye.add(delta.scale(fraction))) {
+                    let distance = recover_camera_distance(pawn.address, dist * fraction);
+                    if guard.write(
+                        setup + VIEW_SETUP_ORIGIN,
+                        eye.add(delta.scale(distance / dist)),
+                    ) {
                         if let Some(input) = modules::csgo_input() {
                             let mut saved = THIRD_PERSON.lock();
                             if saved.is_none() {
@@ -501,7 +623,7 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
                             if saved.as_ref().is_some_and(|v| v.input == input) {
                                 if guard.write(
                                     input + CSGO_INPUT_CAMERA_OFFSET,
-                                    [view.pitch, view.yaw, dist],
+                                    [view.pitch, view.yaw, distance],
                                 ) {
                                     thirdperson_applied =
                                         guard.write(input + CSGO_INPUT_IN_THIRDPERSON, 1u8);
@@ -579,6 +701,8 @@ pub fn shutdown() {
     super::surface_crosshair::shutdown_scope();
     VIEW_ISOLATED.store(false, Ordering::Release);
     *MOUSE_VIEW.lock() = MouseViewSnapshot::default();
+    *VIEW_CONFIG.lock() = None;
+    *VISUAL_CAMERA.lock() = VisualCamera::default();
     for hook in HOOKS.lock().drain(..) {
         unsafe {
             hook.restore();
@@ -593,6 +717,37 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_easing_uses_short_yaw_arc_and_is_frame_rate_independent() {
+        let target = QAngle::new(30.0, -179.0, 0.0);
+        let initial = QAngle::new(0.0, 179.0, 0.0);
+        let step = ease_angles(initial, target, 0.01, 0.06);
+        assert!(normalize_deg(step.yaw - initial.yaw) > 0.0);
+        assert!(normalize_deg(step.yaw - initial.yaw) < 2.0);
+        let simulate = |fps: u32| {
+            let mut view = initial;
+            for _ in 0..fps {
+                view = ease_angles(view, target, 1.0 / fps as f32, 0.2);
+            }
+            view
+        };
+        assert!(angle_distance(simulate(60), simulate(240)) < 0.001);
+    }
+
+    #[test]
+    fn menu_settings_contention_keeps_last_camera_configuration() {
+        let state = GameState::new();
+        state.settings_mut().visual.viewmodel.thirdperson = true;
+        assert!(camera_config(&state).unwrap().thirdperson);
+        let mut editing = state.settings_mut();
+        editing.visual.viewmodel.tp_dist = 140.0;
+        assert!(camera_config(&state).unwrap().thirdperson);
+        drop(editing);
+        assert_eq!(camera_config(&state).unwrap().tp_dist, 140.0);
+        state.settings_mut().visual.viewmodel.thirdperson = false;
+        assert!(!camera_config(&state).unwrap().thirdperson);
+    }
     use yandere_config::offsets::CSGO_INPUT_LIVE_VIEW_ANGLES;
     const ACTIVE_TEST_VIEW: usize = 0x430;
     #[test]

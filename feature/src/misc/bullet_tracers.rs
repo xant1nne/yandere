@@ -1,4 +1,4 @@
-// Config: confirmed local fire/impact events, bounded read-only overlay.
+// Config: confirmed local events, bounded overlay + opt-in native particles.
 // No offsets; event accessors are verified in votes.rs for build 14201.
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -13,6 +13,189 @@ const MAX_TRACE_DISTANCE: f32 = 32768.0;
 const DEFAULT_LIFETIME: f32 = 1.0;
 const MUZZLE_FORWARD_OFFSET: f32 = 18.0;
 const MUZZLE_DOWN_OFFSET: f32 = 4.5;
+const MAX_NATIVE_EFFECTS: usize = 96;
+const NATIVE_EVENT_WINDOW: Duration = Duration::from_millis(120);
+const NATIVE_BURST_LIFETIME: f32 = 0.18;
+const NATIVE_BURST_RAYS: usize = 6;
+
+#[derive(Clone, Copy)]
+struct NativeEffect {
+    id: u32,
+    at: Instant,
+    lifetime: f32,
+}
+struct NativePool {
+    manager: usize,
+    local: usize,
+    watermark: Option<Instant>,
+    effects: [Option<NativeEffect>; MAX_NATIVE_EFFECTS],
+}
+static NATIVE: Mutex<NativePool> = Mutex::new(NativePool {
+    manager: 0,
+    local: 0,
+    watermark: None,
+    effects: [None; MAX_NATIVE_EFFECTS],
+});
+
+impl NativePool {
+    fn beam(
+        &mut self,
+        start: Vec3,
+        end: Vec3,
+        color: [u8; 4],
+        width: f32,
+        lifetime: f32,
+        now: Instant,
+    ) {
+        let Some(slot) = self.effects.iter_mut().find(|slot| slot.is_none()) else {
+            return;
+        };
+        let color = Vec3::new(color[0] as f32, color[1] as f32, color[2] as f32);
+        if let Some(id) = crate::world::weather::lightning_beam(start, end, color, width) {
+            *slot = Some(NativeEffect {
+                id,
+                at: now,
+                lifetime,
+            });
+        }
+    }
+
+    fn burst(&mut self, point: Vec3, color: [u8; 4], strength: f32, now: Instant) {
+        for i in 0..NATIVE_BURST_RAYS {
+            let angle = i as f32 * std::f32::consts::TAU / NATIVE_BURST_RAYS as f32;
+            let end = point
+                .add(Vec3::new(angle.cos(), angle.sin(), 0.35 + i as f32 * 0.08).scale(strength));
+            self.beam(point, end, color, 0.35, NATIVE_BURST_LIFETIME, now);
+        }
+    }
+}
+
+/// Runs alongside the existing particle pipeline, outside event and overlay
+/// callbacks. Resource epochs discard stale handles without touching freed managers.
+pub(crate) fn native_frame(state: &GameState, manager: usize, valid: bool, epoch_changed: bool) {
+    let Some(settings) = state.try_settings() else {
+        return;
+    };
+    let cfg = settings.visual.tracers.clone();
+    let allowed = settings.misc.allow_writes && yandere_core::mutation::is_allowed();
+    drop(settings);
+    let Some(snapshot) = state.try_snapshot() else {
+        return;
+    };
+    let local = snapshot.local_address;
+    drop(snapshot);
+    let now = Instant::now();
+    let mut native = NATIVE.lock();
+    if epoch_changed || manager != native.manager || !valid {
+        native.effects.fill(None);
+        native.watermark = Some(now);
+    }
+    native.manager = manager;
+    let wanted = valid
+        && manager != 0
+        && allowed
+        && (cfg.bullet_tracers || cfg.bullet_impacts || cfg.hit_effect);
+    let local_changed = native.local != local;
+    native.local = local;
+    for slot in &mut native.effects {
+        if slot.is_some_and(|effect| {
+            !wanted
+                || local_changed
+                || now.saturating_duration_since(effect.at).as_secs_f32() >= effect.lifetime
+        }) {
+            if let Some(effect) = slot.take() {
+                crate::world::weather::destroy_lightning(effect.id);
+            }
+        }
+    }
+    if !wanted || local_changed {
+        native.watermark = Some(now);
+        return;
+    }
+    let Some(pool) = POOL.try_lock() else {
+        return;
+    };
+    if pool.local != local {
+        native.watermark = Some(now);
+        return;
+    }
+    let fresh = |at: Instant| {
+        at <= now
+            && native.watermark.is_none_or(|last| at > last)
+            && now.saturating_duration_since(at) <= NATIVE_EVENT_WINDOW
+    };
+    let mut traces = [None; MAX_TRACES];
+    let mut impacts = [None; MAX_TRACES];
+    let mut hits = [None; MAX_HITS];
+    for (out, trace) in traces
+        .iter_mut()
+        .zip(pool.traces.iter().filter(|t| fresh(t.at)))
+    {
+        *out = Some(*trace);
+    }
+    for (out, impact) in impacts
+        .iter_mut()
+        .zip(pool.impacts.iter().flatten().filter(|t| fresh(t.at)))
+    {
+        *out = Some(*impact);
+    }
+    for (out, hit) in hits
+        .iter_mut()
+        .zip(pool.hits.iter().flatten().filter(|t| fresh(t.at)))
+    {
+        *out = Some(*hit);
+    }
+    drop(pool);
+    native.watermark = Some(now);
+    if cfg.bullet_tracers && matches!(cfg.tracer_style, 0 | 2) {
+        let width_scale = if cfg.tracer_style == 2 { 0.15 } else { 0.35 };
+        let width = if cfg.tracer_width.is_finite() {
+            cfg.tracer_width.clamp(0.5, 4.0) * width_scale
+        } else {
+            0.5
+        };
+        let lifetime = if cfg.tracer_lifetime.is_finite() {
+            cfg.tracer_lifetime.clamp(0.1, 3.0)
+        } else {
+            DEFAULT_LIFETIME
+        };
+        for trace in traces.into_iter().flatten() {
+            native.beam(
+                trace.start,
+                trace.end,
+                cfg.tracer_color,
+                width,
+                lifetime,
+                now,
+            );
+        }
+    }
+    if cfg.bullet_impacts && cfg.bullet_impact_type == 0 {
+        for impact in impacts.into_iter().flatten() {
+            native.burst(impact.point, cfg.bullet_impact_color, 7.0, now);
+        }
+    }
+    if cfg.hit_effect {
+        for hit in hits.into_iter().flatten() {
+            if let Some(point) = hit.world_pos {
+                native.burst(point, cfg.hit_color, if hit.kill { 14.0 } else { 9.0 }, now);
+            }
+        }
+    }
+}
+
+pub(crate) fn native_shutdown() {
+    let mut native = NATIVE.lock();
+    if native.manager != 0 && native.manager == crate::world::weather::manager_token() {
+        for effect in native.effects.iter().flatten() {
+            crate::world::weather::destroy_lightning(effect.id);
+        }
+    }
+    native.effects.fill(None);
+    native.manager = 0;
+    native.local = 0;
+    native.watermark = None;
+}
 #[derive(Clone, Copy)]
 struct Fire {
     eye: Vec3,
@@ -374,7 +557,17 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
         }
     }
     if config.hit_marker {
+        let latest = hits.iter().flatten().map(|hit| hit.at).max();
         for hit in hits.into_iter().flatten() {
+            // Screen confirmation represents the latest hit once; older
+            // contacts may retain their world markers without stacking at center.
+            let mode = if Some(hit.at) == latest {
+                config.hit_marker_type
+            } else if config.hit_marker_type == 0 {
+                continue;
+            } else {
+                1
+            };
             let age = now.saturating_duration_since(hit.at).as_secs_f32();
             yandere_render::tracers::draw_hitmarker(
                 dl,
@@ -382,7 +575,7 @@ pub fn draw(dl: &mut DrawList, state: &GameState) {
                 viewport,
                 hit.world_pos,
                 age,
-                config.hit_marker_type,
+                mode,
                 config.hit_color,
                 hit.headshot,
                 hit.kill,

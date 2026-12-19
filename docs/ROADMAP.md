@@ -6,16 +6,78 @@ Earlier offline/community test reports are historical. The latest user-reported
 environment is an **HvH public server, approximately 30 ms ping**; this is not a
 controlled server-side acceptance test.
 
-## Frozen surface (do not touch)
+## Current scope (updated 2026-12-19)
 
-- **Menu + loader**: stay visually 1:1 with the reference. No new tabs, no Lua.
-- **ESP**: keep ours as-is. Not part of the port.
-- Six tabs: Legitbot, Players, Visuals, Skins, Misc, Config.
-- Existing controls may be bound to settings and their persistence corrected without
-  changing the layout, labels, tabs or visual style. Any new control or visual change
-  is outside this frozen surface and requires explicit approval.
+- The user explicitly authorized a fundamental menu reorganization, superseding
+  the earlier menu freeze and six-tab requirement. Current tabs are **Combat,
+  Visuals, Movement, Inventory, Settings**. No Lua is requested.
+- Loader visual redesign and replacing the existing ESP remain outside this task.
+- Preserve existing configuration and feature controls when regrouping them.
+  Earlier frozen-menu notes below describe historical constraints only.
 
 ## Current status (honest)
+
+### Latest delivery and remaining acceptance (2026-12-19)
+
+This section supersedes conflicting status, menu layout, test counts and deployment
+notes in the dated snapshots below. Source changes and local checks are complete
+for this delivery; **the latest executable was not launched in CS2**. Reported
+gameplay failures remain open until the corresponding live retest passes.
+
+| Area | Implemented in this delivery | Remaining acceptance |
+|---|---|---|
+| Menu | Five top-level tabs; Weather inside World; dedicated Movement; nested Camera pages; two settings-lock deadlocks removed; scroll/preview routing corrected | Exercise every route, binds and configuration persistence in game |
+| Movement / Pixel Surf / edges | Opposite movement bits cleared; one-unit surf scan; pure A/D plus command-yaw output matching the supplied reference; bounded hull forecast; exclusive movement ownership; edge posture and scan ordering corrected | Sustained wall hold, corners, landing/takeoff and camera stability; no unexpected stops |
+| Camera | Physical view separated from command angles; third-person settings cached through lock contention; collision recovery and optional visual angle smoothing | Open/close menu in third person, collide with walls, then surf; no first-person flashes or camera kicks |
+| Air pickup / autostop | Between-shot braking requires readiness previously observed for the same pawn and weapon handle; deployment/reload excluded | Pick up weapons in air with Rage enabled; verify horizontal speed and subsequent shot behavior |
+| AA / hide shots / lag records | Optional spin and manual controls; grounded/airborne movement synchronization; shot-angle preservation; duplicate forecast curvature removed | Runtime regression; hide shots remains experimental angle separation, with no verified server concealment or authoritative rewind |
+| Quick Peek / hotkeys | Legacy-bind migration, latch retention and return-state fixes; exclusive movement takes priority; HUD uses live toggle activity | Hold/toggle/release, shot return, skipped ticks and surf/edge interaction |
+| World effects / audio | Five tracer styles, native particle bursts with bounded lifetime, revised impacts/hit feedback, head-centered hat, plume wings and cached hit audio | Visual/audio review, map changes, effect cleanup and custom WAV playback |
+| Motion | Optional visual camera easing; shutter/pixel controls; 17-tap blur shader; Cinematic preset | Gameplay image quality, HUD protection, GPU cost and behavior across frame rates |
+| 3D ground snow | Hook installation follows the active/restored D3D11 context; pending-upload diagnostics; context-swap regression check | Actual CS2 scene drawing, depth/occlusion, map transitions and performance |
+
+**Menu map:**
+
+- **Combat:** Rage, Legit, Anti-aim.
+- **Visuals:** Enemies, Teammates, World, Effects, Camera.
+  World contains **Environment / Weather / Grenades**; precipitation and ground
+  snow belong to Weather. Effects groups bullet trails/impacts and hit feedback/audio.
+  Camera contains **View & cosmetics / Image & motion / Removals & scope**;
+  color grading, smoothing, motion blur and Cinematic preset belong to Image & motion.
+- **Movement:** Assists & binds, Recorder; Quick Peek stays with movement assists.
+- **Inventory:** Guns, Knives, Gloves, Agents.
+- **Settings:** Interface, Configs.
+
+**Release evidence:** `build.bat` rebuilt the payload and loader. The release loader,
+`dist\yandere.exe` and `C:\Users\dmitr\OneDrive\Desktop\yandere.exe` matched by
+SHA-256 at delivery. The dist and Desktop copies were rechecked for this roadmap
+update: **25,728,000 bytes**, timestamp **2026-12-19 11:20:52 +02:00**, SHA-256
+`87EB6700266111CD10B2460C7696EF30187B41F3F29A34509FF7E2A67201D141`.
+The previous locked-Desktop-copy blocker is resolved. No new build was needed for
+this documentation update.
+
+**Local validation at delivery:** fmt, locked/offline workspace check, workspace
+tests and all-target clippy completed; **348 tests passed, 4 ignored**. Existing
+compiler/clippy warnings remain. `git diff --check` passed. The updated blur HLSL
+was compiled to the checked-in shader blob. An offline World-menu preview was
+inspected. The D3D11 WARP test observes hook callbacks across context swaps and
+restoration; it does **not** establish that snow geometry is drawn in CS2.
+
+**Next acceptance pass, in order:**
+
+1. Retest third-person/menu transitions and physical camera isolation with surf
+   enabled; capture camera and movement diagnostics around any remaining kick.
+2. Retest sustained surf and edges, ordinary landing/AA movement, airborne weapon
+   pickup and Quick Peek conflicts; compare speed and publication outcomes.
+3. Check ground-snow upload/draw/pass counters and actual ground coverage/depth.
+   CPU-built tiles or successful hook callbacks alone do not pass this check.
+4. Review tracer styles, particles, hat/wings, impacts, hit sounds and Cinematic
+   preset in motion, including cleanup and frame-time impact.
+5. Complete menu/configuration regression and the controlled combat timing/pose
+   checks already tracked under R1. Local forecasts are not server rewind.
+
+The wider M2–M9 port inventory remains open where its requested functionality or
+runtime evidence is absent; this delivery does not mark those phases complete.
 
 ### Deep audit (2026-12-18, pre-fix snapshot; source + local artifacts)
 
@@ -453,7 +515,7 @@ analysis only. No controlled in-game acceptance is claimed.
   historical hitbox poses), and RTT lead is not a server rewind. Tests for this
   horizon now live in `lagcomp.rs` and cover bounds and ping scaling.
 
-### Current priorities and evidence (2026-12-18)
+### Historical priorities and evidence (2026-12-18)
 
 This dated update supersedes conflicting 2026-12-12 status statements below.
 Those older reports and the remaining port inventory are retained as history.
@@ -513,8 +575,8 @@ Implemented in the current working tree, with runtime acceptance still open:
 
 Pre-fix snapshot validation, re-confirmed by the deep audit above: fmt,
 workspace check, workspace tests and all-target clippy passed (existing warnings);
-**304 tests passed, 4 ignored**. See the latest "Release verification" block
-above for the current count (**330 passed, 4 ignored**); earlier 304/320/327
+**304 tests passed, 4 ignored**. See "Latest delivery and remaining acceptance"
+above for the current count (**348 passed, 4 ignored**); earlier 304/320/327/330
 snapshots are historical. At that earlier snapshot the release
 was built and copied to `OneDrive\Desktop\yandere.exe`; its SHA-256 matched
 `dist\yandere.exe` at the time:
@@ -634,7 +696,7 @@ All phases below remain open until their acceptance evidence is recorded.
 | M7 | backbuffer postprocess plus deep-snow scene RTV/depth/MSAA pass exist | remaining requested scene passes and in-game results |
 | M8 | shader exposure and motion blur exist; frost and exposure-volume implementation not found | remaining implementation and runtime results |
 | M9 | thunder playback uses WinMM/MCI; requested rain-loop / Media Foundation / XAudio2 path not found | rain-loop implementation, playback and resource cleanup |
-| M10 | 2026-12-18 code checks passed; release deployed with matching hashes (see current update) | full runtime regression; deployment alone is not acceptance |
+| M10 | 2026-12-19 local checks: 348 passed, 4 ignored; release and OneDrive Desktop copy match (see latest delivery) | full runtime regression; deployment alone is not acceptance |
 
 No live game check or deployment was performed in the 2026-12-12 audit. Source existence is
 recorded only to prevent already-written code from being mistaken for missing code.
@@ -907,7 +969,7 @@ runtime acceptance open) - **NEW** (file to create; needs explicit approval per
 | `project\core\features\features.hpp` | `feature\src\lib.rs` + `feature\src\*\mod.rs` | reuse |
 | pattern scanner / module cache | `core\src\utilities\pattern.rs`, `modules.rs` | reuse |
 | memory read/write (`vmem`) | `core\src\utilities\memory.rs`, `mutation.rs` | reuse |
-| menu / HUD frame + widgets | `render\src\menu\*`, `render\src\widgets\*` | **frozen 1:1** |
+| menu / HUD frame + widgets | `render\src\menu\*`, `render\src\widgets\*` | authorized menu regrouping implemented 2026-12-19; runtime regression open |
 | settings/UI state | `config\src\settings.rs`, `ui_state.rs`, `storage.rs` | extend |
 | D3D11 device/Present/Resize + SRV capture | `render\src\backend\dx11.rs`, `hooks.rs`, `srv_capture.rs` | extend |
 | D3D11 post-fx passes + shader store | `render\src\backend\postprocess.rs`, `shaders.rs`, `shader_calls.rs` | extend/NEW |
@@ -955,7 +1017,7 @@ runtime acceptance open) - **NEW** (file to create; needs explicit approval per
 | `features\world\sky_lightning.hpp` | `feature\src\world\lightning.rs` | extend |
 | `features\world\impl\scene.cpp` (shader params) | `feature\src\world\scene.rs`, `shader_calls.rs` | extend |
 | `tools\worldfx\content\particles\**` (embedded) | `resources\src\weather_particles.rs` | extend |
-| weather menu UI | `render\src\menu\weather.rs` | existing-control settings/persistence only; visual surface frozen |
+| weather menu UI | `render\src\menu\weather.rs` | World -> Weather; authorized layout changes implemented, runtime acceptance open |
 
 ### A.3 - M3 Scene material override + World material + Snow cover / wet
 
