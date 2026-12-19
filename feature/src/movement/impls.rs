@@ -43,6 +43,11 @@ const MOVETYPE_LADDER: u8 = 9;
 /// `movement_wish_keys` key index driven last command by the edge guide (-1 =
 /// none); keeps the movement key sticky so it does not alternate tick to tick.
 static EDGE_KEY: AtomicI32 = AtomicI32::new(-1);
+static EDGE_TICKS: AtomicU64 = AtomicU64::new(0);
+static EDGE_FRESH: AtomicU64 = AtomicU64::new(0);
+static EDGE_HELD: AtomicU64 = AtomicU64::new(0);
+static EDGE_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static EDGE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps edgebug in exclusive control while the incremental edge scan misses
 /// one or two frames. A fresh scan replaces the lock; grounded/dead states clear it.
@@ -906,7 +911,7 @@ pub fn strafe_diagnostics() -> String {
         })
         .unwrap_or_default();
     format!(
-        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} {} | legacy_native_{} | {} {} {} | {}",
+        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} edge=[ticks:{} fresh:{} held:{} fallback:{} writes:{}] {} | legacy_native_{} | {} {} {} | {}",
         mutation::is_allowed(),
         game_has_input_focus(),
         yandere_render::menu::is_menu_open(),
@@ -923,6 +928,11 @@ pub fn strafe_diagnostics() -> String {
         crate::cvar::read_command_number("sv_airaccelerate"),
         crate::cvar::read_command_number("sv_air_max_wishspeed"),
         f32::from_bits(STRAFE_MAX_SPEED.load(Ordering::Relaxed)),
+        EDGE_TICKS.swap(0, Ordering::Relaxed),
+        EDGE_FRESH.swap(0, Ordering::Relaxed),
+        EDGE_HELD.swap(0, Ordering::Relaxed),
+        EDGE_FALLBACK.swap(0, Ordering::Relaxed),
+        EDGE_WRITES.swap(0, Ordering::Relaxed),
         impulse_probe(),
         yandere_core::prediction::diagnostics(),
         super::bhop::diagnostics(),
@@ -2602,6 +2612,7 @@ pub fn on_create_move_with_tick(
 
     // 3. Edge Guide / Edgebug: exclusive when steering onto a ledge.
     if edge_guide {
+        EDGE_TICKS.fetch_add(1, Ordering::Relaxed);
         let previous = EDGE_KEY.load(Ordering::Relaxed);
         EDGE_KEY.store(-1, Ordering::Relaxed);
         if let Some(pawn) = live_pawn() {
@@ -2629,6 +2640,7 @@ pub fn on_create_move_with_tick(
                     );
                     let mut lock = EDGE_GUIDE_LOCK.lock();
                     if let Some(found) = fresh {
+                        EDGE_FRESH.fetch_add(1, Ordering::Relaxed);
                         *lock = Some(EdgeGuideLock {
                             direction: found.direction,
                             duck: found.duck,
@@ -2636,6 +2648,7 @@ pub fn on_create_move_with_tick(
                         });
                         Some(found)
                     } else if let Some(mut held) = *lock {
+                        EDGE_HELD.fetch_add(1, Ordering::Relaxed);
                         // No wall-clock cutoff: keep the plan while airborne and
                         // let the next live forecast replace it or the state gate
                         // (ground/death) clear it.
@@ -2647,6 +2660,7 @@ pub fn on_create_move_with_tick(
                             score: f32::NEG_INFINITY,
                         })
                     } else {
+                        EDGE_FALLBACK.fetch_add(1, Ordering::Relaxed);
                         // Do not leave the enabled edge controller idle while
                         // the incremental world scan is still warming up.
                         // Preserve the current air direction and duck so a
@@ -2666,6 +2680,7 @@ pub fn on_create_move_with_tick(
                     }
                 };
                 if let Some(guide) = guide {
+                    EDGE_WRITES.fetch_add(1, Ordering::Relaxed);
                     if let Some(key) = super::forecast::encode_world_direction(
                         guide.direction,
                         camera.yaw,
