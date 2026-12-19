@@ -209,7 +209,8 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, lag: Option<SelfForecast>) -> boo
                     if !hit.all_solid && hit.fraction < 1.0 && hit.normal.z >= FLOOR_NORMAL {
                         let dist = fall * hit.fraction;
                         if let Some(frac) = predict_landing_fraction(vel.z, gravity, dist) {
-                            let when = super::impls::quantize_1_64(frac)
+                            // Never press jump before the predicted contact.
+                            let when = super::impls::ceil_1_64(frac)
                                 .clamp(TICK_INTERVAL, 1.0 - TICK_INTERVAL);
                             if cmd.write_bhop_jump(true, Some(when)) {
                                 LANDING_JUMP_THIS_TICK.store(true, Ordering::Release);

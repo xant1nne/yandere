@@ -1250,6 +1250,7 @@ pub fn edge(
             }
         }
     }
+    let mut fallback = None;
     for &(rank, edge) in &top[..top_count] {
         if let Some(plan) = plan_edge_approach(&edge, origin, velocity, mins, maxs, physics, pawn) {
             return Some(Guide {
@@ -1261,8 +1262,29 @@ pub fn edge(
                 score: plan.slack - rank,
             });
         }
+        // A strict presim can miss for one tick even when the lip is reachable.
+        // Keep a provisional steer so the next tick can replace it.
+        if fallback.is_none() {
+            let mut tangent = edge.b.sub(edge.a);
+            tangent.z = 0.0;
+            let length = tangent.x.hypot(tangent.y);
+            if length.is_finite() && length > 2.0 {
+                tangent = tangent.scale(1.0 / length);
+                let along = origin.sub(edge.a).dot(tangent).clamp(1.0, length - 1.0);
+                let closest = edge.a.add(tangent.scale(along));
+                let delta = Vec3::new(closest.x - origin.x, closest.y - origin.y, 0.0);
+                let wish = delta.normalized();
+                if wish.x.hypot(wish.y) > 0.001 {
+                    fallback = Some(Guide {
+                        direction: wish,
+                        duck: true,
+                        score: -rank,
+                    });
+                }
+            }
+        }
     }
-    None
+    fallback
 }
 
 /// Steers into a nearby wall with a small tangential component while falling.
@@ -1283,14 +1305,16 @@ pub fn pixel_surf(origin: Vec3, velocity: Vec3, pawn: usize) -> Option<Guide> {
         if hit.fraction >= 1.0 || hit.normal.z.abs() > 0.1 {
             continue;
         }
-        let toward = hit.normal.scale(-1.0);
+        // Trace normals point back toward the player. Never add an inward
+        // component here: it makes entry correction climb into the wall.
+        let away = hit.normal;
         let tangent = Vec3::new(-hit.normal.y, hit.normal.x, 0.0);
         let sign = if velocity.dot(tangent) >= 0.0 {
             1.0
         } else {
             -1.0
         };
-        let guide = toward.add(tangent.scale(sign * 0.15)).normalized();
+        let guide = away.scale(0.15).add(tangent.scale(sign)).normalized();
         let score = 1.0 - hit.fraction;
         if best.is_none_or(|g| score > g.score) {
             best = Some(Guide {
