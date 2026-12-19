@@ -2657,21 +2657,6 @@ pub fn on_create_move_with_tick(
                         previous,
                     ) {
                         EDGE_KEY.store(key.index, Ordering::Relaxed);
-                        let command = QAngle::new(camera.pitch, camera.yaw + key.yaw_delta, 0.0);
-                        if cmd.write_base_view_angles_only(command) {
-                            crate::misc::camera::request_silent_view();
-                            cmd.clear_analog_movement_events();
-                            cmd.set_forward_move(key.forward);
-                            cmd.set_side_move(key.left);
-                            cmd.clear_button_events(IN_DUCK);
-                            cmd.set_button(IN_DUCK, guide.duck);
-                            cmd.clear_button_events(IN_JUMP);
-                            cmd.set_button(IN_JUMP, false);
-                            yandere_core::state::set_movement_activity(false, true, false);
-                            cmd.sync_movement_buttons();
-                            cmd.mark_base_movement_owner();
-                            return true;
-                        }
                     }
                     let (f, l) = super::forecast::movement_for_world(guide.direction, camera.yaw);
                     cmd.set_forward_move(f);

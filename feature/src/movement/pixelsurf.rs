@@ -3,7 +3,7 @@
 use parking_lot::Mutex;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
-use yandere_core::math::{QAngle, Vec3};
+use yandere_core::math::Vec3;
 
 use yandere_core::mutation::MutationGuard;
 use yandere_core::pawn::Pawn;
@@ -960,7 +960,6 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     }
 
     let speed = (velocity.x * velocity.x + velocity.y * velocity.y).sqrt();
-    let current_pitch = angles.pitch;
     let current_yaw = normalize_angle(angles.yaw);
     let slipping = velocity.z >= SLIP_MIN_Z && velocity.z <= SLIP_MAX_Z;
     let turn_angle = turn_angle_for_speed(speed, slipping);
@@ -1219,7 +1218,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     } else {
         -1
     };
-    let Some((encoding, command_yaw)) = command_wish(best.target_yaw, current_yaw, sticky_key)
+    let Some(encoding) = command_wish(best.target_yaw, current_yaw, sticky_key).map(|(key, _)| key)
     else {
         PS_FAILS.fetch_add(1, Ordering::Relaxed);
         let mut state = STATE.lock();
@@ -1243,32 +1242,26 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         (surf_ticks, notified)
     };
 
-    let previous_angles = cmd.view_angles();
-    let target_angles = QAngle::new(current_pitch, command_yaw, 0.0);
-    if !cmd.write_base_view_angles_only(target_angles) {
-        PS_FAILS.fetch_add(1, Ordering::Relaxed);
-        let mut state = STATE.lock();
-        state.active_this_tick = false;
-        state.hold = HoldLock::default();
-        state.key = -1;
-        drop(state);
-        note_handback(was_active);
-        return false;
-    }
+    // Never steer by writing view angles: that path moves the camera and makes
+    // the surf correction climb into the target hitbox. The wish is world-space
+    // and is projected onto the player's current view yaw as movement axes.
+    let wish_radians = best.target_yaw.to_radians();
+    let world_wish = Vec3::new(wish_radians.cos(), wish_radians.sin(), 0.0);
+    let (forward, side) = super::forecast::movement_for_world(world_wish, current_yaw);
     let previous_forward = cmd.forward_move();
     let previous_side = cmd.side_move();
     let mut movement_ok = cmd.clear_analog_movement_events();
-    movement_ok &= cmd.set_forward_move(encoding.forward);
-    movement_ok &= cmd.set_side_move(encoding.left);
+    movement_ok &= cmd.set_forward_move(forward);
+    movement_ok &= cmd.set_side_move(side);
     let movement_buttons = IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
     // Replace only directional bits/events; jump, crouch and other user input
     // edges stay untouched.
     cmd.clear_button_events(movement_buttons);
     for (bit, active) in [
-        (IN_FORWARD, encoding.forward > 0.0),
-        (IN_BACK, encoding.forward < 0.0),
-        (IN_MOVELEFT, encoding.left > 0.0),
-        (IN_MOVERIGHT, encoding.left < 0.0),
+        (IN_FORWARD, forward > 0.0),
+        (IN_BACK, forward < 0.0),
+        (IN_MOVELEFT, side > 0.0),
+        (IN_MOVERIGHT, side < 0.0),
     ] {
         movement_ok &= cmd.set_button(bit, active);
     }
@@ -1281,9 +1274,6 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         // and button-event cleanup itself is void/best-effort).
         let _ = cmd.set_forward_move(previous_forward);
         let _ = cmd.set_side_move(previous_side);
-        if let Some(previous_angles) = previous_angles {
-            let _ = cmd.write_base_view_angles_only(previous_angles);
-        }
         PS_FAILS.fetch_add(1, Ordering::Relaxed);
         let mut state = STATE.lock();
         state.active_this_tick = false;
@@ -1316,7 +1306,6 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         };
     }
     if silent {
-        crate::misc::camera::request_silent_view();
         PS_SILENT.fetch_add(1, Ordering::Relaxed);
     }
 
