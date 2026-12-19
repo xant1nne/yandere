@@ -44,6 +44,18 @@ const MOVETYPE_LADDER: u8 = 9;
 /// none); keeps the movement key sticky so it does not alternate tick to tick.
 static EDGE_KEY: AtomicI32 = AtomicI32::new(-1);
 
+/// Keeps edgebug in exclusive control while the incremental edge scan misses
+/// one or two frames. A fresh scan replaces the lock; grounded/dead states clear it.
+#[derive(Clone, Copy)]
+struct EdgeGuideLock {
+    direction: Vec3,
+    duck: bool,
+    misses: u8,
+}
+
+static EDGE_GUIDE_LOCK: Mutex<Option<EdgeGuideLock>> = Mutex::new(None);
+const EDGE_GUIDE_REACQUIRE_TICKS: u8 = 8;
+
 /// Air-strafe budget .
 const STAMINA_SCALE: f32 = 100.0;
 const DUCK_SPEED_REDUCTION: f32 = 0.66;
@@ -2549,6 +2561,10 @@ pub fn on_create_move_with_tick(
             binds.active(5, extra.slow_walk_bind, extra.slow_walk),
         )
     };
+    if !edge_guide {
+        EDGE_GUIDE_LOCK.lock().take();
+        EDGE_KEY.store(-1, Ordering::Relaxed);
+    }
     yandere_core::state::set_movement_bind_activity([
         bhop_on,
         edgejump_on,
@@ -2596,15 +2612,46 @@ pub fn on_create_move_with_tick(
             if let (Some(origin), Some(vel), Some(camera)) =
                 (pawn.origin(), pawn.velocity(), camera)
             {
-                let physics = strafe_physics(pawn);
-                if let Some(guide) = super::forecast::edge(
-                    origin,
-                    vel,
-                    camera.yaw,
-                    extra.edge_fov,
-                    pawn.address,
-                    physics,
-                ) {
+                let grounded = pawn.flags().is_some_and(|flags| flags & FL_ONGROUND != 0);
+                let guide = if grounded || pawn.health().unwrap_or(0) <= 0 {
+                    EDGE_GUIDE_LOCK.lock().take();
+                    None
+                } else {
+                    let physics = strafe_physics(pawn);
+                    let fresh = super::forecast::edge(
+                        origin,
+                        vel,
+                        camera.yaw,
+                        extra.edge_fov,
+                        pawn.address,
+                        physics,
+                    );
+                    let mut lock = EDGE_GUIDE_LOCK.lock();
+                    if let Some(found) = fresh {
+                        *lock = Some(EdgeGuideLock {
+                            direction: found.direction,
+                            duck: found.duck,
+                            misses: 0,
+                        });
+                        Some(found)
+                    } else if let Some(mut held) = *lock {
+                        if held.misses < EDGE_GUIDE_REACQUIRE_TICKS {
+                            held.misses = held.misses.saturating_add(1);
+                            *lock = Some(held);
+                            Some(super::forecast::Guide {
+                                direction: held.direction,
+                                duck: held.duck,
+                                score: f32::NEG_INFINITY,
+                            })
+                        } else {
+                            *lock = None;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(guide) = guide {
                     if let Some(key) = super::forecast::encode_world_direction(
                         guide.direction,
                         camera.yaw,
