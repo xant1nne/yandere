@@ -902,20 +902,23 @@ pub fn run_engine_prediction_before_create_move() -> bool {
 }
 
 pub fn strafe_diagnostics() -> String {
-    let (autostrafe_on, assist, fix, surf_bind, ladder) = yandere_core::state()
-        .try_settings()
-        .map(|s| {
-            (
-                s.misc.autostrafe,
-                s.misc.movement.strafe_assist,
-                s.misc.movement.movement_fix,
-                s.misc.movement.surf_bind,
-                s.misc.movement.fast_ladder,
-            )
-        })
-        .unwrap_or_default();
+    let (autostrafe_on, assist, fix, surf_bind, edge_bind, edgebug_on, ladder) =
+        yandere_core::state()
+            .try_settings()
+            .map(|s| {
+                (
+                    s.misc.autostrafe,
+                    s.misc.movement.strafe_assist,
+                    s.misc.movement.movement_fix,
+                    s.misc.movement.surf_bind,
+                    s.misc.movement.edge_guide_bind,
+                    s.misc.movement.edgebug,
+                    s.misc.movement.fast_ladder,
+                )
+            })
+            .unwrap_or_default();
     format!(
-        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} edge=[ticks:{} fresh:{} held:{} fallback:{} writes:{} grounded:{} no_state:{} duck_timed:{} duck_fallback:{}] {} | legacy_native_{} | {} {} {} | {}",
+        "autostrafe={autostrafe_on} strafe_assist={assist} movement_fix={fix} surf_bind={surf_bind:?} edge_bind={edge_bind:?} edgebug={edgebug_on} fast_ladder={ladder} mutation={} focus={} menu={} prestate_source=networked strafe_analog={} digital_edges={} fallbacks={} ground_guards={} landing_guards={} fix={} quantize={:?} subtick_view={:?} sv_gravity={:?} sv_maxspeed={:?} sv_airaccelerate={:?} sv_air_max_wishspeed={:?} strafe_maxspeed={} edge=[ticks:{} fresh:{} held:{} fallback:{} writes:{} grounded:{} no_state:{} duck_timed:{} duck_fallback:{}] {} | legacy_native_{} | {} {} {} | {}",
         mutation::is_allowed(),
         game_has_input_focus(),
         yandere_render::menu::is_menu_open(),
