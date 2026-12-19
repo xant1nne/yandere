@@ -1248,9 +1248,13 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     if normal_len.is_finite() && normal_len > 0.1 {
         let normal = Vec3::new(best.normal.x / normal_len, best.normal.y / normal_len, 0.0);
         let inward = world_wish.dot(normal);
-        let target_inward: f32 = if best.distance > 1.5 { -0.30 } else { -0.15 };
+        // A weak inward bias leaves the hull parallel to the wall: the air
+        // accelerator never closes the last gap, so the surf contact is never
+        // acquired. Use a real entry push while keeping a smaller bias once
+        // the hull is already within the contact band.
+        let target_inward: f32 = if best.distance > 1.5 { -0.65 } else { -0.40 };
         world_wish = world_wish
-            .add(normal.scale(target_inward.clamp(-0.30, 0.0) - inward))
+            .add(normal.scale(target_inward - inward))
             .normalized();
     }
     let (forward, side) = super::forecast::movement_for_world(world_wish, current_yaw);
