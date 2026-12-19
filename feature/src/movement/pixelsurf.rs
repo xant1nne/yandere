@@ -901,12 +901,8 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         was_active
     };
     PS_TICKS.fetch_add(1, Ordering::Relaxed);
-    if silent && !crate::misc::camera::silent_view_available() {
-        PS_FAILS.fetch_add(1, Ordering::Relaxed);
-        reset_detection();
-        note_handback(was_active);
-        return false;
-    }
+    // Surf steering is world-space movement only; it no longer writes view
+    // angles, so silent-view availability must not disable the controller.
 
     let Some(pawn) = (unsafe { Pawn::local() }) else {
         reset_detection();
