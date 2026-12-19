@@ -1298,6 +1298,20 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         note_handback(was_active);
         return false;
     }
+    // Publish both the base button words and their protobuf mirror before the
+    // command is handed back to the engine; without this, the analog axes can
+    // exist while W/A/D and crouch remain stale in the consumed command.
+    movement_ok &= cmd.sync_movement_buttons();
+    if !movement_ok {
+        PS_FAILS.fetch_add(1, Ordering::Relaxed);
+        let mut state = STATE.lock();
+        state.active_this_tick = false;
+        state.hold = HoldLock::default();
+        state.key = -1;
+        drop(state);
+        note_handback(was_active);
+        return false;
+    }
     // The base axes are the whole steer. Keep the Command pipeline: finalize from
     // zeroing them or swapping in the native analog stream this tick.
     cmd.mark_base_movement_owner();
