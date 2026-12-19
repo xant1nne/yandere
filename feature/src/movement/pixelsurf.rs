@@ -868,9 +868,10 @@ fn scan_surfaces(
     ) {
         Some((target_yaw, side)) => {
             best.normal = best_normal;
-            // Reference output combines command yaw with a pure A/D pedal.
-            // Encode their resultant WORLD direction, not command yaw alone.
-            best.target_yaw = reference_wish_yaw(target_yaw, side, slipping);
+            // `hold_heading` is already the desired WORLD tangent. The old
+            // reference pedal conversion rotated this tangent another 90° and
+            // made the runtime steer directly into the wall.
+            best.target_yaw = target_yaw;
             best.surface_side = side;
         }
         // Degenerate normal: report a miss so no steer is produced.
@@ -1050,7 +1051,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
                     previous,
                 ) {
                     best = SurfaceCandidate {
-                        target_yaw: reference_wish_yaw(target_yaw, side, slipping),
+                        target_yaw,
                         distance: surface.distance,
                         normal: surface.normal,
                         point: surface.point,
@@ -1163,7 +1164,7 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
                     Some(previous_hold),
                 ) {
                     best = SurfaceCandidate {
-                        target_yaw: reference_wish_yaw(target_yaw, side, slipping),
+                        target_yaw,
                         normal: previous_hold.normal,
                         point: previous_hold.point,
                         surface_side: side,
