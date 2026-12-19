@@ -1240,22 +1240,26 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     // the surf correction climb into the target hitbox. The wish is world-space
     // and is projected onto the player's current view yaw as movement axes.
     let wish_radians = best.target_yaw.to_radians();
-    let mut world_wish = Vec3::new(wish_radians.cos(), wish_radians.sin(), 0.0);
-    // Keep a bounded approach component: a pure tangent never reaches the wall,
-    // while the old full inward vector climbed into it. Clamp the normal part
-    // to a small controlled inward bias and leave the tangent untouched.
+    let target_tangent = Vec3::new(wish_radians.cos(), wish_radians.sin(), 0.0);
+    // Keep the live tangential velocity as the primary heading. The old
+    // camera-relative tangent could become a pure A/D wish and never close
+    // the wall gap; using the projected velocity preserves the actual slide
+    // side while the normal component performs entry.
     let normal_len = best.normal.x.hypot(best.normal.y);
+    let mut world_wish = target_tangent;
     if normal_len.is_finite() && normal_len > 0.1 {
         let normal = Vec3::new(best.normal.x / normal_len, best.normal.y / normal_len, 0.0);
-        let inward = world_wish.dot(normal);
-        // A weak inward bias leaves the hull parallel to the wall: the air
-        // accelerator never closes the last gap, so the surf contact is never
-        // acquired. Use a real entry push while keeping a smaller bias once
-        // the hull is already within the contact band.
-        let target_inward: f32 = if best.distance > 1.5 { -0.65 } else { -0.40 };
-        world_wish = world_wish
-            .add(normal.scale(target_inward - inward))
-            .normalized();
+        let tangent_velocity = Vec3::new(velocity.x, velocity.y, 0.0)
+            .sub(normal.scale(Vec3::new(velocity.x, velocity.y, 0.0).dot(normal)));
+        let tangent = if tangent_velocity.length_sqr() > 25.0 {
+            tangent_velocity.normalized()
+        } else {
+            target_tangent
+        };
+        // A real inward component is required for the hull to acquire the
+        // wall. Keep it bounded and blend it with the live slide direction.
+        let inward = if best.distance > 1.5 { 0.75 } else { 0.50 };
+        world_wish = tangent.add(normal.scale(-inward)).normalized();
     }
     let (forward, side) = super::forecast::movement_for_world(world_wish, current_yaw);
     let previous_forward = cmd.forward_move();
