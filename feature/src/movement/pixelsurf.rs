@@ -8,7 +8,9 @@ use yandere_core::math::Vec3;
 use yandere_core::mutation::MutationGuard;
 use yandere_core::pawn::Pawn;
 use yandere_core::trace;
-use yandere_core::usercmd::{UserCmd, FL_ONGROUND, IN_BACK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT};
+use yandere_core::usercmd::{
+    UserCmd, FL_ONGROUND, IN_BACK, IN_DUCK, IN_FORWARD, IN_MOVELEFT, IN_MOVERIGHT,
+};
 
 const RAD_TO_DEG: f32 = 180.0 / PI;
 const DEG_TO_RAD: f32 = PI / 180.0;
@@ -1278,6 +1280,10 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
     ] {
         movement_ok &= cmd.set_button(bit, active);
     }
+    // Pixel surf enters the crouched hull window; leave the user's jump and
+    // other buttons alone, but own duck for every active surf tick.
+    cmd.clear_button_events(IN_DUCK);
+    movement_ok &= cmd.set_button(IN_DUCK, true);
     if !movement_ok {
         // Best-effort rollback of the fields we can restore; never report
         // exclusive ownership after a partial command write. Rollback write

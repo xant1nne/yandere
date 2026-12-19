@@ -218,6 +218,12 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, lag: Option<SelfForecast>) -> boo
                                 return true;
                             }
                             WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                            // Do not clear the only jump request when the
+                            // subtick arena is full or the guarded write fails.
+                            // Keep native jump for this command as a recovery
+                            // path; the next tick can retry the precise landing.
+                            let _ = cmd.set_button(IN_JUMP, true);
+                            return false;
                         }
                     }
                 }
