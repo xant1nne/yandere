@@ -2600,11 +2600,17 @@ pub fn on_create_move_with_tick(
         return true;
     }
 
-    // 2. Pixel Surf: exclusive when locked to a surfable wall.
-    if let Some(guard) = mutation::acquire() {
-        if super::pixelsurf::on_create_move(cmd, surf_guide, extra.pixel_surf_silent, &guard) {
-            yandere_core::state::set_movement_activity(false, false, true);
-            return true;
+    // 2. Pixel Surf: exclusive when locked to a surfable wall. Edgebug has
+    // priority: a surf hit must not consume the command before the edge
+    // controller gets a chance to steer and time the lip contact.
+    if !edge_guide {
+        if let Some(guard) = mutation::acquire() {
+            if super::pixelsurf::on_create_move(cmd, surf_guide, extra.pixel_surf_silent, &guard) {
+                yandere_core::state::set_movement_activity(false, false, true);
+                return true;
+            }
+        } else {
+            super::pixelsurf::reset_for_skipped_tick();
         }
     } else {
         super::pixelsurf::reset_for_skipped_tick();
@@ -2623,11 +2629,11 @@ pub fn on_create_move_with_tick(
                 (pawn.origin(), pawn.velocity(), camera)
             {
                 let grounded = pawn.flags().is_some_and(|flags| flags & FL_ONGROUND != 0);
+                let physics = strafe_physics(pawn);
                 let guide = if grounded || pawn.health().unwrap_or(0) <= 0 {
                     EDGE_GUIDE_LOCK.lock().take();
                     None
                 } else {
-                    let physics = strafe_physics(pawn);
                     let fresh = super::forecast::edge(
                         origin,
                         vel,
@@ -2692,7 +2698,22 @@ pub fn on_create_move_with_tick(
                     cmd.set_forward_move(f);
                     cmd.set_side_move(l);
                     cmd.clear_button_events(IN_DUCK);
-                    cmd.set_button(IN_DUCK, guide.duck);
+                    let duck_timed = if guide.duck {
+                        super::forecast::landing_fraction(origin, vel, pawn.address, physics).map(
+                            |fraction| {
+                                let when = ceil_1_64(fraction).clamp(1.0 / 64.0, 63.0 / 64.0);
+                                let release = (when + 1.0 / 64.0).min(0.999);
+                                cmd.set_button(IN_DUCK, false)
+                                    && cmd.append_subtick_button(IN_DUCK, when, true)
+                                    && cmd.append_subtick_button(IN_DUCK, release, false)
+                            },
+                        ) == Some(true)
+                    } else {
+                        false
+                    };
+                    if !duck_timed {
+                        cmd.set_button(IN_DUCK, guide.duck);
+                    }
                     cmd.clear_button_events(IN_JUMP);
                     cmd.set_button(IN_JUMP, false);
                     yandere_core::state::set_movement_activity(false, true, false);
