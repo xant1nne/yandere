@@ -1028,42 +1028,37 @@ pub fn on_create_move(cmd: UserCmd, enabled: bool, silent: bool, _guard: &Mutati
         // wall yet, use the point-probe entry guide to acquire it instead of
         // waiting for a lucky one-tick overlap.
         if let Some(guide) = super::forecast::pixel_surf(origin, velocity, pawn.address) {
-            let bounds = pawn.collision_bounds();
-            if let Some(bounds) = bounds {
-                let (mins, maxs) = super::bhop::engine_hull_bounds(pawn.address, bounds);
-                let mask = super::bhop::pawn_interact_mask(pawn.address);
-                if let Some(hit) = trace::player_bbox_trace_with_mask(
-                    origin,
-                    guide.direction.normalized().scale(12.0),
-                    mins,
-                    maxs,
-                    pawn.address,
-                    mask,
+            let delta = guide.direction.normalized().scale(24.0);
+            let hit = trace::trace(
+                origin.add(Vec3::new(0.0, 0.0, 20.0)),
+                delta,
+                pawn.address,
+                TRACE_MASK,
+            );
+            let point = origin
+                .add(Vec3::new(0.0, 0.0, 20.0))
+                .add(delta.scale(hit.fraction));
+            if let Some(surface) =
+                classify_surface_hit(origin, point, hit.normal, hit.fraction, hit.all_solid)
+            {
+                if let Some((target_yaw, side)) = hold_heading(
+                    surface.normal,
+                    velocity,
+                    current_yaw,
+                    slipping,
+                    turn_angle,
+                    previous,
                 ) {
-                    let point = origin.add(guide.direction.normalized().scale(12.0 * hit.fraction));
-                    if let Some(surface) =
-                        classify_surface_hit(origin, point, hit.normal, hit.fraction, hit.all_solid)
-                    {
-                        if let Some((target_yaw, side)) = hold_heading(
-                            surface.normal,
-                            velocity,
-                            current_yaw,
-                            slipping,
-                            turn_angle,
-                            previous,
-                        ) {
-                            best = SurfaceCandidate {
-                                target_yaw: reference_wish_yaw(target_yaw, side, slipping),
-                                distance: surface.distance,
-                                normal: surface.normal,
-                                point: surface.point,
-                                surface_side: side,
-                                found: true,
-                                probes: 1,
-                            };
-                            PS_FOUND.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                    best = SurfaceCandidate {
+                        target_yaw: reference_wish_yaw(target_yaw, side, slipping),
+                        distance: surface.distance,
+                        normal: surface.normal,
+                        point: surface.point,
+                        surface_side: side,
+                        found: true,
+                        probes: 1,
+                    };
+                    PS_FOUND.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }

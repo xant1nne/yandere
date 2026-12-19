@@ -2647,7 +2647,22 @@ pub fn on_create_move_with_tick(
                             score: f32::NEG_INFINITY,
                         })
                     } else {
-                        None
+                        // Do not leave the enabled edge controller idle while
+                        // the incremental world scan is still warming up.
+                        // Preserve the current air direction and duck so a
+                        // later scan can replace this provisional guide.
+                        let horizontal = Vec3::new(vel.x, vel.y, 0.0);
+                        let direction = if horizontal.length_sqr() > 1.0 {
+                            horizontal.normalized()
+                        } else {
+                            let yaw = camera.yaw.to_radians();
+                            Vec3::new(yaw.cos(), yaw.sin(), 0.0)
+                        };
+                        Some(super::forecast::Guide {
+                            direction,
+                            duck: true,
+                            score: f32::NEG_INFINITY,
+                        })
                     }
                 };
                 if let Some(guide) = guide {
