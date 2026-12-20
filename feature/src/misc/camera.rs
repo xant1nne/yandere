@@ -135,64 +135,7 @@ fn camera_config(state: &GameState) -> Option<yandere_config::settings::Viewmode
     cached.clone()
 }
 
-#[derive(Default)]
-struct VisualCamera {
-    pawn: usize,
-    thirdperson: bool,
-    at: Option<Instant>,
-    angles: QAngle,
-}
-static VISUAL_CAMERA: Mutex<VisualCamera> = Mutex::new(VisualCamera {
-    pawn: 0,
-    thirdperson: false,
-    at: None,
-    angles: QAngle {
-        pitch: 0.0,
-        yaw: 0.0,
-        roll: 0.0,
-    },
-});
 static CAMERA_DISTANCE: Mutex<Option<(usize, f32, Instant)>> = Mutex::new(None);
-
-fn ease_angles(previous: QAngle, target: QAngle, dt: f32, response: f32) -> QAngle {
-    let blend = 1.0 - (-dt / response.clamp(0.01, 0.25)).exp();
-    QAngle::new(
-        previous.pitch + (target.pitch - previous.pitch) * blend,
-        normalize_deg(previous.yaw + normalize_deg(target.yaw - previous.yaw) * blend),
-        0.0,
-    )
-}
-
-fn visual_camera_view(
-    pawn: usize,
-    target: QAngle,
-    cfg: &yandere_config::settings::ViewmodelSettings,
-) -> QAngle {
-    let now = Instant::now();
-    let mut previous = VISUAL_CAMERA.lock();
-    let dt = previous
-        .at
-        .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
-    let smooth = cfg.camera_smoothing
-        && cfg.camera_smoothing_seconds.is_finite()
-        && previous.pawn == pawn
-        && pawn != 0
-        && previous.thirdperson == cfg.thirdperson
-        && dt > 0.0
-        && dt < CAMERA_MAX_GAP_SECONDS;
-    let angles = if smooth {
-        ease_angles(previous.angles, target, dt, cfg.camera_smoothing_seconds)
-    } else {
-        target
-    };
-    *previous = VisualCamera {
-        pawn,
-        thirdperson: cfg.thirdperson,
-        at: Some(now),
-        angles,
-    };
-    angles
-}
 
 fn recover_camera_distance(pawn: usize, target: f32) -> f32 {
     let now = Instant::now();
@@ -533,15 +476,12 @@ unsafe extern "system" fn override_view(this: usize, setup: usize) {
     let Some(cfg) = cfg else {
         return;
     };
-    let camera_pawn = Pawn::local().map_or(0, |pawn| pawn.address);
-    let real_angles = input_view
-        .or_else(|| {
-            memory::read::<[f32; 3]>(setup + VIEW_SETUP_VIEW_ANGLE)
-                .filter(|angles| angles.iter().all(|v| v.is_finite()))
-                .map(|angles| QAngle::new(angles[0], angles[1], angles[2]))
-        })
-        .map(|angles| visual_camera_view(camera_pawn, angles, &cfg));
-    if cfg.thirdperson || cfg.camera_smoothing || cfg.no_visual_recoil || preserve_camera {
+    let real_angles = input_view.or_else(|| {
+        memory::read::<[f32; 3]>(setup + VIEW_SETUP_VIEW_ANGLE)
+            .filter(|angles| angles.iter().all(|v| v.is_finite()))
+            .map(|angles| QAngle::new(angles[0], angles[1], angles[2]))
+    });
+    if cfg.thirdperson || cfg.no_visual_recoil || preserve_camera {
         if let Some(view) = real_angles {
             let punch = if cfg.no_visual_recoil || cfg.thirdperson {
                 QAngle::default()
@@ -702,7 +642,6 @@ pub fn shutdown() {
     VIEW_ISOLATED.store(false, Ordering::Release);
     *MOUSE_VIEW.lock() = MouseViewSnapshot::default();
     *VIEW_CONFIG.lock() = None;
-    *VISUAL_CAMERA.lock() = VisualCamera::default();
     for hook in HOOKS.lock().drain(..) {
         unsafe {
             hook.restore();
@@ -717,23 +656,6 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn visual_easing_uses_short_yaw_arc_and_is_frame_rate_independent() {
-        let target = QAngle::new(30.0, -179.0, 0.0);
-        let initial = QAngle::new(0.0, 179.0, 0.0);
-        let step = ease_angles(initial, target, 0.01, 0.06);
-        assert!(normalize_deg(step.yaw - initial.yaw) > 0.0);
-        assert!(normalize_deg(step.yaw - initial.yaw) < 2.0);
-        let simulate = |fps: u32| {
-            let mut view = initial;
-            for _ in 0..fps {
-                view = ease_angles(view, target, 1.0 / fps as f32, 0.2);
-            }
-            view
-        };
-        assert!(angle_distance(simulate(60), simulate(240)) < 0.001);
-    }
 
     #[test]
     fn menu_settings_contention_keeps_last_camera_configuration() {

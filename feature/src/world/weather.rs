@@ -88,9 +88,10 @@ impl PathBuffer {
 
 type BlockingLoadResourceFn = unsafe extern "system" fn(usize, *mut PathBuffer, usize) -> usize;
 
-/// Preloads a `pak01` `.vtex` via `IResourceSystem` (`precache` + vfunc 79),
-/// native Source 2 loader.
-pub(crate) unsafe fn preload_vtex(path: &str) -> Option<usize> {
+/// Preloads a compiled resource (`.vtex`, `.vmdl`, ...) via `IResourceSystem`
+/// (`precache` + vfunc 79), native Source 2 loader. `tag` is the resource
+/// fourcc (`vtex`, `vmdl`, ...).
+pub(crate) unsafe fn preload_resource(path: &str, tag: &[u8; 4]) -> Option<usize> {
     if yandere_core::modules::build_supported() != Some(true) {
         return None;
     }
@@ -106,18 +107,23 @@ pub(crate) unsafe fn preload_vtex(path: &str) -> Option<usize> {
     let c_path = std::ffi::CString::new(path).ok()?;
     let mut buf = PathBuffer::zeroed();
     init_path(&mut buf, c_path.as_ptr());
-    buf.set_tag(*b"vtex");
+    buf.set_tag(*tag);
     precache(resource_system, &mut buf, b"\0".as_ptr() as *const c_char);
 
     let mut buf = PathBuffer::zeroed();
     init_path(&mut buf, c_path.as_ptr());
-    buf.set_tag(*b"vtex");
+    buf.set_tag(*tag);
     let binding = blocking_load(resource_system, &mut buf, 0);
     if !memory::is_plausible_ptr(binding) {
         return None;
     }
     let texture = memory::read_ptr(binding)?;
     (texture != 0).then_some(binding)
+}
+
+/// Preloads a `pak01`/loose `.vtex` texture resource.
+pub(crate) unsafe fn preload_vtex(path: &str) -> Option<usize> {
+    preload_resource(path, b"vtex")
 }
 
 #[repr(C, align(16))]
@@ -847,38 +853,64 @@ fn embedded_resource(name: &str) -> Option<(u32, &'static [u8])> {
     }
 }
 
-const CUSTOM_SKY_RESOURCE: &str = "materials/embedded/yandere_custom_sky.vtex_c";
+const CUSTOM_SKY_PREFIX: &str = "materials/embedded/yandere_sky_";
+const CUSTOM_SKY_SUFFIX: &str = ".vtex_c";
 const MAX_CUSTOM_SKY_BYTES: u64 = 64 * 1024 * 1024;
-static CUSTOM_SKY_FILE: Mutex<String> = Mutex::new(String::new());
+/// Registered local sky files: `(embedded resource name, absolute path)`. Each
+/// file gets a unique resource name because the resource system caches by
+/// name — reusing one name would keep the first loaded texture resident.
+static CUSTOM_SKY_FILES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// Selects a local compiled cubemap served through the existing resource-system
-/// file hook. The bytes are copied into Source 2's allocator; no helper binary
-/// or permanent game-file write is required.
-pub(crate) fn set_custom_skybox_file(path: &str) -> bool {
+/// True for compiled cubemap file names (`x.vtex_c`). `Path::extension` only
+/// yields `c` for those names, so match the full suffix instead.
+fn compiled_sky_file_name(name: &str) -> bool {
+    let suffix = ".vtex_c";
+    name.len() > suffix.len()
+        && name
+            .get(name.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// Registers a local compiled cubemap served through the existing
+/// resource-system file hook under a per-file resource name; returns the
+/// resource path to preload (`...vtex`, without the compiled `_c` tag).
+/// The bytes are copied into Source 2's allocator at request time; no helper
+/// binary or permanent game-file write is required.
+pub(crate) fn register_custom_sky_file(path: &str) -> Option<String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
-        CUSTOM_SKY_FILE.lock().clear();
-        return false;
-    }
     let file = std::path::Path::new(trimmed);
     let valid_ext = file
-        .extension()
+        .file_name()
         .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("vtex_c"));
+        .is_some_and(compiled_sky_file_name);
     let valid = valid_ext
         && std::fs::metadata(file)
             .is_ok_and(|meta| meta.is_file() && (64..=MAX_CUSTOM_SKY_BYTES).contains(&meta.len()));
-    if valid {
-        *CUSTOM_SKY_FILE.lock() = trimmed.to_owned();
+    if !valid {
+        return None;
     }
-    valid
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&trimmed.to_ascii_lowercase(), &mut hasher);
+    let id = std::hash::Hasher::finish(&hasher);
+    let name = format!("{CUSTOM_SKY_PREFIX}{id:x}{CUSTOM_SKY_SUFFIX}");
+    let mut files = CUSTOM_SKY_FILES.lock();
+    if !files.iter().any(|(key, _)| key == &name) {
+        files.push((name.clone(), trimmed.to_owned()));
+    }
+    // Resource names keep the `.vtex` extension; only the compiled `_c` tag is
+    // dropped (`..._sky_<id>.vtex_c` -> `..._sky_<id>.vtex`).
+    Some(name[..name.len() - 2].to_owned())
 }
 
 fn custom_sky_blob(name: &str) -> Option<Vec<u8>> {
-    if !name.ends_with(CUSTOM_SKY_RESOURCE) {
+    if !(name.starts_with(CUSTOM_SKY_PREFIX) && name.ends_with(CUSTOM_SKY_SUFFIX)) {
         return None;
     }
-    let path = CUSTOM_SKY_FILE.lock().clone();
+    let path = CUSTOM_SKY_FILES
+        .lock()
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, path)| path.clone())?;
     let bytes = std::fs::read(path).ok()?;
     (bytes.len() >= 64 && bytes.len() as u64 <= MAX_CUSTOM_SKY_BYTES).then_some(bytes)
 }
@@ -1103,5 +1135,15 @@ mod tests {
         assert!(rain_wetness_shader_param(shader_hash::RAIN_WETNESS, 1.0, 1.0).is_some());
         assert!(rain_wetness_shader_param(shader_hash::RAIN_TIMER, 2.0, 1.5).is_some());
         RAIN_WETNESS.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn compiled_sky_file_name_accepts_only_vtex_c_files() {
+        assert!(compiled_sky_file_name("alps_cubemap_exr_1a2b3c4d.vtex_c"));
+        assert!(compiled_sky_file_name("x.VTEX_C"));
+        assert!(!compiled_sky_file_name("x.vtex"));
+        assert!(!compiled_sky_file_name("x.vmdl_c"));
+        assert!(!compiled_sky_file_name(".vtex_c"));
+        assert!(!compiled_sky_file_name(""));
     }
 }

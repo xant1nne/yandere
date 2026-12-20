@@ -56,6 +56,128 @@ pub const SKYBOX_PATHS: [&str; 20] = [
     "materials/skybox/convoy_sky_001_exr_cd9c7418.vtex",
 ];
 
+/// Game subfolders (relative to the game's `csgo` folder) scanned for
+/// compiled loose skies.
+const SKY_SCAN_DIRS: [&str; 2] = ["materials\\skybox", "materials\\skies"];
+
+/// Stem fragments that mark utility textures rather than equipable skies.
+const SKY_STEM_MARKERS: [&str; 3] = ["cloud", "fog", "rainsplash"];
+
+/// Cached local sky list, rescanned at most every two seconds. Returns
+/// `(label, absolute file path)` pairs in sorted label order. The `Arc` keeps
+/// per-frame game-thread calls cheap (the scan cache itself is shared).
+type LocalSkyCache = parking_lot::Mutex<(
+    Option<std::time::Instant>,
+    std::sync::Arc<[(String, String)]>,
+)>;
+
+pub fn local_skyboxes() -> std::sync::Arc<[(String, String)]> {
+    static SKIES: std::sync::LazyLock<LocalSkyCache> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new((None, std::sync::Arc::new([]))));
+    let mut cell = SKIES.lock();
+    let stale = cell
+        .0
+        .is_none_or(|since| since.elapsed() >= std::time::Duration::from_secs(2));
+    if stale {
+        cell.1 = scan_local_skies().into();
+        cell.0 = Some(std::time::Instant::now());
+    }
+    std::sync::Arc::clone(&cell.1)
+}
+
+/// The running game's `csgo` folder. Prefers the directory three levels above
+/// the executed game binary (`...\game\bin\win64\cs2.exe` -> `...\game\csgo`),
+/// then the working directory, then the standard Steam layout.
+pub fn game_csgo_root() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(game) = exe
+            .parent()
+            .and_then(|win64| win64.parent())
+            .and_then(|bin| bin.parent())
+        {
+            candidates.push(game.join("csgo"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let text = cwd.to_string_lossy().replace('/', "\\");
+        if let Some(pos) = text.find("bin\\win64") {
+            candidates.push(std::path::PathBuf::from(format!("{}csgo", &text[..pos])));
+        } else if text.ends_with("\\csgo") {
+            candidates.push(cwd.clone());
+        } else {
+            candidates.push(cwd.join("csgo"));
+        }
+    }
+    if let Ok(program_files) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(std::path::PathBuf::from(format!(
+            "{program_files}\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo"
+        )));
+    }
+    candidates.into_iter().find(|root| root.is_dir())
+}
+
+/// File name of a compiled texture (`x.vtex_c`) -> its resource stem (`x`).
+/// Matches the full name because `Path::extension` would split `x.vtex_c` at
+/// the final dot (yielding `c`) and never report a `vtex_c` extension.
+fn compiled_vtex_stem(file_name: &str) -> Option<&str> {
+    let split = file_name.len().checked_sub(".vtex_c".len())?;
+    let stem = file_name.get(..split)?;
+    file_name
+        .get(split..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".vtex_c"))
+        .then_some(stem)
+}
+
+/// Pack stems end in `_exr_<8 hex digits>`; labels keep the readable part only.
+fn sky_label(stem: &str) -> String {
+    let readable = match stem.rfind("_exr_") {
+        Some(pos) if stem.len() - pos == "_exr_".len() + 8 => &stem[..pos],
+        _ => stem,
+    };
+    readable
+        .replace("__", " ")
+        .replace('_', " ")
+        .trim()
+        .to_owned()
+}
+
+fn scan_local_skies() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(root) = game_csgo_root() else {
+        return out;
+    };
+    for dir in SKY_SCAN_DIRS {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Some(stem) = compiled_vtex_stem(name) else {
+                continue;
+            };
+            let lowered = stem.to_ascii_lowercase();
+            if lowered.is_empty()
+                || lowered.as_bytes()[0].is_ascii_digit()
+                || SKY_STEM_MARKERS
+                    .iter()
+                    .any(|marker| lowered.contains(marker))
+            {
+                continue;
+            }
+            out.push((sky_label(stem), path.to_string_lossy().to_string()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// RGBA colour used by every visual setting.
 pub type Rgba = [u8; 4];
 
@@ -373,7 +495,7 @@ pub struct ViewmodelSettings {
     pub offset: [f32; 4],
     pub thirdperson: bool,
     pub camera_smoothing: bool,
-    /// Visual camera response time; command/aim angles remain immediate.
+    /// Legacy response setting mapped to screen-space shutter duration.
     pub camera_smoothing_seconds: f32,
     pub tp_dist: f32,
     pub tp_hull: f32,
@@ -667,6 +789,10 @@ pub struct SkinSettings {
     pub selected_item: usize,
     pub agent_enabled: bool,
     pub agent_def_index: i16,
+    /// Local loose agent model (`characters/models/...vmdl`); overrides the
+    /// catalog agent while enabled. Files live in the game's csgo folder.
+    pub custom_model_enabled: bool,
+    pub custom_model_path: String,
     pub applied: Vec<AppliedSkin>,
     pub stickers: Vec<StickerSlot>,
     pub charms: Vec<StickerSlot>,
@@ -687,6 +813,8 @@ impl Default for SkinSettings {
             apply_revision: 0,
             agent_enabled: false,
             agent_def_index: 0,
+            custom_model_enabled: false,
+            custom_model_path: String::new(),
             applied: Vec::new(),
             stickers: vec![StickerSlot::default(); 5],
             charms: vec![StickerSlot::default(); 2],
@@ -1995,6 +2123,38 @@ mod tests {
         assert_eq!(settings.skins.agent, "tm_phoenix");
         assert!(settings.misc.audio.custom_hit_sound.ends_with(".wav"));
         assert_eq!(settings.active_profile, DEFAULT_PROFILE);
+    }
+
+    #[test]
+    fn compiled_vtex_stem_accepts_only_the_vtex_c_suffix() {
+        assert_eq!(compiled_vtex_stem("arctic.vtex_c"), Some("arctic"));
+        assert_eq!(compiled_vtex_stem("ARCTIC.VTEX_C"), Some("ARCTIC"));
+        assert_eq!(
+            compiled_vtex_stem("arctic_cubemap_exr_62a49350.vtex_c"),
+            Some("arctic_cubemap_exr_62a49350")
+        );
+        // Not compiled textures: different tag, no `_c`, or the bare extension.
+        assert_eq!(compiled_vtex_stem("arctic.vmdl_c"), None);
+        assert_eq!(compiled_vtex_stem("arctic.vtex"), None);
+        assert_eq!(compiled_vtex_stem("vtex_c"), None);
+        assert_eq!(compiled_vtex_stem(""), None);
+    }
+
+    #[test]
+    fn sky_label_strips_encoded_suffixes() {
+        assert_eq!(sky_label("arctic_cubemap_exr_62a49350"), "arctic cubemap");
+        assert_eq!(
+            sky_label("aurorasky__cubemap_exr_4e2c614a"),
+            "aurorasky cubemap"
+        );
+        assert_eq!(
+            sky_label("belfast_sunset_puresky_4k_exr_b34844d2"),
+            "belfast sunset puresky 4k"
+        );
+        // Not the encoded pattern -> stem kept as-is (underscores spaced).
+        assert_eq!(sky_label("001_sky"), "001 sky");
+        assert_eq!(sky_label("sky_rain_night"), "sky rain night");
+        assert_eq!(sky_label("_exr_short"), "exr short");
     }
 }
 

@@ -19,6 +19,14 @@ const MANUAL_ATTACH_COOKIE: usize = 0x59414e44;
 const INIT_TIMEOUT_S: u64 = 120;
 const POLL_MS: u32 = 4;
 const RUNTIME_SEARCH_FLAGS: usize = 0x100 | 0x1000; // DLL directory and default search dirs (incl. app dir & System32).
+/// Collision-proof filename used when the target loads a bundled runtime DLL.
+/// The OS loader returns already-loaded modules by base name regardless of
+/// directory, so loading the plain `std-*.dll` name can silently resolve to a
+/// foreign module with different exports. Original names remain on disk for
+/// transitive dependency lookup.
+pub fn bundled_name(library: &str) -> String {
+    format!("yandere-{library}")
+}
 type Key = (u32, u64);
 struct Loaded {
     base: usize,
@@ -69,6 +77,71 @@ unsafe fn key(handle: HANDLE, pid: u32) -> Result<Key, String> {
         pid,
         ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64,
     ))
+}
+/// Best-effort preload of a bundled DLL's direct imports in the target.
+/// Keeps successfully loaded modules loaded so the next attempt can reuse them,
+/// and reports per-dependency Win32 errors for diagnostics.
+unsafe fn probe_dependencies(
+    process: &std::sync::Arc<Process>,
+    loader: usize,
+    runtime_loader: usize,
+    last_error: usize,
+    dependency_dir: &Path,
+    bytes: &[u8],
+    load_lock: &mut remote::LoadLock,
+) -> Result<String, String> {
+    let mut notes = Vec::new();
+    for dependency in pe::import_libraries(bytes) {
+        if dependency.contains(['/', '\\', ':']) {
+            notes.push(format!("{dependency}:invalid"));
+            continue;
+        }
+        let original = dependency_dir.join(&dependency);
+        let prefixed = dependency_dir.join(bundled_name(&dependency));
+        let bundled = if prefixed.is_file() {
+            Some(prefixed)
+        } else if original.is_file() {
+            Some(original)
+        } else {
+            None
+        };
+        let (wide, function, flags) = if let Some(bundled) = bundled {
+            let raw = bundled.to_string_lossy();
+            let path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                std::path::PathBuf::from(format!(r"\\{unc}"))
+            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                std::path::PathBuf::from(stripped)
+            } else {
+                bundled.clone()
+            };
+            let wide: Vec<u8> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            (wide, runtime_loader, RUNTIME_SEARCH_FLAGS)
+        } else {
+            let wide: Vec<u8> = dependency
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            (wide, loader, 0)
+        };
+        let name = process.allocate(wide.len())?;
+        process.write(name.address, &wide)?;
+        load_lock.published = true;
+        let (module, error) =
+            process.call_with_error(function, [name.address, 0, flags], vec![name], last_error)?;
+        load_lock.published = false;
+        if module == 0 {
+            notes.push(format!("{dependency}:Win32={error}"));
+        } else {
+            notes.push(format!("{dependency}:ok"));
+        }
+    }
+    Ok(notes.join(","))
 }
 /// Resolve imports inside the target, register unwind data, then initialize once.
 pub unsafe fn load(
@@ -131,27 +204,37 @@ pub unsafe fn load(
         if library.contains(['/', '\\', ':']) {
             return Err("invalid import library name".into());
         }
-        let bundled = dependency_dir.join(&library);
+        let original = dependency_dir.join(&library);
+        let prefixed = dependency_dir.join(bundled_name(&library));
         let is_std = library.len() >= 4 && library[..4].eq_ignore_ascii_case("std-");
+        let bundled = if prefixed.is_file() {
+            Some(prefixed)
+        } else if original.is_file() {
+            Some(original)
+        } else {
+            None
+        };
         let use_bundled = if is_std {
-            if !bundled.is_file() {
+            if bundled.is_none() {
                 return Err(format!("matching Rust runtime missing: {library}"));
             }
             true
         } else {
-            bundled.is_file()
+            bundled.is_some()
         };
-        let path = if use_bundled {
+        let (path, bundled_bytes) = if let Some(bundled) = bundled.filter(|_| use_bundled) {
             let raw = bundled.to_string_lossy();
-            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            let path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
                 std::path::PathBuf::from(format!(r"\\{unc}"))
             } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
                 std::path::PathBuf::from(stripped)
             } else {
                 bundled.clone()
-            }
+            };
+            let bytes = std::fs::read(&bundled).ok();
+            (path, bytes)
         } else {
-            std::path::PathBuf::from(&library)
+            (std::path::PathBuf::from(&library), None)
         };
         let wide: Vec<u8> = path
             .as_os_str()
@@ -159,46 +242,89 @@ pub unsafe fn load(
             .chain(Some(0))
             .flat_map(u16::to_le_bytes)
             .collect();
-        let name = process.allocate(wide.len())?;
-        process.write(name.address, &wide)?;
-        load_lock.published = true;
-        let (entry, flags) = if use_bundled {
-            (runtime_loader, RUNTIME_SEARCH_FLAGS)
+        let strategies: &[(usize, usize)] = if use_bundled {
+            &[
+                (runtime_loader, RUNTIME_SEARCH_FLAGS),
+                (runtime_loader, 0),
+                (loader, 0),
+            ]
         } else {
-            (loader, 0)
+            &[(loader, 0)]
         };
-        let (module, error) =
-            process.call_with_error(entry, [name.address, 0, flags], vec![name], last_error)?;
-        load_lock.published = false; // The call finished; its buffers and failed-load guard can be released.
-        let module = module as usize;
+        let mut module = 0usize;
+        let mut error = 0u32;
+        let mut attempts = Vec::new();
+        let mut dependencies = String::new();
+        for (attempt, &(entry, flags)) in strategies.iter().enumerate() {
+            let name = process.allocate(wide.len())?;
+            process.write(name.address, &wide)?;
+            load_lock.published = true;
+            let (value, err) =
+                process.call_with_error(entry, [name.address, 0, flags], vec![name], last_error)?;
+            load_lock.published = false; // The call finished; its buffers and failed-load guard can be released.
+            module = value as usize;
+            error = err;
+            let strategy = if entry == runtime_loader {
+                "LoadLibraryExW"
+            } else {
+                "LoadLibraryW"
+            };
+            if module != 0 {
+                attempts.push(format!("{strategy}(0x{flags:X})=0x{module:X}"));
+                break;
+            }
+            attempts.push(format!("{strategy}(0x{flags:X})=err{error}"));
+            // A bundled runtime can fail with ERROR_MOD_NOT_FOUND when the target's
+            // loader cannot resolve one of its direct dependencies. Load them one
+            // by one (recording the exact failure) before the next load attempt.
+            if use_bundled && attempt == 0 {
+                if let Some(bytes) = bundled_bytes.as_deref() {
+                    dependencies = probe_dependencies(
+                        &process,
+                        loader,
+                        runtime_loader,
+                        last_error,
+                        dependency_dir,
+                        bytes,
+                        &mut load_lock,
+                    )?;
+                }
+            }
+        }
+        let attempts_text = attempts.join(",");
         if module == 0 {
             let policy = process
                 .signature_policy()
                 .map(|bits| format!("0x{bits:X}"))
                 .unwrap_or_else(|e| e);
-            return Err(format!("target failed to load dependency {library}; Win32={error} ({}); path={}; target_signature_policy={policy}",std::io::Error::from_raw_os_error(error as i32),path.display()));
+            let dependencies = if dependencies.is_empty() {
+                String::new()
+            } else {
+                format!("; dependencies=[{dependencies}]")
+            };
+            return Err(format!("target failed to load dependency {library}; Win32={error} ({}); path={}; target_signature_policy={policy}; attempts=[{attempts_text}]{dependencies}",std::io::Error::from_raw_os_error(error as i32),path.display()));
         }
-        // Only trust on-disk export RVAs for std-*.dll after confirming the target's mapped
-        // PE header matches the exact file on disk; other DLLs (e.g. vcruntime140.dll) may
-        // already be loaded from another build in the target and must use GetProcAddress.
-        let bundled_image = if is_std {
-            std::fs::read(&bundled).ok().filter(|file| {
-                let Some((nt, timestamp, size_of_image)) = pe::header_identity(file) else {
-                    return false;
-                };
-                let remote_nt = module
-                    .checked_add(0x3c)
-                    .and_then(|addr| process.read_u32(addr).ok());
-                let remote_ts = module
-                    .checked_add(nt + 8)
-                    .and_then(|addr| process.read_u32(addr).ok());
-                let remote_size = module
-                    .checked_add(nt + 80)
-                    .and_then(|addr| process.read_u32(addr).ok());
-                remote_nt == Some(nt as u32)
-                    && remote_ts == Some(timestamp)
-                    && remote_size == Some(size_of_image)
-            })
+        // Only trust on-disk export RVAs for bundled DLLs after confirming the
+        // target's mapped PE header matches the exact file on disk; system DLLs
+        // (and anything loaded from another build in the target) must use
+        // GetProcAddress.
+        let file_identity = if use_bundled {
+            bundled_bytes.as_deref().and_then(pe::header_identity)
+        } else {
+            None
+        };
+        let remote_identity = (|| {
+            let nt = process.read_u32(module.checked_add(0x3c)?).ok()?;
+            let timestamp = process
+                .read_u32(module.checked_add(nt as usize + 8)?)
+                .ok()?;
+            let image_size = process
+                .read_u32(module.checked_add(nt as usize + 80)?)
+                .ok()?;
+            Some((nt as usize, timestamp, image_size))
+        })();
+        let bundled_image = if file_identity.is_some() && file_identity == remote_identity {
+            bundled_bytes.as_deref()
         } else {
             None
         };
@@ -209,7 +335,6 @@ pub unsafe fn load(
                     let name_bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
                     let label = String::from_utf8_lossy(name_bytes).into_owned();
                     let direct = bundled_image
-                        .as_deref()
                         .and_then(|file| {
                             std::str::from_utf8(name_bytes)
                                 .ok()
@@ -236,10 +361,52 @@ pub unsafe fn load(
                     process.call_with_error(getproc, [module, argument, 0], keep, last_error)?;
                 load_lock.published = false;
                 if function == 0 {
-                    return Err(format!(
-                        "unresolved import {library}!{label} at IAT RVA 0x{slot:X}; Win32={error} ({}); module=0x{module:X}",
-                        std::io::Error::from_raw_os_error(error as i32)
-                    ));
+                    let mut details = format!(
+                        "unresolved import {library}!{label} at IAT RVA 0x{slot:X}; Win32={error} ({}); module=0x{module:X}; path={}; load=[{attempts_text}]",
+                        std::io::Error::from_raw_os_error(error as i32),
+                        path.display()
+                    );
+                    match (file_identity, remote_identity) {
+                        (Some((fnt, fts, fsz)), Some((rnt, rts, rsz))) => details.push_str(&format!(
+                            "; identity=file(nt=0x{fnt:X},ts={fts},size=0x{fsz:X}) remote(nt=0x{rnt:X},ts={rts},size=0x{rsz:X}) match={}",
+                            (fnt, fts, fsz) == (rnt, rts, rsz)
+                        )),
+                        (Some((fnt, fts, fsz)), None) => details.push_str(&format!(
+                            "; identity=file(nt=0x{fnt:X},ts={fts},size=0x{fsz:X}) remote=unreadable"
+                        )),
+                        (None, Some((rnt, rts, rsz))) => details.push_str(&format!(
+                            "; identity=file=none remote(nt=0x{rnt:X},ts={rts},size=0x{rsz:X})"
+                        )),
+                        (None, None) => details.push_str("; identity=file=none remote=unreadable"),
+                    }
+                    match loadlib::modules(pid) {
+                        Ok(loaded) => {
+                            let prefixed = bundled_name(&library);
+                            let same_name: Vec<String> = loaded
+                                .iter()
+                                .filter(|m| {
+                                    m.0.eq_ignore_ascii_case(&library)
+                                        || m.0.eq_ignore_ascii_case(&prefixed)
+                                })
+                                .map(|m| {
+                                    format!("{}@0x{:X}+0x{:X}[{}]", m.0, m.2, m.3, m.1.display())
+                                })
+                                .collect();
+                            let owner = loaded
+                                .iter()
+                                .find(|m| module >= m.2 && module - m.2 < m.3)
+                                .map(|m| {
+                                    format!("{}@0x{:X}+0x{:X}[{}]", m.0, m.2, m.3, m.1.display())
+                                })
+                                .unwrap_or_else(|| "unlisted".to_string());
+                            details.push_str(&format!(
+                                "; same_name=[{}]; owner={owner}",
+                                same_name.join(",")
+                            ));
+                        }
+                        Err(e) => details.push_str(&format!("; module_list_error={e}")),
+                    }
+                    return Err(details);
                 }
                 function
             };

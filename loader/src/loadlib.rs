@@ -102,7 +102,7 @@ fn wide_string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..value.iter().position(|&c| c == 0).unwrap_or(value.len())])
 }
 
-fn modules(pid: u32) -> Result<Vec<(String, PathBuf, usize, usize)>, String> {
+pub(crate) fn modules(pid: u32) -> Result<Vec<(String, PathBuf, usize, usize)>, String> {
     const ERROR_BAD_LENGTH: u32 = 24;
     const ERROR_PARTIAL_COPY: u32 = 299;
     unsafe {

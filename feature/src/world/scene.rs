@@ -36,11 +36,9 @@ type DrawSceneObjectFn =
 type SetupFogFn = unsafe extern "system" fn(usize, usize) -> usize;
 
 const SCENE_BATCH_STRIDE: usize = 0x70;
-const WORLD_MESH_STRIDE: usize = 0x50;
-const WORLD_MESH_COLOR: usize = 0x28;
-const MAX_WORLD_MESHES: usize = 8192;
 const PROP_BATCH_STRIDE: usize = 0x70;
 const PROP_BATCH_COLOR: usize = 0x50;
+const PROP_BATCH_MATERIAL: usize = 0x20;
 const MAX_PROP_BATCH: usize = 8192;
 const LIGHT_FUNCTION_RVA: usize = 0x19F300;
 // Verified local scenesystem PE: slot -> E9 thunk -> UpdateLightObject.
@@ -57,8 +55,118 @@ static LIGHT_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
 static LIGHT_INTENSITY: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LIGHT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_HITS: AtomicUsize = AtomicUsize::new(0);
+static SUN_LIGHT_HITS: AtomicUsize = AtomicUsize::new(0);
 static FLASH_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
 static FLASH_STRENGTH: AtomicU32 = AtomicU32::new(0);
+// Physical night shader (amphs nightmode port): every hook MULTIPLIES the
+// value the engine computed instead of replacing it, so map lighting detail
+// survives. Strength 1.0 is the exact amphs look; lower values blend toward
+// neutral (identity multipliers).
+static NIGHT_ENABLED: AtomicBool = AtomicBool::new(false);
+static NIGHT_R: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_G: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_B: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_SKY_R: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_SKY_G: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_SKY_B: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_CLOUD_R: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_CLOUD_G: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_CLOUD_B: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static NIGHT_SUN_FACTOR: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+// amphs nightmode constants (neverwin port): k_night_sky / k_night_clouds and
+// the default world multiplier color {64, 68, 92}.
+const NIGHT_WORLD_BASE: [f32; 3] = [64.0 / 255.0, 68.0 / 255.0, 92.0 / 255.0];
+const NIGHT_SKY_BASE: [f32; 3] = [0.5373, 0.5412, 0.5686];
+const NIGHT_CLOUD_BASE: [f32; 3] = [0.4706, 0.4824, 0.5059];
+
+fn scale_multiplier(base: [f32; 3], strength: f32) -> [f32; 3] {
+    let s = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        1.0 + (base[0] - 1.0) * s,
+        1.0 + (base[1] - 1.0) * s,
+        1.0 + (base[2] - 1.0) * s,
+    ]
+}
+
+fn store_rgb(r: &AtomicU32, g: &AtomicU32, b: &AtomicU32, value: [f32; 3]) {
+    r.store(value[0].to_bits(), Ordering::Relaxed);
+    g.store(value[1].to_bits(), Ordering::Relaxed);
+    b.store(value[2].to_bits(), Ordering::Relaxed);
+}
+
+fn load_rgb(r: &AtomicU32, g: &AtomicU32, b: &AtomicU32) -> [f32; 3] {
+    [
+        f32::from_bits(r.load(Ordering::Relaxed)),
+        f32::from_bits(g.load(Ordering::Relaxed)),
+        f32::from_bits(b.load(Ordering::Relaxed)),
+    ]
+}
+
+fn night_rgb() -> [f32; 3] {
+    load_rgb(&NIGHT_R, &NIGHT_G, &NIGHT_B)
+}
+
+fn night_sky_rgb() -> [f32; 3] {
+    load_rgb(&NIGHT_SKY_R, &NIGHT_SKY_G, &NIGHT_SKY_B)
+}
+
+fn night_cloud_rgb() -> [f32; 3] {
+    load_rgb(&NIGHT_CLOUD_R, &NIGHT_CLOUD_G, &NIGHT_CLOUD_B)
+}
+
+/// RGBA8 multiply (amphs `time_of_day::tint_rgba` layout: r low byte).
+fn tint_rgba(rgba: u32, m: [f32; 3]) -> u32 {
+    let channel = |v: u32, k: f32| -> u32 {
+        let k = if k.is_finite() { k } else { 1.0 };
+        (v as f32 * k + 0.5).clamp(0.0, 255.0) as u32
+    };
+    let r = channel(rgba & 0xFF, m[0]);
+    let g = channel((rgba >> 8) & 0xFF, m[1]);
+    let b = channel((rgba >> 16) & 0xFF, m[2]);
+    let a = (rgba >> 24) & 0xFF;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+const SUN_FRAME_OFFSET: usize = 0x178;
+
+/// CSceneLightObject light frame (amphs sun direction RE): position run out
+/// along the sun direction, normalized direction and up axis. Re-validated
+/// before any write so an engine layout shift makes the feature a no-op.
+fn is_sun_light_frame(frame: &[f32; 9]) -> bool {
+    if !frame.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let position = [frame[0], frame[1], frame[2]];
+    let direction = [frame[3], frame[4], frame[5]];
+    let up = [frame[6], frame[7], frame[8]];
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let tol = 0.03;
+    if (len(direction) - 1.0).abs() > tol || (len(up) - 1.0).abs() > tol {
+        return false;
+    }
+    let dot = direction[0] * up[0] + direction[1] * up[1] + direction[2] * up[2];
+    if dot.abs() > tol {
+        return false;
+    }
+    let distance = len(position);
+    if !distance.is_finite() || distance < 1000.0 {
+        return false;
+    }
+    let position_dir = [
+        position[0] / distance,
+        position[1] / distance,
+        position[2] / distance,
+    ];
+    let alignment = position_dir[0] * direction[0]
+        + position_dir[1] * direction[1]
+        + position_dir[2] * direction[2];
+    (alignment - 1.0).abs() <= tol
+}
 
 pub(crate) fn set_lightning_flash(color: [u8; 4], strength: f32) {
     FLASH_COLOR.store(u32::from_le_bytes(color), Ordering::Relaxed);
@@ -111,8 +219,9 @@ unsafe extern "system" fn hk_draw_light(a1: usize, object: usize, a3: usize) -> 
     }
     let call: DrawLightFn = std::mem::transmute(target);
     let lighting = LIGHT_ENABLED.load(Ordering::Acquire);
+    let night = NIGHT_ENABLED.load(Ordering::Acquire);
     let flash = f32::from_bits(FLASH_STRENGTH.load(Ordering::Acquire));
-    if (!lighting && flash <= 0.0) || !memory::is_plausible_ptr(object) {
+    if (!lighting && !night && flash <= 0.0) || !memory::is_plausible_ptr(object) {
         return call(a1, object, a3);
     }
     let address = (object + LIGHT_COLOR_OFFSET) as *mut [f32; 3];
@@ -128,6 +237,20 @@ unsafe extern "system" fn hk_draw_light(a1: usize, object: usize, a3: usize) -> 
     } else {
         saved
     };
+    // Nightmode: only the sun light_environment (validated frame at +0x178)
+    // is killed; point/spot lights keep their own / lighting color so they pop
+    // against the dark world.
+    if night {
+        if let Some(frame) = unsafe { memory::read::<[f32; 9]>(object + SUN_FRAME_OFFSET) } {
+            if is_sun_light_frame(&frame) {
+                let factor = f32::from_bits(NIGHT_SUN_FACTOR.load(Ordering::Relaxed));
+                for channel in &mut output {
+                    *channel *= factor;
+                }
+                SUN_LIGHT_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     let flash_color = FLASH_COLOR.load(Ordering::Relaxed).to_le_bytes();
     for channel in 0..3 {
         output[channel] += flash_color[channel] as f32 / 255.0 * flash;
@@ -143,6 +266,122 @@ unsafe extern "system" fn hk_draw_light(a1: usize, object: usize, a3: usize) -> 
 mod tests {
     use super::*;
 
+    // Tests mutate process-wide hook/atomic state; run them one at a time.
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn night_multipliers_blend_from_identity_to_amphs_constants() {
+        let close = |value: [f32; 3], expected: [f32; 3]| {
+            value
+                .iter()
+                .zip(expected)
+                .all(|(left, right)| (left - right).abs() < 1e-6)
+        };
+        assert_eq!(scale_multiplier(NIGHT_WORLD_BASE, 0.0), [1.0; 3]);
+        assert!(close(
+            scale_multiplier(NIGHT_WORLD_BASE, 1.0),
+            NIGHT_WORLD_BASE
+        ));
+        assert!(close(scale_multiplier(NIGHT_SKY_BASE, 1.0), NIGHT_SKY_BASE));
+        assert!(close(
+            scale_multiplier(NIGHT_CLOUD_BASE, 1.0),
+            NIGHT_CLOUD_BASE
+        ));
+        assert!(close(
+            scale_multiplier(NIGHT_WORLD_BASE, 2.0),
+            NIGHT_WORLD_BASE
+        ));
+        assert_eq!(scale_multiplier(NIGHT_SKY_BASE, -1.0), [1.0; 3]);
+        assert_eq!(scale_multiplier(NIGHT_SKY_BASE, f32::NAN), [1.0; 3]);
+        let half = scale_multiplier(NIGHT_WORLD_BASE, 0.5);
+        for channel in 0..3 {
+            assert!((half[channel] - (1.0 + (NIGHT_WORLD_BASE[channel] - 1.0) * 0.5)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn sun_light_frame_validation_requires_aligned_unit_frame() {
+        let valid = [0.0, 0.0, 2000.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        assert!(is_sun_light_frame(&valid));
+        let mut bad = valid;
+        bad[5] = 1.2;
+        assert!(!is_sun_light_frame(&bad));
+        let mut bad = valid;
+        bad[6] = 0.0;
+        bad[8] = 1.0;
+        bad[7] = 1.0;
+        assert!(!is_sun_light_frame(&bad));
+        let mut bad = valid;
+        bad[2] = 999.0;
+        assert!(!is_sun_light_frame(&bad));
+        let mut bad = valid;
+        bad[1] = 1000.0;
+        assert!(!is_sun_light_frame(&bad));
+        let mut bad = valid;
+        bad[0] = f32::NAN;
+        assert!(!is_sun_light_frame(&bad));
+    }
+
+    #[test]
+    fn night_modulates_original_rgb_without_changing_opacity() {
+        let source = u32::from_le_bytes([255, 128, 0, 79]);
+        assert_eq!(
+            tint_rgba(source, scale_multiplier(NIGHT_WORLD_BASE, 0.0)),
+            source
+        );
+        assert_eq!(
+            tint_rgba(source, scale_multiplier(NIGHT_WORLD_BASE, 1.0)).to_le_bytes(),
+            [64, 34, 0, 79]
+        );
+        assert_eq!(
+            tint_rgba(u32::MAX, NIGHT_SKY_BASE).to_le_bytes(),
+            [137, 138, 145, 255]
+        );
+    }
+
+    #[test]
+    fn night_separates_sun_clouds_and_world_without_changing_opacity() {
+        let source = u32::from_le_bytes([255, 255, 255, 121]);
+        let shade = |class, manual| {
+            prop_color(
+                source,
+                class,
+                false,
+                0,
+                true,
+                NIGHT_WORLD_BASE,
+                manual,
+                [80, 90, 100, 255],
+                [100, 120, 140, 255],
+                false,
+                NIGHT_CLOUD_BASE,
+                0.0,
+            )
+            .to_le_bytes()
+        };
+        assert_eq!(shade(materials::SCENE_CLOUD, false), [120, 123, 129, 121]);
+        assert_eq!(shade(materials::SCENE_SUN, false), [0, 0, 0, 121]);
+        assert_eq!(shade(materials::SCENE_PAINT, false), [64, 68, 92, 121]);
+        assert_eq!(shade(materials::SCENE_SKIP, false), source.to_le_bytes());
+        assert_eq!(shade(materials::SCENE_CLOUD, true), [80, 90, 100, 121]);
+        assert_eq!(shade(materials::SCENE_SUN, true), [100, 120, 140, 121]);
+    }
+
+    #[test]
+    fn material_tint_has_priority_and_falls_back_without_changing_settings() {
+        let mut a = yandere_config::settings::AmbienceSettings {
+            world_material: true,
+            world_material_color: [60, 90, 150, 255],
+            world_color: true,
+            world_color_tint: [30, 40, 80, 255],
+            ..Default::default()
+        };
+        assert_eq!(surface_tint(&a, true), Some(a.world_material_color));
+        assert_eq!(surface_tint(&a, false), None);
+        a.world_material = false;
+        assert_eq!(surface_tint(&a, true), Some(a.world_color_tint));
+    }
+
     static OBSERVED_LIGHT: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 
     unsafe extern "system" fn light_original(a1: usize, object: usize, a3: usize) -> usize {
@@ -153,10 +392,12 @@ mod tests {
 
     #[test]
     fn scene_light_color_is_overridden_only_during_the_original_call() {
+        let _guard = TEST_SERIAL.lock();
         let mut object = [0u8; 0x100];
         let address = object.as_mut_ptr() as usize;
         let saved = [1.5f32, 2.5, 3.5];
         let original = LIGHT_ORIGINAL.swap(light_original as *const () as usize, Ordering::AcqRel);
+        NIGHT_ENABLED.store(false, Ordering::Release);
         LIGHT_COLOR.store(u32::from_le_bytes([255, 128, 0, 255]), Ordering::Relaxed);
         LIGHT_INTENSITY.store(2.0f32.to_bits(), Ordering::Relaxed);
         LIGHT_ENABLED.store(true, Ordering::Release);
@@ -170,6 +411,42 @@ mod tests {
         }
         assert_eq!(*OBSERVED_LIGHT.lock(), [2.0, 128.0 / 255.0 * 2.0, 0.0]);
         LIGHT_ENABLED.store(false, Ordering::Release);
+        LIGHT_ORIGINAL.store(original, Ordering::Release);
+    }
+
+    #[test]
+    fn night_scales_only_the_validated_sun_light_and_restores_it() {
+        let _guard = TEST_SERIAL.lock();
+        let mut object = [0x7Fu8; 0x200];
+        let address = object.as_mut_ptr() as usize;
+        let saved = [1.5f32, 2.5, 3.5];
+        let original = LIGHT_ORIGINAL.swap(light_original as *const () as usize, Ordering::AcqRel);
+        let previous_factor = NIGHT_SUN_FACTOR.swap(0.25f32.to_bits(), Ordering::AcqRel);
+        LIGHT_ENABLED.store(false, Ordering::Release);
+        NIGHT_ENABLED.store(true, Ordering::Release);
+        unsafe {
+            std::ptr::write_unaligned((address + LIGHT_COLOR_OFFSET) as *mut [f32; 3], saved);
+            // Valid sun frame: position along the unit direction, unit up axis.
+            let frame = [0.0f32, 0.0, 2000.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+            std::ptr::write_unaligned((address + SUN_FRAME_OFFSET) as *mut [f32; 9], frame);
+            assert_eq!(hk_draw_light(1, address, 2), 1 ^ 2);
+            assert_eq!(*OBSERVED_LIGHT.lock(), [0.375, 0.625, 0.875]);
+            assert_eq!(
+                std::ptr::read_unaligned((address + LIGHT_COLOR_OFFSET) as *const [f32; 3]),
+                saved
+            );
+            // Point light frame (position too close): night leaves it untouched.
+            let frame = [0.0f32, 0.0, 10.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+            std::ptr::write_unaligned((address + SUN_FRAME_OFFSET) as *mut [f32; 9], frame);
+            assert_eq!(hk_draw_light(1, address, 2), 1 ^ 2);
+            assert_eq!(*OBSERVED_LIGHT.lock(), saved);
+            assert_eq!(
+                std::ptr::read_unaligned((address + LIGHT_COLOR_OFFSET) as *const [f32; 3]),
+                saved
+            );
+        }
+        NIGHT_ENABLED.store(false, Ordering::Release);
+        NIGHT_SUN_FACTOR.store(previous_factor, Ordering::Release);
         LIGHT_ORIGINAL.store(original, Ordering::Release);
     }
 
@@ -197,6 +474,7 @@ mod tests {
 
     #[test]
     fn skybox_hook_preserves_register_and_stack_arguments() {
+        let _guard = TEST_SERIAL.lock();
         let previous =
             ORIGINAL_DRAW_SKYBOX.swap(skybox_original as *const () as usize, Ordering::SeqCst);
         struct Restore(usize);
@@ -233,54 +511,107 @@ mod tests {
 
     static OBSERVED_WORLD_COLOR: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "system" fn aggregate_original(_: usize, _: usize, object_array: usize) -> usize {
-        let head = std::ptr::read_unaligned(object_array as *const usize);
-        let object = std::ptr::read_unaligned((head + 0x28) as *const usize);
-        let meshes = std::ptr::read_unaligned((object + 0x168) as *const usize);
-        OBSERVED_WORLD_COLOR.store(
-            std::ptr::read_unaligned((meshes + WORLD_MESH_COLOR) as *const u32),
-            Ordering::Relaxed,
-        );
+    unsafe extern "system" fn aggregate_original(_: usize, _: usize, _: usize) -> usize {
+        OBSERVED_WORLD_COLOR.store(0x1111_1111, Ordering::Relaxed);
         0xC0DE
     }
 
     #[test]
-    fn world_mesh_tint_exists_only_during_original_draw() {
-        let mut meshes = [0u8; WORLD_MESH_STRIDE * 2];
-        let mut object = [0u8; 0x200];
-        let mut head = [0u8; 0x40];
-        let mut object_array = [0usize; 1];
-        let mesh_base = meshes.as_mut_ptr() as usize;
+    fn aggregate_tint_preserves_opacity_and_leaves_source_mesh_unchanged() {
+        let _guard = TEST_SERIAL.lock();
+        // Mixing helper: RGB absolute tint keeps alpha, night multiplies.
+        assert_eq!(
+            surface_rgb(0x4433_2211, Some(0xFFAA_BBCC), None),
+            0x44AA_BBCC
+        );
+        assert_eq!(
+            surface_rgb(0x4433_2211, None, Some([0.0, 1.0, 0.0])),
+            0x4400_2200
+        );
+
+        // amphs `on_draw_scene_object_array` record path: the original draw
+        // runs first, then the committed light records are tinted.
+        let mut records = [0u8; 0x40];
+        let rec_base = records.as_mut_ptr() as usize;
+        let mut queue = [0u8; 0x20];
+        let queue_base = queue.as_mut_ptr() as usize;
+        let mut object_data = [0u8; 0x40];
+        let data_base = object_data.as_mut_ptr() as usize;
+        let mut object_array = [0usize; 2];
         unsafe {
-            std::ptr::write_unaligned((mesh_base + WORLD_MESH_COLOR) as *mut u32, 0x4433_2211);
+            std::ptr::write_unaligned(rec_base as *mut u32, 0x4433_2211);
+            std::ptr::write_unaligned((rec_base + 0x20) as *mut u32, 0x8877_6655);
+            std::ptr::write_unaligned((queue_base + 0x8) as *mut usize, rec_base + 0x40);
+            std::ptr::write_unaligned((queue_base + 0x18) as *mut usize, rec_base);
+            std::ptr::write_unaligned((data_base + 0x4) as *mut i32, 2);
+            std::ptr::write_unaligned((data_base + 0x38) as *mut i32, 0);
             std::ptr::write_unaligned(
-                (mesh_base + WORLD_MESH_STRIDE + WORLD_MESH_COLOR) as *mut u32,
-                0x8877_6655,
-            );
-            std::ptr::write_unaligned(
-                (object.as_mut_ptr() as usize + 0x168) as *mut usize,
-                mesh_base,
-            );
-            std::ptr::write_unaligned((object.as_mut_ptr() as usize + 0x194) as *mut i32, 2);
-            std::ptr::write_unaligned(
-                (head.as_mut_ptr() as usize + 0x28) as *mut usize,
-                object.as_mut_ptr() as usize,
+                (object_array.as_mut_ptr() as usize + 0x8) as *mut usize,
+                data_base,
             );
         }
-        object_array[0] = head.as_mut_ptr() as usize;
-        let old =
+        let queue_global = Box::new(queue_base);
+        let global_address = &*queue_global as *const usize as usize;
+        let previous_global = LIGHT_QUEUE_GLOBAL.swap(global_address, Ordering::SeqCst);
+        let previous_original =
             ORIGINAL_DRAW_WORLD.swap(aggregate_original as *const () as usize, Ordering::SeqCst);
+        struct Restore {
+            global: usize,
+            original: usize,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LIGHT_QUEUE_GLOBAL.store(self.global, Ordering::SeqCst);
+                ORIGINAL_DRAW_WORLD.store(self.original, Ordering::SeqCst);
+            }
+        }
+        let _restore = Restore {
+            global: previous_global,
+            original: previous_original,
+        };
+        OBSERVED_WORLD_COLOR.store(0, Ordering::Relaxed);
         WORLD_COLOR.store(0xFFAA_BBCC, Ordering::Relaxed);
         WORLD_COLOR_ENABLED.store(true, Ordering::Release);
+        NIGHT_ENABLED.store(false, Ordering::Release);
         let result = unsafe { hk_draw_world(1, 2, object_array.as_mut_ptr() as usize) };
         WORLD_COLOR_ENABLED.store(false, Ordering::Release);
-        ORIGINAL_DRAW_WORLD.store(old, Ordering::SeqCst);
         assert_eq!(result, 0xC0DE);
-        assert_eq!(OBSERVED_WORLD_COLOR.load(Ordering::Relaxed), 0x44AA_BBCC);
-        assert_eq!(
-            unsafe { std::ptr::read_unaligned((mesh_base + WORLD_MESH_COLOR) as *const u32) },
-            0x4433_2211
-        );
+        assert_eq!(OBSERVED_WORLD_COLOR.load(Ordering::Relaxed), 0x1111_1111);
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(rec_base as *const u32),
+                0x44AA_BBCC
+            );
+            assert_eq!(
+                std::ptr::read_unaligned((rec_base + 0x20) as *const u32),
+                0x88AA_BBCC
+            );
+        }
+
+        // Night without world color keeps the engine base and multiplies it.
+        let previous_night = night_rgb();
+        store_rgb(&NIGHT_R, &NIGHT_G, &NIGHT_B, NIGHT_WORLD_BASE);
+        NIGHT_ENABLED.store(true, Ordering::Release);
+        unsafe {
+            std::ptr::write_unaligned(rec_base as *mut u32, 0x4433_2211);
+            std::ptr::write_unaligned((rec_base + 0x20) as *mut u32, 0xFFFF_FFFF);
+            assert_eq!(
+                hk_draw_world(1, 2, object_array.as_mut_ptr() as usize),
+                0xC0DE
+            );
+        }
+        NIGHT_ENABLED.store(false, Ordering::Release);
+        store_rgb(&NIGHT_R, &NIGHT_G, &NIGHT_B, previous_night);
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(rec_base as *const u32).to_le_bytes(),
+                [4, 9, 18, 0x44]
+            );
+            assert_eq!(
+                std::ptr::read_unaligned((rec_base + 0x20) as *const u32).to_le_bytes(),
+                [64, 68, 92, 255]
+            );
+        }
     }
 
     static OBSERVED_PROP_COLOR: AtomicU32 = AtomicU32::new(0);
@@ -306,6 +637,7 @@ mod tests {
 
     #[test]
     fn prop_tint_preserves_arguments_and_restores_batch() {
+        let _guard = TEST_SERIAL.lock();
         let mut batch = [0u8; PROP_BATCH_STRIDE * 2];
         let base = batch.as_mut_ptr() as usize;
         unsafe {
@@ -322,7 +654,8 @@ mod tests {
         WORLD_COLOR_ENABLED.store(false, Ordering::Release);
         ORIGINAL_DRAW_PROP.store(old, Ordering::SeqCst);
         assert_eq!(result, 1);
-        assert_eq!(OBSERVED_PROP_COLOR.load(Ordering::Relaxed), 0xFFAA_BBCC);
+        // Only RGB comes from the tint. Opacity belongs to the original prop.
+        assert_eq!(OBSERVED_PROP_COLOR.load(Ordering::Relaxed), 0x44AA_BBCC);
         assert_eq!(
             unsafe { std::ptr::read_unaligned((base + PROP_BATCH_COLOR) as *const u32) },
             0x4433_2211
@@ -335,10 +668,31 @@ static ORIGINAL_DRAW_WORLD: AtomicUsize = AtomicUsize::new(0);
 static PROP_HOOKS: Mutex<Vec<CallHook>> = Mutex::new(Vec::new());
 static ORIGINAL_DRAW_PROP: AtomicUsize = AtomicUsize::new(0);
 static WORLD_COLOR_ENABLED: AtomicBool = AtomicBool::new(false);
+
+// Static surfaces can receive a tint; world_material color takes priority.
+fn surface_tint(a: &yandere_config::settings::AmbienceSettings, allowed: bool) -> Option<[u8; 4]> {
+    if !allowed {
+        None
+    } else if a.world_material {
+        Some(a.world_material_color)
+    } else {
+        a.world_color.then_some(a.world_color_tint)
+    }
+}
+
+fn surface_rgb(source: u32, tint: Option<u32>, night: Option<[f32; 3]>) -> u32 {
+    let rgba = (tint.unwrap_or(source) & 0x00ff_ffff) | (source & 0xff00_0000);
+    night.map_or(rgba, |scale| tint_rgba(rgba, scale))
+}
+
 static WORLD_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
 static SKY_REMOVE: AtomicBool = AtomicBool::new(false);
-static SKY_TINT_ENABLED: AtomicBool = AtomicBool::new(false);
-static SKY_TINT_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+static SKY_COLOR_ENABLED: AtomicBool = AtomicBool::new(false);
+static SKY_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+static SKY_CLOUD_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+static SKY_SUN_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+const LIGHT_QUEUE_PATTERN: &str = "48 8B 05 ? ? ? ? 48 C1 E1 04 48 03 48 18";
+static LIGHT_QUEUE_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static FOG_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static FOG_REMOVE: AtomicBool = AtomicBool::new(false);
 static FOG_END_BITS: AtomicU32 = AtomicU32::new(4000.0f32.to_bits());
@@ -417,52 +771,164 @@ fn install_world_color() {
     *WORLD_HOOK.lock() = Some(hook);
 }
 
+fn light_queue_global() -> usize {
+    let cached = LIGHT_QUEUE_GLOBAL.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let Some(address) = yandere_core::pattern::scan_module("scenesystem.dll", LIGHT_QUEUE_PATTERN)
+    else {
+        return 0;
+    };
+    let Some(rel) = (unsafe { memory::read::<i32>(address + 3) }) else {
+        return 0;
+    };
+    let global = (address + 7).wrapping_add_signed(rel as isize);
+    if !memory::is_plausible_ptr(global) {
+        return 0;
+    }
+    LIGHT_QUEUE_GLOBAL.store(global, Ordering::Release);
+    global
+}
+
+/// Amphs `on_draw_scene_object_array`: after the original draw the aggregate
+/// light records (light_data_queue base + index<<5) hold the colour/alpha of
+/// world and static props. Tint them with the configured world colour and/or
+/// multiply by the night colour. Alpha is preserved.
+unsafe fn apply_aggregate_colors(
+    object_array: usize,
+    tint_world: bool,
+    night: bool,
+) -> Option<usize> {
+    let global = light_queue_global();
+    let queue = memory::read_ptr(global)?;
+    if !memory::is_plausible_ptr(queue) {
+        return None;
+    }
+    let object_data = memory::read_ptr(object_array + 0x8)?;
+    if !memory::is_plausible_ptr(object_data) {
+        return None;
+    }
+    let base = memory::read_ptr(queue + 0x18)?;
+    if !memory::is_plausible_ptr(base) {
+        return None;
+    }
+    let count = memory::read::<i32>(object_data + 0x4)?;
+    let index = memory::read::<i32>(object_data + 0x38)?;
+    if !(1..=(1 << 20)).contains(&count) || !(0..=(1 << 22)).contains(&index) {
+        return None;
+    }
+    let committed_end = memory::read_ptr(queue + 0x8)?;
+    let count = count as usize;
+    let index = index as usize;
+    let end_offset = (index + count) * 0x20;
+    if committed_end == 0 || committed_end < base || end_offset > committed_end - base {
+        return None;
+    }
+    let start = base + index * 0x20;
+    let length = count * 0x20;
+    if !memory::is_plausible_ptr(start) || !memory::validate_range(start, length) {
+        return None;
+    }
+    let world_tint = WORLD_COLOR.load(Ordering::Relaxed);
+    let night_mult = night_rgb();
+    let mut changed = 0usize;
+    for i in 0..count {
+        let address = (start + i * 0x20) as *mut u32;
+        let current = std::ptr::read_unaligned(address);
+        let out = surface_rgb(
+            current,
+            tint_world.then_some(world_tint),
+            night.then_some(night_mult),
+        );
+        if out != current {
+            std::ptr::write_unaligned(address, out);
+            changed += 1;
+        }
+    }
+    Some(changed)
+}
+
 unsafe extern "system" fn hk_draw_world(a1: usize, a2: usize, object_array: usize) -> usize {
     let original = ORIGINAL_DRAW_WORLD.load(Ordering::Relaxed);
     if original == 0 {
         return 0;
     }
     let call: DrawAggregateArrayFn = std::mem::transmute(original);
-    if !WORLD_COLOR_ENABLED.load(Ordering::Relaxed) || !memory::is_plausible_ptr(object_array) {
-        return call(a1, a2, object_array);
+    let result = call(a1, a2, object_array);
+    let tint_world = WORLD_COLOR_ENABLED.load(Ordering::Acquire);
+    let night = NIGHT_ENABLED.load(Ordering::Acquire);
+    if (!tint_world && !night) || !memory::is_plausible_ptr(object_array) {
+        return result;
     }
     WORLD_HITS.fetch_add(1, Ordering::Relaxed);
-    let head = std::ptr::read_unaligned(object_array as *const usize);
-    if !memory::is_plausible_ptr(head) {
-        return call(a1, a2, object_array);
-    }
-    let object = std::ptr::read_unaligned((head + 0x28) as *const usize);
-    if !memory::is_plausible_ptr(object) {
-        return call(a1, a2, object_array);
-    }
-    let meshes = std::ptr::read_unaligned((object + 0x168) as *const usize);
-    let count = std::ptr::read_unaligned((object + 0x194) as *const i32);
-    if !memory::is_plausible_ptr(meshes) || count <= 0 || count as usize > MAX_WORLD_MESHES {
-        return call(a1, a2, object_array);
-    }
-    let count = count as usize;
-    let tint = WORLD_COLOR.load(Ordering::Relaxed).to_le_bytes();
-    // MaybeUninit avoids clearing a 32 KiB stack buffer on every scene call.
-    let mut originals = [const { MaybeUninit::<u32>::uninit() }; MAX_WORLD_MESHES];
-    for (index, saved) in originals[..count].iter_mut().enumerate() {
-        let address = meshes + index * WORLD_MESH_STRIDE + WORLD_MESH_COLOR;
-        let original = std::ptr::read_unaligned(address as *const u32);
-        saved.write(original);
-        let alpha = original.to_le_bytes()[3];
-        std::ptr::write_unaligned(
-            address as *mut u32,
-            u32::from_le_bytes([tint[0], tint[1], tint[2], alpha]),
-        );
-    }
-    WORLD_TINTED.fetch_add(count, Ordering::Relaxed);
-    let result = call(a1, a2, object_array);
-    for (index, saved) in originals[..count].iter().enumerate() {
-        std::ptr::write_unaligned(
-            (meshes + index * WORLD_MESH_STRIDE + WORLD_MESH_COLOR) as *mut u32,
-            saved.assume_init(),
-        );
+    if let Some(changed) = apply_aggregate_colors(object_array, tint_world, night) {
+        WORLD_TINTED.fetch_add(changed, Ordering::Relaxed);
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prop_color(
+    original: u32,
+    class: u8,
+    world_enabled: bool,
+    world_tint: u32,
+    night: bool,
+    night_mult: [f32; 3],
+    sky_color_enabled: bool,
+    cloud_color: [u8; 4],
+    sun_color: [u8; 4],
+    custom_sky: bool,
+    cloud_mult: [f32; 3],
+    sun_factor: f32,
+) -> u32 {
+    let rgb_scale = |rgba: u32, c: [u8; 4]| -> u32 {
+        tint_rgba(
+            rgba,
+            [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ],
+        )
+    };
+    match class {
+        materials::SCENE_CLOUD => {
+            if sky_color_enabled {
+                rgb_scale(original, cloud_color)
+            } else if custom_sky {
+                0
+            } else if night {
+                tint_rgba(original, cloud_mult)
+            } else {
+                original
+            }
+        }
+        materials::SCENE_SUN => {
+            if sky_color_enabled {
+                rgb_scale(original, sun_color)
+            } else if custom_sky {
+                0
+            } else if night {
+                tint_rgba(original, [sun_factor; 3])
+            } else {
+                original
+            }
+        }
+        _ => {
+            let paint = class == materials::SCENE_PAINT;
+            if world_enabled || (paint && night) {
+                surface_rgb(
+                    original,
+                    world_enabled.then_some(world_tint),
+                    (paint && night).then_some(night_mult),
+                )
+            } else {
+                original
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn hk_draw_prop(
@@ -482,8 +948,11 @@ unsafe extern "system" fn hk_draw_prop(
     }
     let call: DrawSceneObjectFn = std::mem::transmute(original);
     let tint_enabled = WORLD_COLOR_ENABLED.load(Ordering::Acquire);
+    let night = NIGHT_ENABLED.load(Ordering::Acquire);
+    let sky_color_enabled = SKY_COLOR_ENABLED.load(Ordering::Acquire);
+    let custom_sky = CUSTOM_SKY_MATERIAL.load(Ordering::Acquire) != 0;
     let material_active = materials::is_active();
-    if (!tint_enabled && !material_active)
+    if (!tint_enabled && !night && !sky_color_enabled && !custom_sky && !material_active)
         || !memory::is_plausible_ptr(batch)
         || batch_count <= 0
         || batch_count as usize > MAX_PROP_BATCH
@@ -491,32 +960,62 @@ unsafe extern "system" fn hk_draw_prop(
         return call(a1, a2, batch, batch_count, a5, a6, a7, a8);
     }
     let count = batch_count as usize;
-    // World material swaps the clone in (+0x20/+0x28) and tints; the world-color
-    // pass then overrides the tint. `end_batch` restores the material afterwards.
+    // Classify before the material swap replaces the primitive material with
+    // the world-material clone: clouds/sun/skip tokens must match the map's
+    // original material name.
+    let mut originals = [const { MaybeUninit::<u32>::uninit() }; MAX_PROP_BATCH];
+    let mut classes = [const { MaybeUninit::<u8>::uninit() }; MAX_PROP_BATCH];
+    for index in 0..count {
+        let entry = batch + index * PROP_BATCH_STRIDE;
+        originals[index].write(std::ptr::read_unaligned(
+            (entry + PROP_BATCH_COLOR) as *const u32,
+        ));
+        let material = memory::read_ptr_unchecked(entry + PROP_BATCH_MATERIAL).unwrap_or(0);
+        classes[index].write(if material != 0 {
+            materials::scene_material_kind(material)
+        } else {
+            materials::SCENE_SKIP
+        });
+    }
     let material_patched = if material_active {
         materials::begin_batch(batch, count)
     } else {
         0
     };
-    let mut originals = [const { MaybeUninit::<u32>::uninit() }; MAX_PROP_BATCH];
-    let painted = if tint_enabled {
-        let tint = WORLD_COLOR.load(Ordering::Relaxed);
-        for (index, saved) in originals[..count].iter_mut().enumerate() {
-            let address = batch + index * PROP_BATCH_STRIDE + PROP_BATCH_COLOR;
-            saved.write(std::ptr::read_unaligned(address as *const u32));
-            std::ptr::write_unaligned(address as *mut u32, tint);
-        }
-        PROP_TINTED.fetch_add(count, Ordering::Relaxed);
-        count
-    } else {
-        0
-    };
-    let result = call(a1, a2, batch, batch_count, a5, a6, a7, a8);
-    for (index, saved) in originals[..painted].iter().enumerate() {
-        std::ptr::write_unaligned(
-            (batch + index * PROP_BATCH_STRIDE + PROP_BATCH_COLOR) as *mut u32,
-            saved.assume_init(),
+    let world_tint = WORLD_COLOR.load(Ordering::Relaxed);
+    let night_mult = night_rgb();
+    let cloud_mult = night_cloud_rgb();
+    let sun_factor = f32::from_bits(NIGHT_SUN_FACTOR.load(Ordering::Relaxed));
+    let cloud_color = SKY_CLOUD_COLOR.load(Ordering::Relaxed).to_le_bytes();
+    let sun_color = SKY_SUN_COLOR.load(Ordering::Relaxed).to_le_bytes();
+    let mut changed = 0usize;
+    for index in 0..count {
+        let original = originals[index].assume_init();
+        let painted = prop_color(
+            original,
+            classes[index].assume_init(),
+            tint_enabled,
+            world_tint,
+            night,
+            night_mult,
+            sky_color_enabled,
+            cloud_color,
+            sun_color,
+            custom_sky,
+            cloud_mult,
+            sun_factor,
         );
+        if painted != original {
+            let address = (batch + index * PROP_BATCH_STRIDE + PROP_BATCH_COLOR) as *mut u32;
+            std::ptr::write_unaligned(address, painted);
+            changed += 1;
+        }
+    }
+    PROP_TINTED.fetch_add(changed, Ordering::Relaxed);
+    let result = call(a1, a2, batch, batch_count, a5, a6, a7, a8);
+    for (index, saved) in originals[..count].iter().enumerate() {
+        let address = (batch + index * PROP_BATCH_STRIDE + PROP_BATCH_COLOR) as *mut u32;
+        std::ptr::write_unaligned(address, saved.assume_init());
     }
     if material_patched > 0 {
         materials::end_batch(material_patched);
@@ -534,41 +1033,42 @@ pub fn sync_skybox_game_thread(state: &GameState) {
     let Some(settings) = state.try_settings() else {
         return;
     };
-    let night = settings.visual.ambience.night_shader;
-    // Night is a render-side override. It must not depend on the inventory
-    // mutation gate; only the explicit custom/selected skybox remains gated.
-    let enabled = night || (settings.misc.allow_writes && settings.visual.ambience.skybox);
-    // Rain Night is the physical night pass fallback; an explicitly selected
-    // skybox always wins, including a user supplied cubemap.
-    let idx = if night && !settings.visual.ambience.skybox {
-        12
-    } else {
-        settings.visual.ambience.skybox_idx
-    };
+    // Night modulates the map sky without swapping its material.
+    let enabled = settings.misc.allow_writes && settings.visual.ambience.skybox;
+    let idx = settings.visual.ambience.skybox_idx;
     let custom_file = settings.visual.ambience.custom_skybox_file.clone();
     drop(settings);
 
     let paths = &yandere_config::settings::SKYBOX_PATHS;
-    let custom_idx = paths.len();
-    if !enabled || idx == 0 || idx > custom_idx {
+    let builtin = paths.len();
+    if !enabled || idx == 0 {
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
         return;
     }
-    let path = if idx == custom_idx {
-        if !super::weather::set_custom_skybox_file(&custom_file) {
+    // Indices past the built-in list address local loose skies, then the
+    // manual "Local .vtex_c" slot. The local list is only needed there.
+    // `Cow` keeps the per-frame builtin path allocation-free.
+    let (path, custom_key): (std::borrow::Cow<'_, str>, u64) = if idx < builtin {
+        (paths[idx].into(), 0)
+    } else {
+        let local = yandere_config::settings::local_skyboxes();
+        let custom_idx = builtin + local.len();
+        if idx > custom_idx {
             CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
             return;
         }
-        "materials/embedded/yandere_custom_sky.vtex"
-    } else {
-        paths[idx]
-    };
-    let custom_key = if idx == custom_idx {
+        let file = if idx == custom_idx {
+            custom_file
+        } else {
+            local[idx - builtin].1.clone()
+        };
+        let Some(resource) = super::weather::register_custom_sky_file(&file) else {
+            CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
+            return;
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        custom_file.hash(&mut hasher);
-        hasher.finish()
-    } else {
-        0
+        file.hash(&mut hasher);
+        (resource.into(), hasher.finish())
     };
     if path.is_empty() {
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
@@ -582,7 +1082,7 @@ pub fn sync_skybox_game_thread(state: &GameState) {
         CUSTOM_SKY_MATERIAL.store(material, Ordering::Release);
         return;
     }
-    let Some(tex_binding) = (unsafe { super::weather::preload_vtex(path) }) else {
+    let Some(tex_binding) = (unsafe { super::weather::preload_vtex(&path) }) else {
         cache.push((idx, custom_key, 0, 0, 0));
         CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
         return;
@@ -665,6 +1165,12 @@ pub fn fog_installed() -> bool {
     !FOG_HOOKS.lock().is_empty()
 }
 
+/// Whether the physical night shader is currently active. Read by the
+/// exposure lock so auto exposure cannot brighten the darkened scene back.
+pub fn night_active() -> bool {
+    NIGHT_ENABLED.load(Ordering::Acquire)
+}
+
 pub fn diag_summary() -> String {
     format!(
         "world diag: hits={} tinted={} prop_hits={} prop_tinted={} skybox_hits={} fog_hits={} light_hooks={} light_calls={} light_hits={}",
@@ -684,37 +1190,29 @@ pub fn sync_settings(state: &GameState) {
     let settings = state.settings();
     let ambience = &settings.visual.ambience;
     let allowed = settings.misc.allow_writes;
-    // Night shader is a render-side scene override; do not silently disable it
-    // because the unrelated inventory/mutation gate is closed.
-    let night = ambience.night_shader;
-    let night_strength = if ambience.night_shader_strength.is_finite() {
+    let strength = if ambience.night_shader_strength.is_finite() {
         ambience.night_shader_strength.clamp(0.0, 1.0)
     } else {
         0.72
     };
-    let light_intensity = if night {
-        1.0 - night_strength * 0.82
-    } else if ambience.lighting_intensity.is_finite() {
+    let night = ambience.night_shader && strength > 0.0;
+    // The light pass covers local lamps too. Leave their original brightness
+    // intact unless a manual override was selected.
+    let light_intensity = if ambience.lighting_intensity.is_finite() {
         ambience.lighting_intensity.clamp(0.0, 4.0)
     } else {
         1.0
     };
-    let light_color = if night {
-        [112, 138, 190, 255]
-    } else {
-        ambience.lighting_color
-    };
-    LIGHT_COLOR.store(u32::from_le_bytes(light_color), Ordering::Relaxed);
+    LIGHT_COLOR.store(
+        u32::from_le_bytes(ambience.lighting_color),
+        Ordering::Relaxed,
+    );
     LIGHT_INTENSITY.store(light_intensity.to_bits(), Ordering::Relaxed);
-    LIGHT_ENABLED.store(night || (allowed && ambience.lighting), Ordering::Release);
+    LIGHT_ENABLED.store(allowed && ambience.lighting, Ordering::Release);
     let sky_remove = allowed && ambience.remove_3d_skybox;
-    let sky_tint = night || (allowed && ambience.skybox_color);
-    let sky_color = if night {
-        [40, 54, 88, 255]
-    } else {
-        ambience.sky_color
-    };
-    let fog_override = night || (allowed && (ambience.fog || ambience.remove_skybox_fog));
+    let manual_sky = allowed && ambience.skybox_color;
+    let sky_color = ambience.sky_color;
+    let fog_override = allowed && (ambience.fog || ambience.remove_skybox_fog);
     let fog_remove = ambience.remove_skybox_fog;
     let fog_end = if ambience.fog_end.is_finite() {
         ambience.fog_end.clamp(100.0, 20_000.0)
@@ -723,30 +1221,17 @@ pub fn sync_settings(state: &GameState) {
     };
     let fog_density = if fog_remove {
         0.0
-    } else if night {
-        0.035 + night_strength * 0.055
     } else if ambience.fog_density.is_finite() {
         ambience.fog_density.clamp(0.0, 1.0)
     } else {
         0.25
     };
-    let fog_color = if night {
-        [25, 35, 58, 255]
-    } else {
-        ambience.fog_color
-    };
-    let world_color = if night {
-        let floor = 1.0 - night_strength * 0.68;
-        [
-            (104.0 * floor) as u8,
-            (126.0 * floor) as u8,
-            (174.0 * floor) as u8,
-            255,
-        ]
-    } else {
-        ambience.world_color_tint
-    };
-    let world_color_enabled = night || (allowed && ambience.world_color);
+    let fog_color = ambience.fog_color;
+    let surface = surface_tint(ambience, allowed);
+    let world_color = surface.unwrap_or([255; 4]);
+    let material = allowed && ambience.world_material;
+    let cloud = ambience.cloud_color;
+    let sun = ambience.sun_color;
     drop(settings);
     if CLIENT_BASE_CACHED.load(Ordering::Relaxed) == 0 {
         if let Some(base) = module_base("client.dll") {
@@ -754,10 +1239,32 @@ pub fn sync_settings(state: &GameState) {
         }
     }
     SKY_REMOVE.store(sky_remove, Ordering::Release);
+    store_rgb(
+        &NIGHT_R,
+        &NIGHT_G,
+        &NIGHT_B,
+        scale_multiplier(NIGHT_WORLD_BASE, if material { 0.0 } else { strength }),
+    );
+    store_rgb(
+        &NIGHT_SKY_R,
+        &NIGHT_SKY_G,
+        &NIGHT_SKY_B,
+        scale_multiplier(NIGHT_SKY_BASE, strength),
+    );
+    store_rgb(
+        &NIGHT_CLOUD_R,
+        &NIGHT_CLOUD_G,
+        &NIGHT_CLOUD_B,
+        scale_multiplier(NIGHT_CLOUD_BASE, strength),
+    );
+    NIGHT_SUN_FACTOR.store((1.0 - strength).to_bits(), Ordering::Relaxed);
+    NIGHT_ENABLED.store(night, Ordering::Release);
     WORLD_COLOR.store(u32::from_le_bytes(world_color), Ordering::Relaxed);
-    WORLD_COLOR_ENABLED.store(world_color_enabled, Ordering::Release);
-    SKY_TINT_COLOR.store(u32::from_le_bytes(sky_color), Ordering::Relaxed);
-    SKY_TINT_ENABLED.store(sky_tint, Ordering::Release);
+    WORLD_COLOR_ENABLED.store(surface.is_some(), Ordering::Release);
+    SKY_COLOR.store(u32::from_le_bytes(sky_color), Ordering::Relaxed);
+    SKY_CLOUD_COLOR.store(u32::from_le_bytes(cloud), Ordering::Relaxed);
+    SKY_SUN_COLOR.store(u32::from_le_bytes(sun), Ordering::Relaxed);
+    SKY_COLOR_ENABLED.store(manual_sky, Ordering::Release);
     FOG_END_BITS.store(fog_end.to_bits(), Ordering::Relaxed);
     FOG_DENSITY_BITS.store(fog_density.to_bits(), Ordering::Relaxed);
     FOG_COLOR_U32.store(u32::from_le_bytes(fog_color), Ordering::Relaxed);
@@ -769,6 +1276,8 @@ pub fn shutdown() {
     CUSTOM_SKY_MATERIAL.store(0, Ordering::Release);
     FLASH_STRENGTH.store(0, Ordering::Release);
     LIGHT_ENABLED.store(false, Ordering::Release);
+    NIGHT_ENABLED.store(false, Ordering::Release);
+    SKY_COLOR_ENABLED.store(false, Ordering::Release);
     if let Some(hook) = LIGHT_VTABLE_HOOK.lock().take() {
         unsafe { hook.restore() };
     }
@@ -808,15 +1317,20 @@ unsafe extern "system" fn hk_draw_skybox_array(
     }
     let original: DrawSkyboxFn = std::mem::transmute(original);
     let custom_mat = CUSTOM_SKY_MATERIAL.load(Ordering::Acquire);
-    let tint = SKY_TINT_ENABLED.load(Ordering::Acquire);
-    let valid_batch = (custom_mat != 0 || tint) && a4 > 0 && a4 <= 4096;
+    let manual = SKY_COLOR_ENABLED.load(Ordering::Acquire);
+    let replace_material = custom_mat != 0;
+    // amphs nightmode: custom sky colour wins, otherwise the map sky tint is
+    // multiplied by k_night_sky (never replaced).
+    let night_sky = NIGHT_ENABLED.load(Ordering::Acquire) && !manual;
+    let tint = replace_material || manual || night_sky;
+    let valid_batch = tint && a4 > 0 && a4 <= 4096;
     let descriptor = if valid_batch {
         memory::read_ptr_unchecked(a3 + (a4 as usize) * SCENE_BATCH_STRIDE - 0x58)
     } else {
         None
     };
     let mut saved_binding: Option<(usize, usize)> = None;
-    if let (Some(desc), true) = (descriptor, custom_mat != 0) {
+    if let (Some(desc), true) = (descriptor, replace_material) {
         if let Some(binding) = memory::read_ptr_unchecked(desc + SKY_MATERIAL_BINDING) {
             if let Some(orig_mat) = memory::read_ptr_unchecked(binding) {
                 std::ptr::write_unaligned(binding as *mut usize, custom_mat);
@@ -826,14 +1340,28 @@ unsafe extern "system" fn hk_draw_skybox_array(
     }
     let rgb_address = descriptor.map(|desc| desc + SKY_RGB);
     let saved_rgb = rgb_address.and_then(|addr| memory::read_unchecked::<[f32; 3]>(addr));
-    if let (Some(addr), Some(_)) = (rgb_address, saved_rgb) {
+    if let (Some(addr), Some(rgb)) = (rgb_address, saved_rgb) {
         let replacement = if tint {
-            let c = SKY_TINT_COLOR.load(Ordering::Relaxed).to_le_bytes();
-            [
-                c[0] as f32 / 255.0,
-                c[1] as f32 / 255.0,
-                c[2] as f32 / 255.0,
-            ]
+            // A replaced sky material carries its own texture tint, so start
+            // neutral; the map sky keeps its engine tint as the base.
+            let mut base = if replace_material { [1.0; 3] } else { rgb };
+            if manual {
+                let c = SKY_COLOR.load(Ordering::Relaxed).to_le_bytes();
+                let mult = [
+                    c[0] as f32 / 255.0,
+                    c[1] as f32 / 255.0,
+                    c[2] as f32 / 255.0,
+                ];
+                for i in 0..3 {
+                    base[i] *= mult[i];
+                }
+            } else if night_sky {
+                let mult = night_sky_rgb();
+                for i in 0..3 {
+                    base[i] *= mult[i];
+                }
+            }
+            base
         } else {
             // Command pipeline: — neutralize map tint to (1,1,1) when custom skybox is active.
             [1.0, 1.0, 1.0]

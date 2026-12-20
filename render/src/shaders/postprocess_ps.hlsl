@@ -35,25 +35,31 @@ float hud_protection_mask(float2 uv) {
 float4 main(PS_IN i) : SV_Target {
     float3 col = gScene.Sample(gSampler, i.uv).rgb;
 
-    // Bounded 17-tap shutter integration, stable weights and protected HUD.
+    // Integrate symmetric pairs around the current frame. Keep HUD regions sharp.
     if (p4.w > 0.5f) {
         float2 centered = i.uv - 0.5f;
         float dist = length(centered);
         float edge_mask = smoothstep(0.04f, 0.34f, dist);
         float hud_mask = hud_protection_mask(i.uv);
         float2 direction = (p4.xy * lerp(0.35f, 1.0f, edge_mask) + centered * (p4.z * edge_mask)) * hud_mask;
-        if (dot(direction, direction) > 1e-8f) {
-            float3 sum = 0.0f;
-            float total = 0.0f;
+        float radius = length(direction / p2.zw);
+        if (radius > 0.35f) {
+            float3 sum = col * col;
+            float total = 1.0f;
             float center_luma = luma709(col);
-            [unroll] for (int tap = -8; tap <= 8; ++tap) {
-                float t = (float)tap / 8.0f;
-                float3 sample_color = gScene.Sample(gSampler, saturate(i.uv + direction * t)).rgb;
-                float weight = exp(-2.0f * t * t) / (1.0f + 3.0f * abs(luma709(sample_color) - center_luma));
-                sum += sample_color * weight;
-                total += weight;
+            int pairs = (int)clamp(ceil(radius * 0.85f), 3.0f, 12.0f);
+            [loop] for (int tap = 1; tap <= pairs; ++tap) {
+                float t = (float)tap / (float)pairs;
+                float2 offset = direction * t;
+                float3 a = gScene.SampleLevel(gSampler, saturate(i.uv + offset), 0).rgb;
+                float3 b = gScene.SampleLevel(gSampler, saturate(i.uv - offset), 0).rgb;
+                float w = exp(-2.5f * t * t);
+                float wa = w / (1.0f + 1.5f * abs(luma709(a) - center_luma));
+                float wb = w / (1.0f + 1.5f * abs(luma709(b) - center_luma));
+                sum += a * a * wa + b * b * wb;
+                total += wa + wb;
             }
-            col = sum / max(total, 0.001f);
+            col = lerp(col, sqrt(sum / total), smoothstep(0.35f, 1.6f, radius));
         }
     }
 

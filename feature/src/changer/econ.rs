@@ -60,6 +60,10 @@ struct Backend {
 static BACKEND: OnceLock<Option<Backend>> = OnceLock::new();
 static RECORDS: OnceLock<Mutex<HashMap<usize, Record>>> = OnceLock::new();
 static AGENT: Mutex<Option<ModelChange>> = Mutex::new(None);
+static ARMS_MODEL: Mutex<Option<ModelChange>> = Mutex::new(None);
+/// Loose custom model preloaded via the native resource loader; retried only
+/// when the selection changes, never per tick.
+static CUSTOM_MODEL_PRECACHED: Mutex<String> = Mutex::new(String::new());
 // This capability is retained solely for restoring this backend's own saved
 // fields on the engine thread. New application always acquires a fresh guard.
 static CLEANUP_GUARD: Mutex<Option<MutationGuard>> = Mutex::new(None);
@@ -363,6 +367,52 @@ impl ModelChange {
         if entity_token(self.entity) == Some(self.token) {
             set_model(backend, self.entity, &self.original, guard);
             set_mesh(backend, self.entity, self.mesh, guard);
+        }
+    }
+}
+
+/// Loads a loose `.vmdl` (game `csgo` folder) once per path so `SetModel` finds
+/// the resource immediately; catalog agent models are already resident. One
+/// blocking attempt per selection — `SetModel` loads on demand afterwards.
+fn preload_loose_model(path: &str) {
+    let mut cached = CUSTOM_MODEL_PRECACHED.lock();
+    if cached.as_str() == path {
+        return;
+    }
+    unsafe { crate::world::weather::preload_resource(path, b"vmdl") };
+    *cached = path.to_owned();
+}
+
+/// First-person arms entity (`PAWN_HUD_ARMS`): the viewmodel keeps the original
+/// agent's hands unless the same model is applied here (celerity parity).
+unsafe fn sync_arms(backend: &Backend, pawn: usize, desired: Option<&str>, guard: &MutationGuard) {
+    let mut arms_model = ARMS_MODEL.lock();
+    let arms =
+        memory::read_unchecked::<u32>(pawn + PAWN_HUD_ARMS).and_then(|handle| resolve(handle));
+    if arms_model.as_ref().is_some_and(|a| {
+        Some(a.entity) != arms || entity_token(a.entity) != Some(a.token) || desired.is_none()
+    }) {
+        if let Some(change) = arms_model.take() {
+            change.restore(backend, guard);
+        }
+    }
+    let Some(arms) = arms else {
+        return;
+    };
+    let Some(desired) = desired else {
+        return;
+    };
+    if arms_model.is_none() {
+        *arms_model = ModelChange::capture(arms);
+    }
+    if let Some(change) = arms_model.as_mut() {
+        if change.desired != desired || model_name(arms).as_deref() != Some(desired) {
+            change.frames = REAPPLY_FRAMES;
+            change.desired = desired.to_owned();
+        }
+        if change.frames > 0 {
+            set_model(backend, arms, desired, guard);
+            change.frames -= 1;
         }
     }
 }
@@ -838,6 +888,7 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
         status::update(status::DISABLED, 0, 0, 0);
         unsafe {
             sync_agent(backend, 0, None, &guard);
+            sync_arms(backend, 0, None, &guard);
         }
         for (_, record) in records.drain() {
             unsafe {
@@ -863,12 +914,21 @@ pub fn on_frame_stage(stage: i32, state: &GameState) {
         }
     }
     unsafe {
-        let agent_model = skins
-            .agent_enabled
-            .then(|| skin_catalog::model(skins.agent_def_index))
-            .flatten()
-            .filter(|model| model.starts_with("agents/") && !model.contains("/shared/"));
+        let custom_model = if skins.custom_model_enabled && !skins.custom_model_path.is_empty() {
+            preload_loose_model(&skins.custom_model_path);
+            Some(skins.custom_model_path.as_str())
+        } else {
+            None
+        };
+        let agent_model = custom_model.or_else(|| {
+            skins
+                .agent_enabled
+                .then(|| skin_catalog::model(skins.agent_def_index))
+                .flatten()
+                .filter(|model| model.starts_with("agents/") && !model.contains("/shared/"))
+        });
         sync_agent(backend, pawn.address, agent_model, &guard);
+        sync_arms(backend, pawn.address, agent_model, &guard);
         if let Some(services) = memory::read_ptr_unchecked(pawn.address + PAWN_WEAPON_SERVICES) {
             let vector = services + WEAPON_SERVICES_WEAPONS;
             let count =
@@ -1030,6 +1090,7 @@ fn restore_all() {
     if let Some(backend) = BACKEND.get().and_then(Option::as_ref) {
         unsafe {
             sync_agent(backend, 0, None, &guard);
+            sync_arms(backend, 0, None, &guard);
         }
         for (_, record) in records().lock().drain() {
             unsafe {

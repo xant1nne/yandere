@@ -13,6 +13,9 @@ mod native;
 
 pub(crate) use native::create_vmat;
 pub(crate) use native::{begin_batch, end_batch, is_active};
+pub(crate) use native::{
+    clear_scene_kinds, scene_material_kind, SCENE_CLOUD, SCENE_PAINT, SCENE_SKIP, SCENE_SUN,
+};
 pub use native::{installed, UpdateError};
 
 static LAST_ERROR: Mutex<Option<UpdateError>> = Mutex::new(None);

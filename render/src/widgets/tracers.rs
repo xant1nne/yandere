@@ -4,23 +4,22 @@ use yandere_core::math::{w2s, Vec2, Vec3};
 
 pub const STYLE_NAMES: [&str; 5] = ["Beam", "Yandere", "Laser", "Pulse", "Lightning"];
 const BEAM_GLOW_WIDTH: f32 = 5.0;
-const LIGHTNING_SEGMENTS: usize = 18;
+const LIGHTNING_SEGMENTS: usize = 32;
 const PULSE_SEGMENTS: usize = 12;
-pub const HEARTS_PER_FRAME: usize = 32;
-const HEARTS_PER_TRACE: usize = 8;
-const HEART_SPACING: f32 = 100.0;
-const HEART_RADIUS: f32 = 5.0;
+pub const HEARTS_PER_FRAME: usize = 48;
+const HEARTS_PER_TRACE: usize = 12;
+const HEART_SCREEN_SPACING: f32 = 104.0;
+const HEART_RADIUS: f32 = 7.0;
 const NEAR_W: f32 = 0.01;
 pub const IMPACT_LIFETIME: f32 = 0.55;
 pub const HITMARKER_LIFETIME: f32 = 0.36;
 pub const HIT_EFFECT_LIFETIME: f32 = 0.18;
 pub const FORTNITE_DMG_LIFETIME: f32 = 0.92;
 const IMPACT_FLASH_SECONDS: f32 = 0.075;
-const IMPACT_SPARKS: usize = 10;
-const IMPACT_DUST_PUFFS: usize = 4;
+const IMPACT_PULSE_SECONDS: f32 = 0.24;
+const IMPACT_SPARKS: usize = 14;
+const IMPACT_DUST_PUFFS: usize = 5;
 const IMPACT_GRAVITY: f32 = 260.0;
-const IMPACT_SPARK_SPEED: f32 = 75.0;
-const IMPACT_TRAIL_SECONDS: f32 = 0.025;
 const HEART: [(f32, f32); 17] = [
     (0.0, 0.95),
     (-0.3, 0.65),
@@ -53,6 +52,71 @@ fn ring(dl: &mut DrawList, cx: f32, cy: f32, radius: f32, thickness: f32, color:
         *point = (cx + angle.cos() * radius, cy + angle.sin() * radius);
     }
     dl.polyline(&points, thickness, color);
+}
+
+fn hash_unit(seed: u32, salt: u32) -> f32 {
+    let mut h = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9));
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h as f32 / u32::MAX as f32
+}
+
+fn heart_points(cx: f32, cy: f32, radius: f32, rotation: f32) -> [(f32, f32); 17] {
+    let (sin, cos) = rotation.sin_cos();
+    HEART.map(|(x, y)| {
+        let rx = x * cos - y * sin;
+        let ry = x * sin + y * cos;
+        (cx + rx * radius, cy + ry * radius)
+    })
+}
+
+/// Filled pink heart with a soft glow halo, used by the Yandere tracer and the
+/// Yandere kill effect.
+fn draw_heart(dl: &mut DrawList, cx: f32, cy: f32, radius: f32, rotation: f32, color: Color) {
+    let points = heart_points(cx, cy, radius, rotation);
+    let alpha = color[3];
+    let glow = [
+        color[0],
+        color[1],
+        color[2],
+        (u16::from(alpha) * 2 / 5) as u8,
+    ];
+    dl.polyline(&points, (radius * 0.62).max(1.5), glow);
+    // Two convex halves split down the symmetry axis give a solid fill.
+    let left = [
+        points[0], points[1], points[2], points[3], points[4], points[5], points[6], points[7],
+        points[8],
+    ];
+    let right = [
+        points[8], points[9], points[10], points[11], points[12], points[13], points[14],
+        points[15], points[16],
+    ];
+    let body = [color[0], color[1], color[2], alpha];
+    let shade = [
+        (color[0] as f32 * 0.84) as u8,
+        (color[1] as f32 * 0.78) as u8,
+        (color[2] as f32 * 0.86) as u8,
+        alpha,
+    ];
+    dl.convex_poly(&left, body);
+    dl.convex_poly(&right, shade);
+    let (sin, cos) = rotation.sin_cos();
+    let hx = -0.42;
+    let hy = -0.42;
+    dl.circle_filled(
+        cx + (hx * cos - hy * sin) * radius,
+        cy + (hx * sin + hy * cos) * radius,
+        (radius * 0.2).max(0.7),
+        [255, 238, 247, alpha],
+    );
+    dl.polyline(
+        &points,
+        (radius * 0.16).clamp(0.75, 1.3),
+        [255, 244, 250, alpha],
+    );
 }
 
 fn clip_screen(a: Vec2, b: Vec2, width: f32, height: f32) -> Option<(Vec2, Vec2)> {
@@ -135,44 +199,36 @@ pub fn draw_impact(
     point: Vec3,
     age: f32,
 ) {
+    draw_impact_colored(dl, matrix, viewport, point, age, [255, 190, 90, 235]);
+}
+
+fn draw_impact_colored(
+    dl: &mut DrawList,
+    matrix: &[f32; 16],
+    viewport: (f32, f32),
+    point: Vec3,
+    age: f32,
+    color: Color,
+) {
     if !age.is_finite() || !(0.0..IMPACT_LIFETIME).contains(&age) || !finite(point) {
         return;
     }
-    let fade = 1.0 - age / IMPACT_LIFETIME;
+    let fade = (1.0 - age / IMPACT_LIFETIME).clamp(0.0, 1.0);
     // Position-derived seed keeps every burst stable between render frames.
     let seed = point.x.to_bits().wrapping_mul(31)
         ^ point.y.to_bits().rotate_left(11)
         ^ point.z.to_bits().rotate_left(19);
-    for i in 0..IMPACT_SPARKS {
-        let phase =
-            (seed.wrapping_add(i as u32 * 7919) % 65536) as f32 * (std::f32::consts::TAU / 65536.0);
-        let velocity = Vec3::new(
-            phase.cos() * IMPACT_SPARK_SPEED,
-            phase.sin() * IMPACT_SPARK_SPEED,
-            IMPACT_SPARK_SPEED * (0.4 + i as f32 / IMPACT_SPARKS as f32),
-        );
-        let position = |t: f32| {
-            point
-                .add(velocity.scale(t))
-                .sub(Vec3::new(0.0, 0.0, 0.5 * IMPACT_GRAVITY * t * t))
-        };
-        if let Some((a, b)) = project_segment(
-            matrix,
-            position((age - IMPACT_TRAIL_SECONDS).max(0.0)),
-            position(age),
-            viewport.0,
-            viewport.1,
-        ) {
-            dl.line(
-                a.x,
-                a.y,
-                b.x,
-                b.y,
-                1.0,
-                [255, 190, 90, (255.0 * fade * fade) as u8],
-            );
-        }
-    }
+    let base_a = if color[3] == 0 { 235u8 } else { color[3] };
+    let hot = |mix: f32, alpha: f32| -> Color {
+        let mix = mix.clamp(0.0, 1.0);
+        let alpha = (base_a as f32 * alpha.clamp(0.0, 1.0)) as u8;
+        [
+            (color[0] as f32 + (255.0 - color[0] as f32) * mix) as u8,
+            (color[1] as f32 + (255.0 - color[1] as f32) * mix) as u8,
+            (color[2] as f32 + (255.0 - color[2] as f32) * mix) as u8,
+            alpha,
+        ]
+    };
     let sprite = |dl: &mut DrawList, p: Vec3, radius: f32, color: Color| {
         let Some(screen) = w2s(matrix, p, viewport.0, viewport.1) else {
             return;
@@ -191,24 +247,216 @@ pub fn draw_impact(
             dl.circle_filled(screen.x, screen.y, radius, color);
         }
     };
+    // Varied ballistic sparks: each has its own cone angle, speed, trail length
+    // and thickness, drawn with a soft halo plus a white-hot core.
+    for i in 0..IMPACT_SPARKS {
+        let u = hash_unit(seed, i as u32 * 3 + 1);
+        let v = hash_unit(seed, i as u32 * 3 + 2);
+        let w = hash_unit(seed, i as u32 * 3 + 3);
+        let azimuth = u * std::f32::consts::TAU;
+        let elevation = 0.12 + v * 1.12;
+        let speed = 55.0 + w * 150.0;
+        let velocity = Vec3::new(
+            azimuth.cos() * elevation.cos() * speed,
+            azimuth.sin() * elevation.cos() * speed,
+            elevation.sin() * speed + 18.0,
+        );
+        let flight = |t: f32| {
+            point
+                .add(velocity.scale(t))
+                .sub(Vec3::new(0.0, 0.0, 0.5 * IMPACT_GRAVITY * t * t))
+        };
+        // Fast sparks burn out first. The slower embers coast after their trails vanish.
+        let life = IMPACT_LIFETIME * (1.0 - 0.48 * w);
+        let remaining = 1.0 - age / life;
+        if remaining <= 0.0 {
+            continue;
+        }
+        let head = flight(age);
+        let trail = (0.018 + w * 0.036) * remaining;
+        if let Some((a, b)) = project_segment(
+            matrix,
+            flight((age - trail).max(0.0)),
+            head,
+            viewport.0,
+            viewport.1,
+        ) {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = dx.hypot(dy);
+            if len > 0.5 {
+                let half = (0.65 + w * 0.65) / len;
+                dl.line(a.x, a.y, b.x, b.y, 3.8, hot(0.1, remaining * 0.26));
+                dl.convex_poly(
+                    &[
+                        (a.x, a.y),
+                        (b.x - dy * half, b.y + dx * half),
+                        (b.x + dy * half, b.y - dx * half),
+                    ],
+                    hot(remaining * 0.88, remaining),
+                );
+            }
+        }
+        sprite(
+            dl,
+            head,
+            0.32 + 0.22 * remaining,
+            hot(0.25 + remaining * 0.75, remaining.sqrt()),
+        );
+    }
+    // Layered smoke/dust puffs that drift outward, rise and expand.
+    let dust = [
+        (150.0 + color[0] as f32 * 0.1) as u8,
+        (140.0 + color[1] as f32 * 0.1) as u8,
+        (128.0 + color[2] as f32 * 0.1) as u8,
+    ];
     for i in 0..IMPACT_DUST_PUFFS {
-        let phase = i as f32 * std::f32::consts::TAU / IMPACT_DUST_PUFFS as f32;
+        let u = hash_unit(seed, 100 + i as u32);
+        let azimuth = (i as f32 + u * 0.7) * std::f32::consts::TAU / IMPACT_DUST_PUFFS as f32;
+        let spread = 12.0 + u * 18.0;
         let p = point.add(Vec3::new(
-            phase.cos() * age * 10.0,
-            phase.sin() * age * 10.0,
-            age * 14.0,
+            azimuth.cos() * age * spread,
+            azimuth.sin() * age * spread,
+            age * (10.0 + u * 12.0),
         ));
+        let grow = 1.2 + age * (13.0 + u * 8.0);
+        let puff_a = fade * (0.2 + u * 0.14);
         sprite(
             dl,
             p,
-            1.0 + age * 12.0,
-            [150, 137, 119, (32.0 * fade) as u8],
+            grow * 1.35,
+            [
+                dust[0],
+                dust[1],
+                dust[2],
+                (base_a as f32 * puff_a * 0.45) as u8,
+            ],
         );
+        sprite(
+            dl,
+            p,
+            grow,
+            [dust[0], dust[1], dust[2], (base_a as f32 * puff_a) as u8],
+        );
+    }
+    // Expanding shockwave ring anchored to the 3D impact point.
+    if age < IMPACT_PULSE_SECONDS {
+        if let Some(screen) = w2s(matrix, point, viewport.0, viewport.1) {
+            let w = matrix[12] * point.x + matrix[13] * point.y + matrix[14] * point.z + matrix[15];
+            if w > NEAR_W && screen.x.is_finite() && screen.y.is_finite() {
+                let scale =
+                    (matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2]).sqrt();
+                let sc = viewport.0 * 0.5 * scale / w;
+                let u = (age / IMPACT_PULSE_SECONDS).clamp(0.0, 1.0);
+                let expansion = u * (2.0 - u);
+                let radius = ((1.5 + expansion * 22.0) * sc).clamp(1.5, 42.0);
+                let intensity = (1.0 - u).powi(2);
+                ring(
+                    dl,
+                    screen.x,
+                    screen.y,
+                    radius,
+                    3.8,
+                    hot(0.0, intensity * 0.2),
+                );
+                ring(
+                    dl,
+                    screen.x,
+                    screen.y,
+                    radius,
+                    1.1,
+                    hot(0.65, intensity * 0.85),
+                );
+            }
+        }
     }
     if age < IMPACT_FLASH_SECONDS {
         let flash = 1.0 - age / IMPACT_FLASH_SECONDS;
-        sprite(dl, point, 7.0, [255, 180, 65, (65.0 * flash) as u8]);
-        sprite(dl, point, 2.0, [255, 244, 210, (230.0 * flash) as u8]);
+        sprite(dl, point, 10.0, hot(0.15, flash * 0.22));
+        sprite(dl, point, 5.0, hot(0.55, flash * 0.55));
+        sprite(dl, point, 1.8, hot(1.0, flash));
+    }
+}
+
+// Midpoint displacement in screen pixels keeps the discharge visible even
+// when the view is aligned with the shot. Only the endpoints seed the shape.
+fn lightning(dl: &mut DrawList, a: Vec2, b: Vec2, seed: u32, color: Color, width: f32) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 0.5 {
+        return;
+    }
+    let (tx, ty) = (dx / len, dy / len);
+    let noise = |i| hash_unit(seed, i) * 2.0 - 1.0;
+    let count = ((len / 12.0).ceil() as usize)
+        .clamp(2, LIGHTNING_SEGMENTS)
+        .next_power_of_two();
+    let mut points = [(0.0, 0.0); LIGHTNING_SEGMENTS + 1];
+    points[0] = (a.x, a.y);
+    points[count] = (b.x, b.y);
+    let mut step = count / 2;
+    let mut amplitude = (len * 0.09).min(55.0);
+    while step > 0 {
+        for i in (step..count).step_by(step * 2) {
+            let (x, y) = points[i - step];
+            let (u, v) = points[i + step];
+            let offset = noise(i as u32) * amplitude;
+            let t = 0.5 + noise(i as u32 + 40) * 0.14;
+            points[i] = (x + (u - x) * t - ty * offset, y + (v - y) * t + tx * offset);
+        }
+        step /= 2;
+        amplitude *= 0.62;
+    }
+    let alpha = |v: f32| (color[3] as f32 * v) as u8;
+    let tint = |v| [color[0], color[1], color[2], alpha(v)];
+    // Forks sit behind the luminous main channel.
+    if count >= 8 {
+        for k in 0..(count / 8) {
+            let salt = 100 + k as u32 * 20;
+            let origin = points[2 + k * 8 + (hash_unit(seed, salt) * 3.0) as usize];
+            let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let reach = len.min(840.0) * (0.14 + noise(salt + 1) * 0.06);
+            let mut prev = origin;
+            for j in 1..=6 {
+                let t = j as f32 / 6.0;
+                let along = reach * (t + noise(salt + 2 * j) * 0.09);
+                let across = side * reach * (t * 0.74 + noise(salt + 2 * j + 1) * 0.16);
+                let x = origin.0 + tx * along - ty * across;
+                let y = origin.1 + ty * along + tx * across;
+                let strength = 1.0 - t * 0.8;
+                dl.line(prev.0, prev.1, x, y, width + 2.0, tint(0.22 * strength));
+                dl.line(
+                    prev.0,
+                    prev.1,
+                    x,
+                    y,
+                    0.55 + width * strength * 0.6,
+                    tint(strength),
+                );
+                prev = (x, y);
+            }
+        }
+    }
+    laser_path(dl, &points[..=count], color, width);
+}
+
+fn laser_path(dl: &mut DrawList, path: &[(f32, f32)], color: Color, thickness: f32) {
+    let alpha = color[3];
+    let tint = |a| [color[0], color[1], color[2], a];
+    dl.polyline(path, thickness + 9.0, tint(alpha / 10));
+    dl.polyline(path, thickness + 4.2, tint(alpha / 4));
+    dl.polyline(
+        path,
+        thickness + 1.4,
+        tint((u16::from(alpha) * 3 / 4) as u8),
+    );
+    dl.polyline(path, thickness, color);
+    let core = [255, 255, 255, (u16::from(alpha) * 9 / 10) as u8];
+    dl.polyline(path, (thickness * 0.42).max(0.6), core);
+    let flare = (thickness * 1.5).clamp(1.6, 4.0);
+    for (px, py) in [path[0], path[path.len() - 1]] {
+        dl.circle_filled(px, py, flare * 2.6, tint(alpha / 3));
+        dl.circle_filled(px, py, flare, core);
     }
 }
 
@@ -233,81 +481,137 @@ pub fn draw_trace(
     };
     let mut glow = color;
     glow[3] /= 7;
-    if style == 3 || style == 4 {
-        let count = if style == 4 {
-            LIGHTNING_SEGMENTS
-        } else {
-            PULSE_SEGMENTS
-        };
+    if style == 4 {
+        let seed = start.x.to_bits()
+            ^ start.y.to_bits().rotate_left(7)
+            ^ start.z.to_bits().rotate_left(11)
+            ^ end.x.to_bits().rotate_left(17)
+            ^ end.y.to_bits().rotate_left(21)
+            ^ end.z.to_bits().rotate_left(25);
+        lightning(dl, a, b, seed, color, thickness);
+        return;
+    }
+    if style == 3 {
         let delta = end.sub(start);
-        let horizontal = Vec3::new(-delta.y, delta.x, 0.0).normalized();
-        let perpendicular = if horizontal.length_sqr() > 0.5 {
-            horizontal
-        } else {
-            Vec3::new(1.0, 0.0, 0.0)
-        };
-        let seed = start.x.to_bits() ^ end.y.to_bits().rotate_left(13);
-        let mut previous = start;
-        for i in 1..=count {
-            let t = i as f32 / count as f32;
-            let next = if style == 4 {
-                let noise = seed.wrapping_add(i as u32 * 7919).rotate_left(7);
-                let offset =
-                    ((noise % 1024) as f32 / 511.5 - 1.0) * (std::f32::consts::PI * t).sin() * 5.0;
-                start.add(delta.scale(t)).add(perpendicular.scale(offset))
-            } else {
-                start.add(delta.scale(t))
-            };
-            if style == 4 || i % 2 == 1 {
-                if let Some((p, q)) =
-                    project_segment(matrix, previous, next, viewport.0, viewport.1)
-                {
-                    dl.line(p.x, p.y, q.x, q.y, thickness + BEAM_GLOW_WIDTH, glow);
-                    dl.line(p.x, p.y, q.x, q.y, thickness, color);
-                }
+        let at = |i: usize| start.add(delta.scale(i as f32 / PULSE_SEGMENTS as f32));
+        for i in (0..PULSE_SEGMENTS).step_by(2) {
+            if let Some((p, q)) = project_segment(matrix, at(i), at(i + 1), viewport.0, viewport.1)
+            {
+                dl.line(p.x, p.y, q.x, q.y, thickness + BEAM_GLOW_WIDTH, glow);
+                dl.line(p.x, p.y, q.x, q.y, thickness, color);
             }
-            previous = next;
         }
         return;
     }
-    let glow_width = if style == 2 { 1.5 } else { BEAM_GLOW_WIDTH };
-    dl.line(a.x, a.y, b.x, b.y, thickness + glow_width, glow);
+    if style == 2 {
+        laser_path(dl, &[(a.x, a.y), (b.x, b.y)], color, thickness);
+        return;
+    }
+    if style == 1 {
+        yandere_trail(dl, a, b, color, thickness, heart_budget);
+        return;
+    }
+    dl.line(a.x, a.y, b.x, b.y, thickness + BEAM_GLOW_WIDTH, glow);
     glow[3] = color[3] / 3;
-    dl.line(a.x, a.y, b.x, b.y, thickness + glow_width * 0.4, glow);
+    dl.line(a.x, a.y, b.x, b.y, thickness + BEAM_GLOW_WIDTH * 0.4, glow);
     dl.line(a.x, a.y, b.x, b.y, thickness, color);
     let core = [255, 248, 240, (u16::from(color[3]) * 3 / 4) as u8];
-    if style != 1 {
-        dl.line(a.x, a.y, b.x, b.y, (thickness * 0.35).max(0.5), core);
-    }
-    if style != 1 || *heart_budget == 0 {
+    dl.line(a.x, a.y, b.x, b.y, (thickness * 0.35).max(0.5), core);
+}
+
+fn yandere_trail(
+    dl: &mut DrawList,
+    a: Vec2,
+    b: Vec2,
+    color: Color,
+    width: f32,
+    budget: &mut usize,
+) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    if color[3] == 0 || !len.is_finite() || len < 0.5 {
         return;
     }
-    let delta = end.sub(start);
-    let length = delta.length();
-    if !length.is_finite() || length < HEART_SPACING {
-        return;
-    }
-    let count = ((length / HEART_SPACING) as usize).min(HEARTS_PER_TRACE);
-    for i in 0..count {
-        if *heart_budget == 0 {
-            break;
+    let count = if len < 42.0 {
+        0
+    } else {
+        ((len / HEART_SCREEN_SPACING).round() as usize)
+            .clamp(1, HEARTS_PER_TRACE)
+            .min(*budget)
+    };
+    let tint = |opacity: f32| {
+        [
+            color[0],
+            color[1],
+            color[2],
+            (color[3] as f32 * opacity) as u8,
+        ]
+    };
+    let pearl = [255, 233, 246, color[3]];
+    let spacing = len / (count + 1) as f32;
+    let point = |s: f32, offset: f32| {
+        (
+            a.x + (dx * s - dy * offset) / len,
+            a.y + (dy * s + dx * offset) / len,
+        )
+    };
+    // Leave a gap around each heart so the strands don't show through as it fades.
+    let arc = (spacing * 0.065).min(6.0);
+    let radius = |i: usize| {
+        if i % 2 == 1 {
+            HEART_RADIUS
+        } else {
+            HEART_RADIUS * 0.73
         }
-        let point = start.add(delta.scale((i + 1) as f32 / (count + 1) as f32));
-        let Some(screen) = w2s(matrix, point, viewport.0, viewport.1) else {
-            continue;
+    };
+    for i in 0..=count {
+        let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let start = if i == 0 { 0.0 } else { radius(i) + 2.0 };
+        let end = if i == count {
+            spacing
+        } else {
+            spacing - radius(i + 1) - 2.0
         };
-        if ![screen.x, screen.y].iter().all(|v| v.is_finite())
-            || screen.x < HEART_RADIUS
-            || screen.y < HEART_RADIUS
-            || screen.x > viewport.0 - HEART_RADIUS
-            || screen.y > viewport.1 - HEART_RADIUS
-        {
-            continue;
+        let base = spacing * i as f32;
+        let mut ribbon = [(0.0, 0.0); 9];
+        let mut echo = ribbon;
+        for j in 0..=8 {
+            let t = j as f32 / 8.0;
+            let s = base + start + (end - start) * t;
+            let wave = if count == 0 {
+                0.0
+            } else {
+                dir * arc * 4.0 * t * (1.0 - t)
+            };
+            ribbon[j] = point(s, wave);
+            echo[j] = point(s, -wave * 0.7);
         }
-        let points = HEART.map(|(x, y)| (screen.x + x * HEART_RADIUS, screen.y + y * HEART_RADIUS));
-        dl.polyline(&points, thickness.min(1.5), color);
-        *heart_budget -= 1;
+        dl.polyline(&ribbon, width + 5.0, tint(0.08));
+        dl.polyline(&ribbon, width + 1.2, tint(0.42));
+        dl.polyline(&ribbon, (width * 0.55).max(0.8), pearl);
+        if count > 0 {
+            dl.polyline(&echo, 1.1, tint(0.7));
+            if spacing > 52.0 {
+                let (x, y) = echo[4];
+                let r = if i % 2 == 0 { 3.4 } else { 2.5 };
+                dl.circle_filled(x, y, r * 1.5, tint(0.15));
+                for side in [-1.0, 1.0] {
+                    dl.convex_poly(
+                        &[(x, y - r * 1.5), (x + side * 0.85, y), (x, y + r * 1.5)],
+                        pearl,
+                    );
+                    dl.convex_poly(&[(x - r, y), (x, y + side * 0.8), (x + r, y)], pearl);
+                }
+            }
+        }
+        if i > 0 {
+            let (x, y) = point(base, 0.0);
+            let r = radius(i);
+            dl.circle_filled(x, y, r * 1.65, tint(0.1));
+            draw_heart(dl, x, y, r, dir * 0.2, color);
+        }
     }
+    *budget -= count;
 }
 
 fn hsv_to_rgba(h: f32, s: f32, v: f32, a: u8) -> Color {
@@ -356,12 +660,13 @@ pub fn draw_impact_styled(
     if style == 0 {
         // Match the lifetime control instead of disappearing at the fixed
         // particle age regardless of the selected impact duration.
-        draw_impact(
+        draw_impact_colored(
             dl,
             matrix,
             viewport,
             point,
             age / lifetime * IMPACT_LIFETIME,
+            color,
         );
         return;
     }
@@ -372,10 +677,27 @@ pub fn draw_impact_styled(
     };
     let base_a = if color[3] == 0 { 220u8 } else { color[3] };
     let line_col = [color[0], color[1], color[2], (base_a as f32 * fade) as u8];
+    let glow_col = [
+        color[0],
+        color[1],
+        color[2],
+        (base_a as f32 * fade * 0.22) as u8,
+    ];
+    // Brief pop-in scale so the marker lands with a punch, then settles.
+    let pop = 1.0 + 0.32 * (1.0 - (age / (lifetime * 0.16).max(0.001)).min(1.0));
+    impact_pulse(
+        dl,
+        matrix,
+        viewport,
+        point,
+        age,
+        (lifetime * 0.3).min(0.45),
+        [color[0], color[1], color[2], base_a],
+    );
 
     if style == 1 {
         // 3D world-space projected cube box (half-extent 2.5u).
-        let h = 2.5;
+        let h = 2.5 * pop;
         let corners_3d = [
             Vec3::new(point.x - h, point.y - h, point.z - h),
             Vec3::new(point.x + h, point.y - h, point.z - h),
@@ -400,7 +722,7 @@ pub fn draw_impact_styled(
             color[0],
             color[1],
             color[2],
-            (base_a as f32 * 0.22 * fade) as u8,
+            (base_a as f32 * 0.26 * fade) as u8,
         ];
         let faces = [
             [0, 1, 2, 3],
@@ -435,12 +757,13 @@ pub fn draw_impact_styled(
         ];
         for (a, b) in edges {
             if let Some((sa, sb)) = clip_screen(pts[a], pts[b], viewport.0, viewport.1) {
-                dl.line(sa.x, sa.y, sb.x, sb.y, 1.15, line_col);
+                dl.line(sa.x, sa.y, sb.x, sb.y, 3.6, glow_col);
+                dl.line(sa.x, sa.y, sb.x, sb.y, 1.2, line_col);
             }
         }
     } else {
-        // 3D orthogonal world cross + center dot.
-        let r = 4.2;
+        // 3D orthogonal world cross + glowing center dot.
+        let r = 4.2 * pop;
         let axes = [
             (
                 Vec3::new(point.x - r, point.y, point.z),
@@ -457,14 +780,67 @@ pub fn draw_impact_styled(
         ];
         for (a, b) in axes {
             if let Some((sa, sb)) = project_segment(matrix, a, b, viewport.0, viewport.1) {
-                dl.line(sa.x, sa.y, sb.x, sb.y, 1.35, line_col);
+                dl.line(sa.x, sa.y, sb.x, sb.y, 3.8, glow_col);
+                dl.line(sa.x, sa.y, sb.x, sb.y, 1.4, line_col);
             }
         }
         if let Some(c) = w2s(matrix, point, viewport.0, viewport.1) {
             if c.x >= 0.0 && c.x <= viewport.0 && c.y >= 0.0 && c.y <= viewport.1 {
+                dl.circle_filled(c.x, c.y, 4.6, glow_col);
                 dl.circle_filled(c.x, c.y, 2.2, [255, 255, 255, (235.0 * fade) as u8]);
             }
         }
+    }
+}
+
+/// Expanding hit-pulse ring with a hot center flare shared by the 3D markers.
+fn impact_pulse(
+    dl: &mut DrawList,
+    matrix: &[f32; 16],
+    viewport: (f32, f32),
+    point: Vec3,
+    age: f32,
+    span: f32,
+    color: Color,
+) {
+    if !age.is_finite() || !span.is_finite() || span <= 0.0 || age < 0.0 || age >= span {
+        return;
+    }
+    let Some(screen) = w2s(matrix, point, viewport.0, viewport.1) else {
+        return;
+    };
+    let w = matrix[12] * point.x + matrix[13] * point.y + matrix[14] * point.z + matrix[15];
+    if w <= NEAR_W || !screen.x.is_finite() || !screen.y.is_finite() {
+        return;
+    }
+    let norm = (matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2]).sqrt();
+    let sc = viewport.0 * 0.5 * norm / w;
+    let u = (age / span).clamp(0.0, 1.0);
+    let radius = ((0.9 + u * 5.2) * sc).clamp(2.0, 46.0);
+    let a = (color[3] as f32 * (1.0 - u).powf(1.5) * 0.55) as u8;
+    ring(
+        dl,
+        screen.x,
+        screen.y,
+        radius,
+        1.2,
+        [color[0], color[1], color[2], a],
+    );
+    if u < 0.5 {
+        let f = (1.0 - u / 0.5) * (color[3] as f32 / 255.0);
+        let cr = (1.4 * sc).clamp(1.2, 9.0);
+        dl.circle_filled(
+            screen.x,
+            screen.y,
+            cr * 1.8,
+            [color[0], color[1], color[2], (110.0 * f) as u8],
+        );
+        dl.circle_filled(
+            screen.x,
+            screen.y,
+            cr * 0.8,
+            [255, 255, 255, (230.0 * f) as u8],
+        );
     }
 }
 
@@ -651,12 +1027,22 @@ pub fn draw_kill_effect(
             [220, 210, 255, (180.0 * fade) as u8],
         );
     } else if style == 2 {
+        ring(
+            dl,
+            w * 0.5,
+            h * 0.5,
+            radius * 0.55,
+            1.2,
+            [255, 170, 205, (150.0 * fade) as u8],
+        );
+        let alpha = (240.0 * fade) as u8;
         for i in 0..10 {
             let a = (i as f32 + (seed & 7) as f32 * 0.13) * std::f32::consts::TAU / 10.0;
             let cx = w * 0.5 + a.cos() * radius;
             let cy = h * 0.5 + a.sin() * radius;
-            let points = HEART.map(|(x, y)| (cx + x * 5.5, cy + y * 5.5));
-            dl.polyline(&points, 1.5, [238, 88, 150, (240.0 * fade) as u8]);
+            let tilt = (hash_unit(seed, i as u32 + 3) - 0.5) * 0.7;
+            let r = 6.0 + (i % 3) as f32 * 1.1;
+            draw_heart(dl, cx, cy, r, tilt, [238, 88, 150, alpha]);
         }
     } else {
         for i in 0..18 {
@@ -958,7 +1344,7 @@ pub fn draw_angel_wings(
     rainbow: bool,
     time_sec: f32,
 ) {
-    if !finite(spine_pos) || !yaw_deg.is_finite() {
+    if !finite(spine_pos) || !yaw_deg.is_finite() || !scale.is_finite() || !time_sec.is_finite() {
         return;
     }
     let scale = scale.clamp(0.5, 2.0);
@@ -968,83 +1354,68 @@ pub fn draw_angel_wings(
     let up = Vec3::new(0.0, 0.0, 1.0);
     let anchor = spine_pos.sub(fwd.scale(2.8)).add(up.scale(3.0));
 
-    let flap = (time_sec * 2.4).sin() * 0.14;
     let base_a = if color[3] == 0 { 210u8 } else { color[3] };
-
-    // 3 layered feather tiers: (count, span_x, length, width, z_offset, pitch_bias, alpha_mul)
-    let tiers: [(usize, f32, f32, f32, f32, f32, f32); 3] = [
-        (6, 34.0, 25.0, 5.0, 9.0, 0.32, 0.86), // primary long upper feathers
-        (5, 25.0, 19.0, 4.3, 2.0, -0.08, 0.78), // secondary mid feathers
-        (4, 17.0, 13.5, 3.6, -4.5, -0.35, 0.70), // lower covert plumes
+    // Long flight feathers behind two shorter rows of overlapping coverts.
+    let tiers = [
+        (10, 1.0, 4.6, 0.84),
+        (8, 0.72, 4.0, 0.9),
+        (6, 0.48, 3.4, 1.0),
     ];
-
     for side in [-1.0f32, 1.0f32] {
-        for (tier_idx, &(count, span_x, len, width, z_off, pitch_bias, alpha_mul)) in
-            tiers.iter().enumerate()
-        {
+        let outward = right.scale(side);
+        for (tier_idx, &(count, span, width, alpha_mul)) in tiers.iter().enumerate() {
             for k in 0..count {
-                let frac = k as f32 / (count.saturating_sub(1).max(1)) as f32;
-                let root_out = (2.2 + frac * span_x * 0.36) * scale;
-                let root_back = (0.5 + frac * 4.5 + flap * 5.0 * frac) * scale;
-                let root_z = (z_off + (1.0 - frac) * 6.0 + flap * 6.5 * frac) * scale;
-
-                let root = anchor
-                    .add(right.scale(side * root_out))
-                    .sub(fwd.scale(root_back))
-                    .add(up.scale(root_z));
-
-                // Feather direction fans outward, slightly backward, and arcs from upward to downward.
-                let out_dir = 0.78 + frac * 0.28;
-                let back_dir = 0.35 + frac * 0.25 + flap * 0.45;
-                let up_dir = pitch_bias + (0.45 - frac * 0.95) + flap * 0.35;
-                let dir_raw = right
-                    .scale(side * out_dir)
-                    .sub(fwd.scale(back_dir))
-                    .add(up.scale(up_dir));
-                let dir_len = dir_raw.length_sqr().sqrt().max(1e-4);
-                let dir = dir_raw.scale(1.0 / dir_len);
-
-                let f_len = len * (0.78 + 0.32 * (1.0 - (frac - 0.35).abs())) * scale;
-                let f_wid = width * scale;
-
-                let tip = root.add(dir.scale(f_len));
-                // Tangent perpendicular to feather axis for plume width.
-                let perp = Vec3::new(-dir.y, dir.x, 0.35);
-                let perp_len = perp.length_sqr().sqrt().max(1e-4);
-                let perp = perp.scale(f_wid / perp_len);
-
-                // A rounded, tapered plume replaces the old four-point diamond.
-                // Width peaks below the midpoint and closes smoothly at the tip.
-                const PLUME_POINTS: usize = 12;
-                let mut poly = [(0.0, 0.0); PLUME_POINTS];
-                let mut projected = true;
-                for (index, point) in poly.iter_mut().enumerate() {
-                    let (t, side) = if index < PLUME_POINTS / 2 {
-                        (index as f32 / (PLUME_POINTS / 2) as f32, 1.0)
-                    } else {
-                        (
-                            (PLUME_POINTS - index) as f32 / (PLUME_POINTS / 2) as f32,
-                            -1.0,
-                        )
-                    };
-                    let width = (std::f32::consts::PI * t).sin() * (1.0 - t * 0.45);
-                    let world = root.add(dir.scale(f_len * t)).add(perp.scale(side * width));
-                    if let Some(screen) = w2s(matrix, world, viewport.0, viewport.1)
-                        .filter(|p| p.x.is_finite() && p.y.is_finite())
-                    {
-                        *point = (screen.x, screen.y);
-                    } else {
-                        projected = false;
-                        break;
-                    }
-                }
-                let (Some(a), Some(c)) = (
-                    w2s(matrix, root, viewport.0, viewport.1),
-                    w2s(matrix, tip, viewport.0, viewport.1),
-                ) else {
-                    continue;
+                let frac = k as f32 / (count - 1) as f32;
+                let phase = time_sec * 2.1 - frac * 0.85 - tier_idx as f32 * 0.18;
+                let lift = phase.sin();
+                let sweep = 0.38 + 0.13 * phase.cos();
+                let x = 2.0 + frac * 16.0 * span;
+                let z = (frac * 19.0 + (frac * std::f32::consts::PI).sin() * 3.0) * span;
+                let dx = (9.0 + frac * 16.0) * span;
+                let dz = (-21.0 + frac * frac * 31.0 + lift * (2.0 + frac * 4.0)) * span;
+                let world = |u: f32, v: f32| {
+                    anchor
+                        .add(outward.scale(u * scale))
+                        .sub(fwd.scale((u * sweep + tier_idx as f32 * 0.75) * scale))
+                        .add(up.scale(v * scale))
                 };
-                if !projected || ![a.x, a.y, c.x, c.y].iter().all(|v| v.is_finite()) {
+                let root = world(x, z);
+                let tip = world(x + dx, z + dz);
+                let perp = up
+                    .scale(dx)
+                    .sub(outward.scale(dz))
+                    .normalized()
+                    .scale(width * scale);
+                let project = |p| {
+                    w2s(matrix, p, viewport.0, viewport.1)
+                        .filter(|v| v.x.is_finite() && v.y.is_finite())
+                        .map(|v| (v.x, v.y))
+                };
+                // Two differently lit vanes share a swept quill.
+                let mut top = [(0.0, 0.0); 7];
+                let mut bottom = top;
+                let mut shaft = top;
+                let mut visible = true;
+                for i in 0..=6 {
+                    let t = i as f32 / 6.0;
+                    let profile = 4.0 * t * (1.0 - t);
+                    let center = root
+                        .add(tip.sub(root).scale(t))
+                        .add(perp.scale(0.42 * profile));
+                    let spread = perp.scale(profile * (1.0 - 0.4 * t));
+                    let (Some(a), Some(b), Some(c)) = (
+                        project(center.add(spread)),
+                        project(center.sub(spread)),
+                        project(center),
+                    ) else {
+                        visible = false;
+                        break;
+                    };
+                    top[i] = a;
+                    bottom[i] = b;
+                    shaft[i] = c;
+                }
+                if !visible {
                     continue;
                 }
 
@@ -1074,17 +1445,18 @@ pub fn draw_angel_wings(
                     )
                 };
 
-                dl.convex_poly(&poly, fill_col);
-                // Restrained contour and a fine luminous quill.
-                dl.polyline(&poly, 0.65, edge_col);
-                dl.line(
-                    a.x,
-                    a.y,
-                    c.x,
-                    c.y,
-                    0.75,
-                    [255, 255, 255, (edge_a as f32 * 0.48) as u8],
-                );
+                let shade = [
+                    fill_col[0] / 3 * 2,
+                    fill_col[1] / 3 * 2,
+                    fill_col[2] / 3 * 2,
+                    fill_a,
+                ];
+                for i in 1..=6 {
+                    dl.convex_poly(&[shaft[i - 1], top[i - 1], top[i], shaft[i]], fill_col);
+                    dl.convex_poly(&[shaft[i - 1], bottom[i - 1], bottom[i], shaft[i]], shade);
+                }
+                dl.polyline(&top, 0.9, edge_col);
+                dl.polyline(&shaft, 0.75, [255, 255, 255, edge_a / 2]);
             }
         }
     }
@@ -1093,6 +1465,55 @@ pub fn draw_angel_wings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lightning_and_wings_have_bounded_finite_geometry() {
+        let mut dl = DrawList::new();
+        dl.begin(800.0, 600.0);
+        let color = [155, 120, 255, 240];
+        for end in [Vec2 { x: 740.0, y: 50.0 }, Vec2 { x: 50.0, y: 550.0 }] {
+            dl.begin(800.0, 600.0);
+            lightning(&mut dl, Vec2 { x: 50.0, y: 50.0 }, end, 42, color, 1.5);
+            // 32 segments, five layers, four six-segment forks and two flares.
+            assert!((1..=1416).contains(&dl.vertices().len()));
+            assert!(dl
+                .vertices()
+                .iter()
+                .all(|v| v.x.is_finite() && v.y.is_finite()));
+            // Either side of the centreline is valid. Ignore the glow's half-width.
+            assert!(dl.vertices().iter().any(|v| {
+                // DrawList stores normalized device coordinates.
+                let transverse = if end.x == 50.0 {
+                    (v.x + 1.0) * 400.0
+                } else {
+                    (1.0 - v.y) * 300.0
+                };
+                (transverse - 50.0).abs() > 15.0
+            }));
+        }
+        dl.begin(800.0, 600.0);
+        let matrix = [
+            0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        draw_angel_wings(
+            &mut dl,
+            &matrix,
+            (800.0, 600.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            color,
+            false,
+            1.0,
+        );
+        assert!((1..=6912).contains(&dl.vertices().len()));
+        assert!(dl
+            .vertices()
+            .iter()
+            .all(|v| v.x.is_finite() && v.y.is_finite()));
+        assert!(dl.vertices().iter().any(|v| v.x < -0.75));
+        assert!(dl.vertices().iter().any(|v| v.x > 0.75));
+    }
+
     #[test]
     fn impact_expires_and_rejects_invalid_coordinates() {
         let mut dl = DrawList::new();
@@ -1157,6 +1578,19 @@ mod tests {
             0.002, 0.0, 0.0, 0.0, 0.0, 0.002, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         let mut budget = 2;
+        draw_trace(
+            &mut dl,
+            &matrix,
+            (800.0, 600.0),
+            Vec3::new(-300.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            1,
+            [224, 104, 154, 0],
+            1.5,
+            &mut budget,
+        );
+        assert!(dl.vertices().is_empty());
+        assert_eq!(budget, 2);
         draw_trace(
             &mut dl,
             &matrix,

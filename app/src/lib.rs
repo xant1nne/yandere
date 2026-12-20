@@ -415,6 +415,7 @@ unsafe extern "system" fn hk_frame_stage_notify(this: *mut c_void, stage: i32) {
         yandere_feature::world::deep_snow::on_frame(&state);
         yandere_feature::world::lightning::on_frame(&state);
         yandere_feature::world::sync_skybox_game_thread(&state);
+        yandere_feature::world::exposure::on_frame(&state);
         yandere_feature::world_material::sync_settings(&state);
         yandere_feature::clantag::sync_name(&state, GetTickCount64());
     }
@@ -1222,6 +1223,7 @@ fn on_frame() {
             yandere_feature::world::deep_snow::diag_summary(),
             yandere_render::deep_snow::diag_summary(),
         ));
+        diag::log(&yandere_feature::world::exposure::diag_summary());
         diag::log(&yandere_feature::movement::strafe_diagnostics());
         diag::log(&command_probe());
     }

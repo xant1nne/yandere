@@ -404,6 +404,12 @@ impl Dx11 {
         crate::deep_snow::install_hook(&self.context);
     }
 
+    pub(crate) unsafe fn finish_ground_snow(&self) {
+        if let Some(rtv) = self.rtv.as_ref() {
+            crate::deep_snow::finish_frame(&self.context, rtv);
+        }
+    }
+
     pub unsafe fn draw_music_art(&mut self) {
         let Some((rect, track)) = crate::music::art_request() else {
             return;

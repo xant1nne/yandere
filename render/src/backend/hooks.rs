@@ -540,19 +540,30 @@ unsafe extern "system" fn hk_present(swapchain: *mut c_void, sync: u32, flags: u
                 let preview_rect = native_rect.or(item_rect);
                 let model_request = crate::preview::model_request();
                 let settings = state.settings();
-                let pp_cfg = settings.postprocess;
+                let mut pp_cfg = settings.postprocess;
+                let vm = &settings.visual.viewmodel;
+                if vm.camera_smoothing {
+                    crate::postprocess::smooth_motion(&mut pp_cfg, vm.camera_smoothing_seconds);
+                }
+                let ambience = &settings.visual.ambience;
+                let night_factor = if ambience.night_shader && ambience.night_shader_strength != 0.0
+                {
+                    crate::postprocess::night_exposure(&mut pp_cfg, ambience.night_shader_strength)
+                } else if pp_cfg.enabled {
+                    pp_cfg.nightmode
+                } else {
+                    0.0
+                };
                 let pp_active = pp_cfg.enabled || pp_cfg.motion_blur;
                 let snow_on = settings.visual.ambience.deep_snow;
                 let snow_color = settings.visual.ambience.deep_snow_color;
                 let snow_sparkle = settings.visual.ambience.deep_snow_sparkle;
                 let snow_dist = settings.visual.ambience.deep_snow_distance;
-                let night_factor = if pp_cfg.enabled {
-                    pp_cfg.nightmode
-                } else {
-                    0.0
-                };
                 drop(settings);
 
+                if snow_on && state.snapshot().valid {
+                    renderer.finish_ground_snow();
+                }
                 {
                     let snap = state.snapshot();
                     let eye = [

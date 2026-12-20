@@ -325,6 +325,7 @@ pub fn diag_summary() -> String {
 pub unsafe fn shutdown() -> Result<(), UpdateError> {
     ENABLED.store(false, Ordering::Release);
     CONFIG.store(0, Ordering::Release);
+    super::clear_scene_kinds();
     chams::shutdown();
     Ok(())
 }
@@ -592,6 +593,89 @@ fn in_image(address: usize) -> bool {
             (Some(base), Some(size)) => address >= base && address < base + size,
             _ => false,
         })
+}
+
+pub(crate) const SCENE_PAINT: u8 = 0;
+pub(crate) const SCENE_SKIP: u8 = 1;
+pub(crate) const SCENE_CLOUD: u8 = 2;
+pub(crate) const SCENE_SUN: u8 = 3;
+
+/// Per-material verdict for the night shader / world tint on the primitive
+/// draw path. Mirrors the amphs classification (exact cloud and sun resource
+/// names, then the skip token list, everything else is paintable world).
+static SCENE_KINDS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u8>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn clear_scene_kinds() {
+    SCENE_KINDS.lock().clear();
+}
+
+pub(crate) fn scene_material_kind(material: usize) -> u8 {
+    if !memory::is_plausible_ptr(material) {
+        return SCENE_SKIP;
+    }
+    if let Some(&kind) = SCENE_KINDS.lock().get(&material) {
+        return kind;
+    }
+    let kind = unsafe { classify_scene_material(material) };
+    let mut cache = SCENE_KINDS.lock();
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(material, kind);
+    kind
+}
+
+unsafe fn classify_scene_material(material: usize) -> u8 {
+    const CLOUD: &[&str] = &[
+        "materials/effects/clouds_001",
+        "materials/de_vertigo/vertigo_clouds_001",
+        "materials/models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_clouds_003",
+        "materials/models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_clouds_002",
+        "materials/models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_clouds_001",
+    ];
+    const SUN: &[&str] = &[
+        "materials/sun/overlay",
+        "materials/effects/glows/sun_glow_001",
+        "materials/effects/glows/sun_001",
+        "materials/effects/glows/sun_disc_glow_001",
+        "materials/effects/glows/sun_disc_glow_002",
+        "materials/effects/glows/sun_disc_glow_003",
+        "materials/effects/glows/sun_disc_glow_004",
+        "materials/de_train/hr_train_s2/effects/sun_disc_glow_01_clouded",
+    ];
+    const SKIP: &[&str] = &[
+        "sprays",
+        "stickers",
+        "patches",
+        "blood",
+        "weapons",
+        "characters/models",
+        "bombsite_",
+        "compmat_",
+        "_ignorez",
+        "skybox",
+        "skydome",
+        "/sky_",
+        "/sky/",
+        "_sky_",
+        "3dsky",
+    ];
+    let Some(raw) = material_name(material) else {
+        return SCENE_SKIP;
+    };
+    let name = raw.replace('\\', "/");
+    let name = name.as_str();
+    if CLOUD.contains(&name) {
+        return SCENE_CLOUD;
+    }
+    if SUN.contains(&name) {
+        return SCENE_SUN;
+    }
+    if SKIP.iter().any(|token| name.contains(token)) {
+        return SCENE_SKIP;
+    }
+    SCENE_PAINT
 }
 
 fn vetoed(name: &str) -> bool {

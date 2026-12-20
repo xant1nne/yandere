@@ -197,20 +197,18 @@ fn prepare_runtime() -> Result<std::path::PathBuf, String> {
         .join(STD_NAME.trim_end_matches(".dll"));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("create runtime directory {}: {e}", dir.display()))?;
-    let path = dir.join(STD_NAME);
-    if std::fs::read(&path).ok().as_deref() != Some(STD_RUNTIME) {
-        yandere_config::storage::atomic_write(&path, STD_RUNTIME)
-            .map_err(|e| format!("extract Rust runtime to {}: {e}", path.display()))?;
-    }
-    for (name, bytes) in EXTRA_DEPS {
-        let path = dir.join(name);
-        if std::fs::read(&path).ok().as_deref() != Some(*bytes) {
-            yandere_config::storage::atomic_write(&path, bytes).map_err(|e| {
-                format!(
-                    "extract runtime dependency {name} to {}: {e}",
-                    path.display()
-                )
-            })?;
+    let mut runtime_files: Vec<(&str, &[u8])> = vec![(STD_NAME, STD_RUNTIME)];
+    runtime_files.extend(EXTRA_DEPS.iter().copied());
+    for (name, bytes) in runtime_files {
+        // Original name for transitive dependency lookup, prefixed name for the
+        // collision-proof LoadLibraryExW call made by the target.
+        for file_name in [name.to_owned(), manualmap::bundled_name(name)] {
+            let path = dir.join(&file_name);
+            if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+                yandere_config::storage::atomic_write(&path, bytes).map_err(|e| {
+                    format!("extract runtime file {name} to {}: {e}", path.display())
+                })?;
+            }
         }
     }
     dir.canonicalize()

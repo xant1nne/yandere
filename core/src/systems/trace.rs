@@ -690,6 +690,16 @@ struct TraceData {
     _pad_rest: [u8; 0x12C],
 }
 
+const _: () = {
+    // Native trace_data layout (amphs systems.hpp): embedded surface array at
+    // +0x18 and hit array at +0x1C38, record count at +0x1C20.
+    assert!(std::mem::offset_of!(TraceData, array_ptr) == 0x08);
+    assert!(std::mem::offset_of!(TraceData, hit_count) == 0x1C20);
+    assert!(std::mem::offset_of!(TraceData, trace_info) == 0x1C28);
+    assert!(std::mem::offset_of!(TraceData, hit_capacity) == 0x1C30);
+    assert!(std::mem::size_of::<TraceData>() == 0x1D60);
+};
+
 #[repr(C, align(16))]
 struct TraceFilter {
     data: [u8; 164],
@@ -920,6 +930,19 @@ fn trace_with(
         let mut data: TraceData = std::mem::zeroed();
         let mut filter: TraceFilter = std::mem::zeroed();
         let mut game_trace: GameTrace = std::mem::zeroed();
+        // `TraceData` embeds its surface and hit arrays (amphs systems.hpp):
+        // the caller presets those pointers and the default scalar fields
+        // before the native init call, otherwise the trace creator sees null
+        // buffers and reports no hits for every world contact.
+        let base = std::ptr::addr_of_mut!(data).cast::<u8>();
+        let defaults = 52.0f32.to_ne_bytes();
+        data._pad4.copy_from_slice(&defaults);
+        data._pad10[0..4].copy_from_slice(&128i32.to_ne_bytes());
+        data._pad10[4..8].copy_from_slice(&(0x80000000u32 as i32).to_ne_bytes());
+        data.array_ptr = base.add(0x18);
+        data.hit_capacity = 8;
+        data._pad_rest[0..4].copy_from_slice(&(0x80000000u32 as i32).to_ne_bytes());
+        data.trace_info = base.add(0x1c38).cast::<TraceInfo>();
         init_data(&mut data);
         let _lifetime = TraceLifetime(&mut data, destroy);
         init_filter(&mut filter, skip_pawn, mask, TRACE_MAX_SURFACES as i32, 7);

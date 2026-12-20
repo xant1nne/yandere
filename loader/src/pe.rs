@@ -32,6 +32,103 @@ pub fn header_identity(bytes: &[u8]) -> Option<(usize, u32, u32)> {
     Some((nt, timestamp, size_of_image))
 }
 
+/// Names of DLLs imported by a PE32+ x64 image. Malformed or truncated input
+/// yields an empty list; never maps or executes the image.
+pub fn import_libraries(bytes: &[u8]) -> Vec<String> {
+    fn cstr(bytes: &[u8], p: usize) -> Option<String> {
+        let rest = bytes.get(p..)?;
+        let end = rest.iter().position(|&c| c == 0)?;
+        if end == 0 || end > 4096 {
+            return None;
+        }
+        String::from_utf8(rest[..end].to_vec()).ok()
+    }
+    let Some((nt, _, image_size)) = header_identity(bytes) else {
+        return Vec::new();
+    };
+    let image_size = image_size as usize;
+    let Some(count) = u16_at(bytes, nt + 6).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(optional_size) = u16_at(bytes, nt + 20).map(usize::from) else {
+        return Vec::new();
+    };
+    if count == 0 || count > MAX_SECTIONS || optional_size < 240 {
+        return Vec::new();
+    }
+    let optional = nt + 24;
+    let (Some(headers), Some(import_rva), Some(import_size)) = (
+        u32_at(bytes, optional + 60).map(|v| v as usize),
+        u32_at(bytes, optional + 120).map(|v| v as usize),
+        u32_at(bytes, optional + 124).map(|v| v as usize),
+    ) else {
+        return Vec::new();
+    };
+    if import_rva == 0 || import_size < 20 || headers > bytes.len() || headers > image_size {
+        return Vec::new();
+    }
+    let table = optional + optional_size;
+    let mut sections = Vec::new();
+    for i in 0..count {
+        let p = table + i * 40;
+        let (Some(va), Some(raw_size), Some(raw), Some(virtual_size)) = (
+            u32_at(bytes, p + 12).map(|v| v as usize),
+            u32_at(bytes, p + 16).map(|v| v as usize),
+            u32_at(bytes, p + 20).map(|v| v as usize),
+            u32_at(bytes, p + 8).map(|v| v as usize),
+        ) else {
+            return Vec::new();
+        };
+        if va + raw_size.max(virtual_size) > image_size || raw + raw_size > bytes.len() {
+            return Vec::new();
+        }
+        sections.push((va, raw_size.max(virtual_size), raw));
+    }
+    let offset = |rva: usize, size: usize| -> Option<usize> {
+        let end = rva.checked_add(size)?;
+        if end > image_size {
+            return None;
+        }
+        if end <= headers {
+            return Some(rva);
+        }
+        sections.iter().find_map(|&(va, len, raw)| {
+            if rva >= va && end <= va.checked_add(len)? {
+                raw.checked_add(rva - va)
+            } else {
+                None
+            }
+        })
+    };
+    let mut result = Vec::new();
+    let Some(end) = import_rva.checked_add(import_size) else {
+        return Vec::new();
+    };
+    let mut descriptor = import_rva;
+    while descriptor + 20 <= end {
+        let Some(at) = offset(descriptor, 20) else {
+            break;
+        };
+        let (Some(lookup), Some(name_rva), Some(iat)) = (
+            u32_at(bytes, at),
+            u32_at(bytes, at + 12),
+            u32_at(bytes, at + 16),
+        ) else {
+            break;
+        };
+        if lookup == 0 && name_rva == 0 && iat == 0 {
+            break;
+        }
+        if name_rva != 0 {
+            if let Some(name) = offset(name_rva as usize, 1).and_then(|p| cstr(bytes, p)) {
+                result.push(name);
+            }
+        }
+        descriptor += 20;
+    }
+    result
+}
+
 pub fn export_rva(bytes: &[u8], wanted: &str) -> Option<usize> {
     if bytes.get(..2)? != b"MZ" {
         return None;
@@ -145,6 +242,15 @@ mod tests {
         b[..2].copy_from_slice(b"MZ");
         b[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(export_rva(&b, "x"), None);
+        assert!(import_libraries(&b).is_empty());
+        let runtime = std::fs::read(env!("YANDERE_STD_PATH")).unwrap();
+        let imports = import_libraries(&runtime);
+        assert!(imports
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("kernel32.dll")));
+        assert!(imports
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("ntdll.dll")));
     }
 }
 

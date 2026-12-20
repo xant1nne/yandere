@@ -18,6 +18,8 @@ const PN: usize = N + PAD * 2;
 const SAMPLES: usize = N * N;
 const TILE_SIZE: f32 = CELL * N as f32;
 const MAX_TILES: usize = 160;
+const MAX_RADIUS: i32 = 12;
+const TILE_GRID: usize = (2 * MAX_RADIUS + 1) as usize;
 const CONN_STEP: f32 = 18.0;
 const TRACE_BUDGET: Duration = Duration::from_micros(1200);
 const TRACE_CEILING_OFFSET: f32 = 1800.0;
@@ -78,6 +80,7 @@ struct State {
     params: SnowParams,
     shape_rev: u64,
     was_enabled: bool,
+    footprint: Option<(i32, i32, u32)>,
 }
 
 impl State {
@@ -92,12 +95,14 @@ impl State {
             },
             shape_rev: 1,
             was_enabled: false,
+            footprint: None,
         }
     }
 
     fn reset(&mut self) {
         self.tiles.clear();
         self.was_enabled = false;
+        self.footprint = None;
         yandere_render::deep_snow::clear_tiles();
     }
 }
@@ -463,6 +468,26 @@ pub fn diag_summary() -> String {
     )
 }
 
+// A large view radius covers more than MAX_TILES. Rank by distance from the
+// camera tile so crossing a tile boundary only changes the outer fringe.
+fn tile_offsets(distance: f32) -> impl Iterator<Item = (i32, i32)> {
+    let mut offsets = [(0, 0); TILE_GRID * TILE_GRID];
+    let radius = distance / TILE_SIZE + std::f32::consts::FRAC_1_SQRT_2;
+    let mut count = 0;
+    for y in -MAX_RADIUS..=MAX_RADIUS {
+        for x in -MAX_RADIUS..=MAX_RADIUS {
+            if ((x * x + y * y) as f32) <= radius * radius {
+                offsets[count] = (x, y);
+                count += 1;
+            }
+        }
+    }
+    if count > MAX_TILES {
+        offsets[..count].select_nth_unstable_by_key(MAX_TILES, |&(x, y)| (x * x + y * y, x, y));
+    }
+    offsets.into_iter().take(count.min(MAX_TILES))
+}
+
 /// Runs on the game thread from `FrameStageNotify` (`FRAME_STAGE_NET_UPDATE_END`).
 pub fn on_frame(state: &GameState) {
     let Some(settings) = state.try_settings() else {
@@ -511,39 +536,26 @@ pub fn on_frame(state: &GameState) {
 
     let cam_tx = (cam_pos.x / TILE_SIZE).floor() as i32;
     let cam_ty = (cam_pos.y / TILE_SIZE).floor() as i32;
-    let radius_tiles = ((params.distance / TILE_SIZE).ceil() as i32).clamp(2, 10);
-    let evict_dist_sq = (params.distance + TILE_SIZE * 1.5).powi(2);
-
-    // Evict far tiles.
-    let mut to_remove = Vec::new();
-    for (&key, tile) in &st.tiles {
-        let cx = (tile.tx as f32 + 0.5) * TILE_SIZE - cam_pos.x;
-        let cy = (tile.ty as f32 + 0.5) * TILE_SIZE - cam_pos.y;
-        if cx * cx + cy * cy > evict_dist_sq {
-            to_remove.push(key);
+    let footprint = Some((cam_tx, cam_ty, params.distance.to_bits()));
+    if st.footprint != footprint {
+        let mut keep = [[false; TILE_GRID]; TILE_GRID];
+        for (dx, dy) in tile_offsets(params.distance) {
+            keep[(dy + MAX_RADIUS) as usize][(dx + MAX_RADIUS) as usize] = true;
+            let (tx, ty) = (cam_tx + dx, cam_ty + dy);
+            st.tiles
+                .entry(tile_key(tx, ty))
+                .or_insert_with(|| Tile::new(tx, ty));
         }
-    }
-    for key in to_remove {
-        st.tiles.remove(&key);
-        yandere_render::deep_snow::remove_tile(key);
-    }
-
-    // Queue tiles within radius around camera.
-    for dy in -radius_tiles..=radius_tiles {
-        for dx in -radius_tiles..=radius_tiles {
-            if st.tiles.len() >= MAX_TILES {
-                break;
+        st.tiles.retain(|&key, tile| {
+            let x = (tile.tx - cam_tx + MAX_RADIUS) as usize;
+            let y = (tile.ty - cam_ty + MAX_RADIUS) as usize;
+            if y < TILE_GRID && x < TILE_GRID && keep[y][x] {
+                return true;
             }
-            let tx = cam_tx + dx;
-            let ty = cam_ty + dy;
-            let cx = (tx as f32 + 0.5) * TILE_SIZE - cam_pos.x;
-            let cy = (ty as f32 + 0.5) * TILE_SIZE - cam_pos.y;
-            if cx * cx + cy * cy > params.distance * params.distance {
-                continue;
-            }
-            let key = tile_key(tx, ty);
-            st.tiles.entry(key).or_insert_with(|| Tile::new(tx, ty));
-        }
+            yandere_render::deep_snow::remove_tile(key);
+            false
+        });
+        st.footprint = footprint;
     }
 
     // Pick nearest unfinished tile and trace visible world surfaces (`MASK_GROUND`) within budget.
@@ -636,6 +648,17 @@ pub fn on_frame(state: &GameState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_snow_distance_keeps_the_entire_camera_neighborhood() {
+        let offsets: Vec<_> = tile_offsets(6144.0).collect();
+        assert_eq!(offsets.len(), MAX_TILES);
+        for x in -4..=4 {
+            for y in -4..=4 {
+                assert!(offsets.contains(&(x, y)));
+            }
+        }
+    }
 
     #[test]
     fn builds_valid_mesh_and_stitches_adjacent_tiles_without_border_skirts() {

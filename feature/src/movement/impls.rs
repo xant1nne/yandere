@@ -53,17 +53,6 @@ static EDGE_NO_STATE: AtomicU64 = AtomicU64::new(0);
 static EDGE_DUCK_TIMED: AtomicU64 = AtomicU64::new(0);
 static EDGE_DUCK_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps edgebug in exclusive control while the incremental edge scan misses
-/// one or two frames. A fresh scan replaces the lock; grounded/dead states clear it.
-#[derive(Clone, Copy)]
-struct EdgeGuideLock {
-    direction: Vec3,
-    duck: bool,
-    misses: u8,
-}
-
-static EDGE_GUIDE_LOCK: Mutex<Option<EdgeGuideLock>> = Mutex::new(None);
-
 /// Air-strafe budget .
 const STAMINA_SCALE: f32 = 100.0;
 const DUCK_SPEED_REDUCTION: f32 = 0.66;
@@ -2582,7 +2571,6 @@ pub fn on_create_move_with_tick(
         )
     };
     if !edge_guide {
-        EDGE_GUIDE_LOCK.lock().take();
         EDGE_KEY.store(-1, Ordering::Relaxed);
     }
     yandere_core::state::set_movement_bind_activity([
@@ -2644,11 +2632,11 @@ pub fn on_create_move_with_tick(
                 let guide = if grounded || pawn.health().unwrap_or(0) <= 0 {
                     if grounded {
                         EDGE_GROUNDED.fetch_add(1, Ordering::Relaxed);
+                        super::forecast::edge_scan(origin, pawn.address);
                     }
-                    EDGE_GUIDE_LOCK.lock().take();
                     None
                 } else {
-                    let fresh = super::forecast::edge(
+                    super::forecast::edge(
                         origin,
                         vel,
                         camera.yaw,
@@ -2657,58 +2645,45 @@ pub fn on_create_move_with_tick(
                         360.0,
                         pawn.address,
                         physics,
-                    );
-                    let mut lock = EDGE_GUIDE_LOCK.lock();
-                    if let Some(found) = fresh {
-                        EDGE_FRESH.fetch_add(1, Ordering::Relaxed);
-                        *lock = Some(EdgeGuideLock {
-                            direction: found.direction,
-                            duck: found.duck,
-                            misses: 0,
-                        });
-                        Some(found)
-                    } else if let Some(mut held) = *lock {
-                        EDGE_HELD.fetch_add(1, Ordering::Relaxed);
-                        // No wall-clock cutoff: keep the plan while airborne and
-                        // let the next live forecast replace it or the state gate
-                        // (ground/death) clear it.
-                        held.misses = held.misses.saturating_add(1);
-                        *lock = Some(held);
-                        Some(super::forecast::Guide {
-                            direction: held.direction,
-                            duck: held.duck,
-                            score: f32::NEG_INFINITY,
-                        })
-                    } else {
-                        EDGE_FALLBACK.fetch_add(1, Ordering::Relaxed);
-                        // Do not leave the enabled edge controller idle while
-                        // the incremental world scan is still warming up.
-                        // Preserve the current air direction and duck so a
-                        // later scan can replace this provisional guide.
-                        let horizontal = Vec3::new(vel.x, vel.y, 0.0);
-                        let direction = if horizontal.length_sqr() > 1.0 {
-                            horizontal.normalized()
-                        } else {
-                            let yaw = camera.yaw.to_radians();
-                            Vec3::new(yaw.cos(), yaw.sin(), 0.0)
-                        };
-                        Some(super::forecast::Guide {
-                            direction,
-                            duck: true,
-                            score: f32::NEG_INFINITY,
-                        })
-                    }
+                    )
                 };
                 if let Some(guide) = guide {
                     EDGE_WRITES.fetch_add(1, Ordering::Relaxed);
-                    if let Some(key) = super::forecast::encode_world_direction(
-                        guide.direction,
-                        camera.yaw,
-                        previous,
-                    ) {
-                        EDGE_KEY.store(key.index, Ordering::Relaxed);
+                    // Quantized servers only honour a full-strength W/A/S/D key
+                    // held for the whole tick, with the heading carried by the
+                    // command view yaw (amphs edgebug.cpp apply_steering). Keep
+                    // the analog projection for non-quantized servers.
+                    let quantized = crate::cvar::read_command_number("sv_quantize_movement_input")
+                        .is_some_and(|value| value > 0.5);
+                    let mut key = if quantized {
+                        super::forecast::encode_world_direction(
+                            guide.direction,
+                            camera.yaw,
+                            previous,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut command_angle_written = false;
+                    if let Some(encoded) = key {
+                        if encoded.yaw_delta != 0.0 {
+                            if cmd.write_base_view_angles_only(QAngle::new(
+                                camera.pitch.clamp(-89.0, 89.0),
+                                yandere_core::math::normalize_angle(camera.yaw + encoded.yaw_delta),
+                                0.0,
+                            )) {
+                                command_angle_written = true;
+                            } else {
+                                key = None;
+                            }
+                        }
                     }
-                    let (f, l) = super::forecast::movement_for_world(guide.direction, camera.yaw);
+                    let (f, l) = if let Some(encoded) = key {
+                        EDGE_KEY.store(encoded.index, Ordering::Relaxed);
+                        (encoded.forward, encoded.left)
+                    } else {
+                        super::forecast::movement_for_world(guide.direction, camera.yaw)
+                    };
                     cmd.set_forward_move(f);
                     cmd.set_side_move(l);
                     cmd.clear_button_events(IN_DUCK);
@@ -2739,6 +2714,9 @@ pub fn on_create_move_with_tick(
                     cmd.clear_analog_movement_events();
                     cmd.sync_movement_buttons();
                     cmd.mark_base_movement_owner();
+                    if command_angle_written {
+                        crate::misc::camera::request_silent_view();
+                    }
                     return true;
                 }
             } else {

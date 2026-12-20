@@ -1166,6 +1166,19 @@ pub fn landing_fraction(
     (fraction < 1.0 && normal.z >= FLOOR_NORMAL).then_some(fraction)
 }
 
+/// Keeps the incremental world-edge cache refreshing on the ground so the
+/// first airborne command already sees local ledges (amphs `update_world_edges`
+/// runs every command). Never steers or writes anything.
+pub fn edge_scan(origin: Vec3, pawn: usize) {
+    if !trace::available() || pawn == 0 || !vec_finite(origin) {
+        return;
+    }
+    if let Ok(mut guard) = EDGE_SCAN.lock() {
+        let scan = guard.get_or_insert_with(|| Box::new(EdgeScan::default()));
+        scan.advance(pawn, origin, EDGE_SCAN_BUDGET);
+    }
+}
+
 /// Approach planner for Edgebug (port of amphs edgebug_approach.hpp): scans
 /// local world edges incrementally, ranks the reachable ledges and steers the
 /// hull onto the lip with the per-tick air-strafe controller. `search_fov`

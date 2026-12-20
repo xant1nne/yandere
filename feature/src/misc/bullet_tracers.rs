@@ -16,7 +16,7 @@ const MUZZLE_DOWN_OFFSET: f32 = 4.5;
 const MAX_NATIVE_EFFECTS: usize = 96;
 const NATIVE_EVENT_WINDOW: Duration = Duration::from_millis(120);
 const NATIVE_BURST_LIFETIME: f32 = 0.18;
-const NATIVE_BURST_RAYS: usize = 6;
+const NATIVE_BURST_RAYS: usize = 10;
 
 #[derive(Clone, Copy)]
 struct NativeEffect {
@@ -61,11 +61,23 @@ impl NativePool {
     }
 
     fn burst(&mut self, point: Vec3, color: [u8; 4], strength: f32, now: Instant) {
+        // Two alternating ray tiers with varied elevation and length read as a
+        // fuller 3D spark cone instead of a flat fan of identical beams.
         for i in 0..NATIVE_BURST_RAYS {
-            let angle = i as f32 * std::f32::consts::TAU / NATIVE_BURST_RAYS as f32;
-            let end = point
-                .add(Vec3::new(angle.cos(), angle.sin(), 0.35 + i as f32 * 0.08).scale(strength));
-            self.beam(point, end, color, 0.35, NATIVE_BURST_LIFETIME, now);
+            let angle =
+                i as f32 * std::f32::consts::TAU / NATIVE_BURST_RAYS as f32 + (i % 2) as f32 * 0.21;
+            let tier = if i % 2 == 0 { 1.0 } else { 0.62 };
+            let elevation = 0.3 + (i as f32 * 0.77).sin().abs() * 0.85;
+            let len = strength * tier * (0.82 + ((i * 5) % 3) as f32 * 0.09);
+            let end = point.add(Vec3::new(angle.cos(), angle.sin(), elevation).scale(len));
+            self.beam(
+                point,
+                end,
+                color,
+                0.3 + tier * 0.16,
+                NATIVE_BURST_LIFETIME * (0.78 + tier * 0.38),
+                now,
+            );
         }
     }
 }

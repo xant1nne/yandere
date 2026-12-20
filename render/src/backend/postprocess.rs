@@ -12,6 +12,64 @@ const POSTPROCESS_PS_BC: &[u8] = include_bytes!("../shaders/postprocess_ps.cso")
 const BLUR_SHUTTER_SECONDS: f32 = 1.0 / 120.0;
 const BLUR_SMOOTH_SECONDS: f32 = 0.018;
 const BLUR_MAX_PIXELS: f32 = 32.0;
+
+// Work on the frame copy only. A disabled grade must not leak its preset
+// when the scene requests only exposure compensation.
+pub(crate) fn night_exposure(cfg: &mut PostProcessSettings, strength: f32) -> f32 {
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.72
+    };
+    if strength == 0.0 {
+        return 0.0;
+    }
+    if !cfg.enabled {
+        *cfg = PostProcessSettings {
+            enabled: true,
+            motion_blur: cfg.motion_blur,
+            motion_blur_strength: cfg.motion_blur_strength,
+            motion_blur_forward: cfg.motion_blur_forward,
+            motion_blur_shutter: cfg.motion_blur_shutter,
+            motion_blur_max_pixels: cfg.motion_blur_max_pixels,
+            ..Default::default()
+        };
+    }
+    if cfg.exposure == 0.0 {
+        cfg.exposure = -0.5 * strength;
+    }
+    // Avoid stacking the older full-screen night curve on the scene tint.
+    cfg.nightmode = 0.0;
+    strength
+}
+
+// Combine the two shutter widths as independent soft filters in a single pass.
+// The saved response used to be 0.06 s by default, now mapped to 6 ms.
+pub(crate) fn smooth_motion(cfg: &mut PostProcessSettings, response: f32) {
+    let seconds = if response.is_finite() {
+        response.clamp(0.01, 0.16) * 0.1
+    } else {
+        0.006
+    };
+    let soft = seconds / BLUR_SHUTTER_SECONDS;
+    let manual = if cfg.motion_blur
+        && cfg.motion_blur_strength.is_finite()
+        && cfg.motion_blur_shutter.is_finite()
+    {
+        cfg.motion_blur_strength.clamp(0.0, 1.0) * cfg.motion_blur_shutter.clamp(45.0, 360.0)
+            / 180.0
+    } else {
+        0.0
+    };
+    if !cfg.motion_blur {
+        cfg.motion_blur_forward = false;
+        cfg.motion_blur_max_pixels = 16.0;
+    }
+    let exposure = soft.hypot(manual).min(2.0);
+    cfg.motion_blur = true;
+    cfg.motion_blur_strength = exposure.min(1.0);
+    cfg.motion_blur_shutter = 180.0 * exposure.max(1.0);
+}
 const BLUR_MAX_GAP: Duration = Duration::from_millis(100);
 const BLUR_TELEPORT_DISTANCE_SQ: f32 = 128.0 * 128.0;
 
@@ -371,9 +429,27 @@ impl MotionHistory {
             self.smooth = [0.0; 3];
             return [0.0; 4];
         }
-        let blend = 1.0 - (-dt / BLUR_SMOOTH_SECONDS).exp();
+        // Never drag the previous exposure through a change of direction.
+        let alignment = self.smooth[0] * target[0] + self.smooth[1] * target[1];
+        if alignment < 0.0 {
+            self.smooth[..2].fill(0.0);
+        }
+        let attack = 1.0 - (-dt / BLUR_SMOOTH_SECONDS).exp();
+        let release = 1.0 - (-dt / 0.006).exp();
         for (smooth, target) in self.smooth.iter_mut().zip(target) {
+            let blend = if target.abs() < smooth.abs() {
+                release
+            } else {
+                attack
+            };
             *smooth += (target - *smooth) * blend;
+        }
+        let extent = (self.smooth[0] * width).hypot(self.smooth[1] * height)
+            + self.smooth[2].abs() * width.hypot(height) * 0.5;
+        if extent > max_pixels {
+            for v in &mut self.smooth {
+                *v *= max_pixels / extent;
+            }
         }
         let magnitude_px = (self.smooth[0] * width).hypot(self.smooth[1] * height)
             + self.smooth[2].abs() * width.max(height) * 0.5;
@@ -563,6 +639,46 @@ pub fn reset() {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn scene_night_preserves_manual_exposure_and_motion() {
+        let mut cfg = PostProcessSettings {
+            contrast: 1.8,
+            motion_blur: true,
+            motion_blur_max_pixels: 18.0,
+            ..Default::default()
+        };
+        let before = cfg;
+        night_exposure(&mut cfg, 0.0);
+        assert_eq!(cfg, before);
+        night_exposure(&mut cfg, 1.0);
+        assert_eq!(cfg.exposure, -0.5);
+        assert_eq!(cfg.contrast, 1.0);
+        assert!(cfg.motion_blur && cfg.enabled);
+        assert_eq!(cfg.motion_blur_max_pixels, 18.0);
+        cfg.exposure = 0.3;
+        cfg.nightmode = 0.6;
+        night_exposure(&mut cfg, 0.8);
+        assert_eq!(cfg.exposure, 0.3);
+        assert_eq!(cfg.nightmode, 0.0);
+    }
+
+    #[test]
+    fn soft_shutter_is_independent_and_blur_reverses_without_drag() {
+        let mut cfg = PostProcessSettings::default();
+        smooth_motion(&mut cfg, 0.06);
+        assert!(cfg.motion_blur && !cfg.motion_blur_forward);
+        assert!((cfg.motion_blur_strength * BLUR_SHUTTER_SECONDS - 0.006).abs() < 1e-6);
+        let mut history = MotionHistory::default();
+        let start = Instant::now();
+        let mut at =
+            |ms, yaw| history.sample(frame(start + Duration::from_millis(ms), yaw), 1.0, false);
+        at(0, 0.0);
+        let left = at(10, 0.03);
+        let right = at(20, 0.0);
+        assert!(left[0] * right[0] < 0.0);
+        assert_eq!(at(60, 0.0), [0.0; 4]);
+    }
 
     #[test]
     fn shutter_angle_controls_exposure_and_pixel_budget_is_bounded() {

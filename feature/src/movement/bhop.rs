@@ -1,8 +1,10 @@
 // Ground-preserving bunnyhop controller
 // paired with pre-original `FL_ONGROUND` capture:
-// - On ground (`grounded_at_start == true`): leave native Spacebar `IN_JUMP` untouched.
+// - On ground (`grounded_at_start == true`): publish a fresh `IN_JUMP` press
+//   edge (held + changed) so a held Spacebar jumps on every landing command.
 // - Airborne (`grounded_at_start == false`): strip `IN_JUMP` from all 3 button words
-//   (both `CUserCmd::buttons` and `CBaseUserCmdPB::buttons_pb`) and all subtick steps.
+//   (both `CUserCmd::buttons` and `CBaseUserCmdPB::buttons_pb`) and all subtick steps,
+//   unless a predicted landing writes the subtick release/press pair first.
 use crate::combat::lagcomp::SelfForecast;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicI8, AtomicU64, Ordering};
 use yandere_core::{
@@ -138,14 +140,17 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, lag: Option<SelfForecast>) -> boo
         LAST_GROUND_PASS_SEQ.store(-1, Ordering::Release);
         return false;
     }
+    // Ground decision uses only the real pre-original `FL_ONGROUND` (or the
+    // live flags when the capture missed): widening it with the lagcomp
+    // forecast made the ground pass fire while the server still saw the pawn
+    // airborne, injecting a held `IN_JUMP` with no press edge and stalling
+    // whole jumps. The lag forecast stays for the landing probe below, where
+    // its timing is actually right.
     let grounded = match PRE_ORIGINAL_GROUNDED.load(Ordering::Acquire) {
         1 => true,
-        // Networked airborne, but the server lands within the ping horizon:
-        // widen to grounded so the ground pass is not delayed past the landing.
-        0 => lag.map(|f| f.grounded).unwrap_or(false),
+        0 => false,
         _ => match pawn.flags() {
-            Some(flags) if flags & FL_ONGROUND != 0 => true,
-            Some(_) => lag.map(|f| f.grounded).unwrap_or(false),
+            Some(flags) => flags & FL_ONGROUND != 0,
             None => return false,
         },
     };
@@ -167,10 +172,14 @@ pub(super) fn run(cmd: UserCmd, enabled: bool, lag: Option<SelfForecast>) -> boo
         if seq > 0 {
             LAST_GROUND_PASS_SEQ.store(seq, Ordering::Release);
         }
-        // Bhop: on ground, ensure IN_JUMP is actually set in case an overwrite
-        // pass or alternate bind cleared it while Space is still held.
-        if cmd.buttons() & IN_JUMP == 0 {
-            let _ = cmd.set_button(IN_JUMP, true);
+        // Bhop: the landing command must carry a FRESH jump press edge. While
+        // Space is held the engine only sets the held bit (no changed edge), and
+        // our air pass strips `IN_JUMP` entirely - a held-only restore would
+        // never jump again until the player re-pressed. `press_button` sets
+        // held + changed on both button copies, which CS2 consumes as the jump.
+        // The `stuck_on_ground` clear above still recovers an unconsumed edge.
+        if !cmd.press_button(IN_JUMP) {
+            WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
         GROUND_PASSES.fetch_add(1, Ordering::Relaxed);
         return false;

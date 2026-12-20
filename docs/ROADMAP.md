@@ -17,6 +17,104 @@ controlled server-side acceptance test.
 
 ## Current status (honest)
 
+### 2026-12-20: nightmode port delivered, loader injection blocked
+
+This subsection supersedes conflicting status, test counts and deployment notes
+above and below. Source changes for the nightmode port are complete and pass
+local checks; **none of the new visuals have been verified in CS2**, because the
+loader cannot inject the payload at the moment.
+
+**Implemented in the working tree (not runtime-verified):**
+
+- Amphs nightmode port in `feature/src/world/scene.rs`: strength-scaled world /
+  sky / cloud multipliers (`NIGHT_WORLD_BASE`, `NIGHT_SKY_BASE`,
+  `NIGHT_CLOUD_BASE`, sun factor `1 - s`), `tint_rgba` / `surface_rgb`,
+  sun-only dimming in the frame-stage sun path, aggregate light-record tinting
+  (`LIGHT_QUEUE_PATTERN` + `apply_aggregate_colors`), per-primitive `prop_color`
+  classification (`SCENE_PAINT/SKIP/CLOUD/SUN`), rewritten skybox hook
+  (replacement base `[1,1,1]`; manual sky color multiply; otherwise night-sky
+  multiply), no forced night fog or skybox index.
+- New exposure lock module `feature/src/world/exposure.rs`: factor `2^-0.5`
+  while night is active, up to 8 remembered originals restored on off / out of
+  map, cleared on level unload and `scene::shutdown()`; scene kind cache is
+  cleared out of map to avoid stale engine pointers.
+- Scene material classification in `feature/src/world/materials/native.rs`.
+
+**Build and local validation:** `build.bat` rebuilt payload and loader
+(25,948,672 bytes, 2026-12-20 13:49:01 +02:00, SHA-256
+`54A50726209504240F45CD36CC37A023128529AA567EAC95F9CE7B4788F37C5F`). A later
+rebuild at 14:11:33 added loader diagnostics (see next steps): `dist\yandere.exe`
+is **25,955,328 bytes**, SHA-256
+`EA3BEAD44ED1837B5265D5E4C038DA2C87781F76B8FDCB3E71FB9FB58066370E`; copied
+manually to `C:\Users\dmitr\OneDrive\Desktop\yandere.exe` with matching hash
+(the build does not auto-copy to Desktop unless `YANDERE_DESKTOP` is set).
+`cargo fmt --all -- --check`, `cargo check --workspace --offline`,
+`cargo test --workspace --offline` (**376 passed, 0 failed, 4 ignored**; the
+loader package alone re-ran 12 passed after the diagnostics patch) and
+`cargo clippy --workspace --all-targets --offline` completed; existing
+compiler/clippy warnings remain.
+
+**Injection blocker (live, open):** launching the Desktop loader and injecting
+into CS2 fails with
+
+`unresolved import std-389636fd4dca543a.dll!_RNvXsh_NtCs4mxzSKgHcRc_4core3fmteNtB5_5Debug3fmt at IAT RVA 0x3343B8; Win32=126; module=...`
+
+- Old exe: failures at unix 1797767517 / 542 / 543 / 544, `module=0x15780B60000`.
+  The same exe (`DE0948A0`, 13:00 build) had injected successfully earlier that
+  day (payload log `yandere_log.txt` last written 13:16:23), so the payload
+  binary did not change between working and failing attempts.
+- New exe (13:49 build): failure at unix 1797768178 and later attempts
+  13:55-14:02, `module=0x25785F20000`; a full CS2 restart did **not** help.
+- The `[trace]` lines (`dx11`, `model`, `deep_snow`) in
+  `yandere-loader.log` around the failure are loader renderer traces, not
+  payload initialization. No payload log exists for the failed attempts.
+- Module bases differ per process and look like `VirtualAlloc` regions, not
+  normal image ASLR ranges.
+
+**Verified facts about the failure:**
+
+- The symbol is exported by the toolchain std DLL (ordinal 1332, RVA `0x6EA30`);
+  all 182 std imports of the payload exist in the DLL export table.
+- Local `LoadLibraryExW` + `GetProcAddress` on the extracted
+  `yandere-std-389636fd4dca543a.dll` succeeds (returns `0x...E30`, Win32=0).
+- Remote-vs-file header identity matches (e_lfanew 264, timestamp 1794263909,
+  SizeOfImage `0xD8000`).
+- `Win32=126` is likely stale from `LoadLibraryExW`'s internal failed attempt;
+  the code path reaches the error only after a header-identity check fails and
+  `GetProcAddress` returns 0.
+- Local reproduction `manualmap_smoke` with the real release payload and the
+  real extracted runtime in an isolated child process passed (`PASS ... fixture
+  base=0x10A43090000`; a temp payload copy had the duplicate non-descriptor
+  `kernel32.dll` string patched so the example's missing-dependency case hit the
+  real import descriptor). So the loader code path is sound outside CS2; the
+  failure is specific to the CS2 process environment.
+
+**Hypotheses (unproven):** a foreign same-basename module already present in
+the CS2 process shadowing the bundled runtime; interference or module-state
+change inside CS2 after 13:16; or a loader state difference caused by the
+manual Desktop copy / launch context.
+
+**Next steps, in order:**
+
+1. ~~Extend the unresolved-import error with diagnostics~~ Done (working tree):
+   the error now includes per-attempt strategy/flags/Win32 (`load=[...]`), the
+   DLL path, remote-vs-file PE header identity (e_lfanew, timestamp,
+   SizeOfImage, match flag), all target modules with the same base name and
+   the owner module of the returned handle. Rebuilt into the 14:11 exe;
+   **live retest not yet run**.
+2. If identity mismatch is confirmed, force-load the runtime under a unique
+   per-run name (`yandere-std-<hash>-<uniq>.dll`) and verify IAT target bytes
+   before patching.
+3. After successful injection, verify in CS2: dark horizon (no white-blue haze),
+   sky and clouds, sun vs point lights, `exposure:` diagnostic line, and that
+   disabling night restores the original look. Note the active `123.yd`
+   profile has `night_shader_strength=0.38863635`, `skybox_color=true` with a
+   black `sky_color`, which by amphs precedence overrides the night sky.
+4. The 2026-12-19 acceptance items below remain open and are blocked by the same
+   injection failure.
+5. GitHub push and `gh release create` for the new exe, and the gxeq retest,
+   are still not done.
+
 ### Latest delivery and remaining acceptance (2026-12-19)
 
 This section supersedes conflicting status, menu layout, test counts and deployment

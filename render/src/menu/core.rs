@@ -510,9 +510,9 @@ const WORLD_PAGES: [&str; 3] = ["Environment", "Weather", "Grenades"];
 const CAMERA_PAGES: [&str; 3] = ["View & cosmetics", "Image & motion", "Removals & scope"];
 const CATEGORY_BAR_HEIGHT: f32 = 38.0;
 const CINEMATIC_CAMERA_SECONDS: f32 = 0.06;
-const CINEMATIC_BLUR_STRENGTH: f32 = 0.85;
-const CINEMATIC_SHUTTER_DEGREES: f32 = 270.0;
-const CINEMATIC_BLUR_PIXELS: f32 = 48.0;
+const CINEMATIC_BLUR_STRENGTH: f32 = 0.72;
+const CINEMATIC_SHUTTER_DEGREES: f32 = 180.0;
+const CINEMATIC_BLUR_PIXELS: f32 = 24.0;
 
 fn category_navigation(
     ui: &mut Ui,
@@ -2719,6 +2719,15 @@ impl Menu {
 
         let agents = cat == 3;
         let mut pick: Option<u32> = None;
+        let mut local_pick: Option<String> = None;
+        let mut local_off = false;
+        let (custom_enabled, custom_path) = {
+            let settings = state.settings();
+            (
+                settings.skins.custom_model_enabled,
+                settings.skins.custom_model_path.clone(),
+            )
+        };
         let draft_def = self.skin_draft.def_index;
         let draft_paint = self.skin_draft.paint_kit_id;
         self.ui.child(
@@ -2750,6 +2759,42 @@ impl Menu {
                         s.text_dim,
                         0.9,
                     );
+                    ui.separator(dl, s);
+                    let models = local_models();
+                    if models.is_empty() {
+                        ui.text(
+                            dl,
+                            "No local .vmdl_c in game/csgo/characters/models",
+                            s.text_dim,
+                            0.9,
+                        );
+                    } else {
+                        let mut labels: Vec<&str> = Vec::with_capacity(models.len() + 1);
+                        labels.push("Off");
+                        labels.extend(models.iter().map(|(name, _)| name.as_str()));
+                        let mut custom_on = custom_enabled;
+                        ui.checkbox(dl, "Custom model", &mut custom_on, s);
+                        if !custom_on {
+                            if custom_enabled {
+                                local_off = true;
+                            }
+                        } else {
+                            let mut idx = models
+                                .iter()
+                                .position(|(_, path)| path == &custom_path)
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            ui.combo(dl, "Local##lmodel", &mut idx, &labels, s);
+                            if idx > 0 {
+                                let path = models[idx - 1].1.clone();
+                                if path != custom_path || !custom_enabled {
+                                    local_pick = Some(path);
+                                }
+                            } else if custom_enabled {
+                                local_off = true;
+                            }
+                        }
+                    }
                     return;
                 }
                 if paints.is_empty() {
@@ -2876,6 +2921,19 @@ impl Menu {
                 }
                 skins.apply_revision = skins.apply_revision.wrapping_add(1);
             }
+        }
+        if local_off || local_pick.is_some() {
+            let mut settings = state.settings_mut();
+            let skins = &mut settings.skins;
+            if local_off {
+                skins.custom_model_enabled = false;
+            }
+            if let Some(path) = local_pick {
+                skins.custom_model_enabled = true;
+                skins.custom_model_path = path;
+                skins.enabled = true;
+            }
+            skins.apply_revision = skins.apply_revision.wrapping_add(1);
         }
     }
 
@@ -3307,6 +3365,7 @@ impl Menu {
                             && pp.shadows >= 0.85;
                         if ui.checkbox(dl, "Fullbright", &mut fullbright, s) {
                             if fullbright {
+                                a.night_shader = false;
                                 a.lighting = true;
                                 a.lighting_intensity = 4.0;
                                 a.lighting_color = [255, 255, 255, 255];
@@ -3479,19 +3538,23 @@ impl Menu {
                             pp.motion_blur_shutter = CINEMATIC_SHUTTER_DEGREES;
                             pp.motion_blur_max_pixels = CINEMATIC_BLUR_PIXELS;
                         }
-                        ui.checkbox(dl, "Camera smoothing", &mut vm.camera_smoothing, s);
+                        ui.checkbox(dl, "Smooth motion", &mut vm.camera_smoothing, s);
                         if vm.camera_smoothing {
-                            ui.slider_f32(
+                            let mut exposure_ms =
+                                (vm.camera_smoothing_seconds * 100.0).clamp(1.0, 16.0);
+                            if ui.slider_f32(
                                 dl,
-                                "Camera response",
-                                &mut vm.camera_smoothing_seconds,
-                                0.01,
-                                0.25,
-                                3,
-                                "s",
+                                "Soft shutter",
+                                &mut exposure_ms,
+                                1.0,
+                                16.0,
+                                1,
+                                "ms",
                                 s,
-                            );
-                            ui.text(dl, "Smooth view; aim stays immediate", s.text_dim, 0.8);
+                            ) {
+                                vm.camera_smoothing_seconds = exposure_ms * 0.01;
+                            }
+                            ui.text(dl, "Screen filter only. No camera delay.", s.text_dim, 0.8);
                         }
                         ui.separator(dl, s);
                         ui.checkbox(dl, "Motion blur", &mut pp.motion_blur, s);
@@ -4271,16 +4334,136 @@ mod scroll_tests {
     }
 }
 
-fn available_skyboxes() -> &'static Vec<String> {
-    static SKYBOXES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    SKYBOXES.get_or_init(|| {
-        let mut items: Vec<String> = yandere_config::settings::SKYBOX_NAMES
-            .iter()
-            .map(|&name| name.to_owned())
-            .collect();
-        items.push("Local .vtex_c".to_owned());
-        items
-    })
+#[cfg(test)]
+mod local_model_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_model_stem_accepts_only_the_vmdl_c_suffix() {
+        assert_eq!(compiled_model_stem("cj.vmdl_c"), Some("cj"));
+        // Case-insensitive suffix; the stem keeps its original case.
+        assert_eq!(compiled_model_stem("CJ.VMDL_C"), Some("CJ"));
+        assert_eq!(
+            compiled_model_stem("cj_nohitbox.vmdl_c"),
+            Some("cj_nohitbox")
+        );
+        // Not compiled models: different tag, no `_c`, or the bare extension.
+        assert_eq!(compiled_model_stem("cj.vtex_c"), None);
+        assert_eq!(compiled_model_stem("cj.vmdl"), None);
+        assert_eq!(compiled_model_stem("vmdl_c"), None);
+        assert_eq!(compiled_model_stem(""), None);
+    }
+}
+
+fn available_skyboxes() -> Vec<String> {
+    let mut items: Vec<String> = yandere_config::settings::SKYBOX_NAMES
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    let local = yandere_config::settings::local_skyboxes();
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::trace(&format!("skybox scan: {} local .vtex_c", local.len()));
+    }
+    items.extend(local.iter().map(|(label, _)| label.clone()));
+    items.push("Local .vtex_c".to_owned());
+    items
+}
+
+/// Stem fragments that mark non-equipable compiled variants (celerity scan).
+const FRAGMENT_MARKERS: [&str; 8] = [
+    "nohitbox",
+    "no_hitbox",
+    "nohbox",
+    "hitbox",
+    "cloth",
+    "swim",
+    "prefab",
+    "arm",
+];
+
+/// File name of a compiled model (`x.vmdl_c`) -> its equipable stem (`x`).
+/// Matches the full name because `Path::extension` would split `x.vmdl_c` at
+/// the final dot (yielding `c`) and never report a `vmdl_c` extension.
+fn compiled_model_stem(file_name: &str) -> Option<&str> {
+    let split = file_name.len().checked_sub(".vmdl_c".len())?;
+    let stem = file_name.get(..split)?;
+    file_name
+        .get(split..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".vmdl_c"))
+        .then_some(stem)
+}
+
+/// Cached local agent model list, rescanned at most every 2 seconds.
+type LocalModelCache = parking_lot::Mutex<(Option<std::time::Instant>, Vec<(String, String)>)>;
+
+fn local_models() -> Vec<(String, String)> {
+    static MODELS: std::sync::OnceLock<LocalModelCache> = std::sync::OnceLock::new();
+    let cell = MODELS.get_or_init(|| parking_lot::Mutex::new((None, Vec::new())));
+    let mut guard = cell.lock();
+    if guard
+        .0
+        .is_none_or(|since| since.elapsed() >= std::time::Duration::from_secs(2))
+    {
+        guard.1 = scan_local_models();
+        guard.0 = Some(std::time::Instant::now());
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::trace(&format!("model scan: {} local .vmdl_c", guard.1.len()));
+        }
+    }
+    guard.1.clone()
+}
+
+/// The game's `csgo/characters/models` folder, resolved inside the running
+/// game's install directory.
+fn game_characters_root() -> Option<std::path::PathBuf> {
+    let root = yandere_config::settings::game_csgo_root()?.join("characters\\models");
+    root.is_dir().then_some(root)
+}
+
+fn scan_local_models() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(root) = game_characters_root() else {
+        return out;
+    };
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Some(stem) = compiled_model_stem(name) else {
+                continue;
+            };
+            let lowered = stem.to_ascii_lowercase();
+            if lowered.is_empty()
+                || lowered.as_bytes()[0].is_ascii_digit()
+                || FRAGMENT_MARKERS
+                    .iter()
+                    .any(|marker| lowered.contains(marker))
+            {
+                continue;
+            }
+            let full = path.to_string_lossy().replace('\\', "/");
+            let Some(start) = full.find("characters/") else {
+                continue;
+            };
+            // Resource name: compiled `_c` suffix dropped, `.../x.vmdl_c` -> `.../x.vmdl`.
+            let rel = &full[start..full.len() - 2];
+            out.push((stem.to_owned(), rel.to_owned()));
+        }
+    }
+    walk(&root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn start_config_task(

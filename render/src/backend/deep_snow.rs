@@ -417,9 +417,13 @@ pub fn sync_frame(
     if !enabled {
         ACTIVE.store(false, Ordering::Release);
         LAST_DRAWN_TILES.store(0, Ordering::Relaxed);
-        if let Some(mut gpu) = GPU.try_lock() {
-            if let Some(pipe) = gpu.as_mut() {
-                pipe.tiles.clear();
+        // A missing frame snapshot is transient. Only clear_tiles invalidates
+        // geometry, otherwise the producer still considers these tiles built.
+        if QUEUE.try_lock().is_some_and(|q| q.clear_all) {
+            if let Some(mut gpu) = GPU.try_lock() {
+                if let Some(pipe) = gpu.as_mut() {
+                    pipe.tiles.clear();
+                }
             }
         }
         return;
@@ -950,6 +954,60 @@ fn aabb_visible(m: &[f32; 16], lo: [f32; 3], hi: [f32; 3]) -> bool {
     !(all_behind || all_left || all_right || all_bottom || all_top)
 }
 
+// Some renderers keep the same targets bound for the whole frame. Finish
+// those frames before sync_frame resets the served flag for the next one.
+pub(crate) unsafe fn finish_frame(
+    context: &ID3D11DeviceContext,
+    backbuffer: &ID3D11RenderTargetView,
+) {
+    if !ACTIVE.load(Ordering::Acquire) || DRAWN_THIS_FRAME.load(Ordering::Acquire) {
+        return;
+    }
+    let mut targets = [None, None];
+    let mut depth = None;
+    context.OMGetRenderTargets(Some(&mut targets), Some(&mut depth));
+    let ([Some(color), None], Some(depth)) = (targets, depth) else {
+        DRAW_NO_RTS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let (Ok(current), Ok(expected)) = (color.GetResource(), backbuffer.GetResource()) else {
+        return;
+    };
+    if current.as_raw() != expected.as_raw() {
+        return;
+    }
+    let Some(frame) = FRAME.try_lock().map(|f| *f) else {
+        return;
+    };
+    if !is_scene_dsv(depth.as_raw(), frame.width, frame.height) {
+        return;
+    }
+    let mut count = 1;
+    let mut vp = D3D11_VIEWPORT::default();
+    context.RSGetViewports(&mut count, Some(&mut vp));
+    if count != 1
+        || vp.TopLeftX != 0.0
+        || vp.TopLeftY != 0.0
+        || vp.Width != frame.width as f32
+        || vp.Height != frame.height as f32
+        || vp.MaxDepth <= vp.MinDepth
+    {
+        return;
+    }
+    if IN_HOOK
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if !DRAWN_THIS_FRAME.load(Ordering::Acquire)
+        && draw_snow_pass(context, vp.MinDepth, vp.MaxDepth)
+    {
+        DRAWN_THIS_FRAME.store(true, Ordering::Release);
+    }
+    IN_HOOK.store(false, Ordering::Release);
+}
+
 unsafe fn draw_snow_pass(context: &ID3D11DeviceContext, vp_min: f32, vp_max: f32) -> bool {
     DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
     let frame = match FRAME.try_lock() {
@@ -1398,8 +1456,132 @@ mod context_tests {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
 
+    static GPU_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn stable_targets_draw_snow_once_and_require_depth() {
+        let _guard = GPU_TEST.lock();
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let (device, context) = (device.unwrap(), context.unwrap());
+            let texture = |format, flags| {
+                let mut tex = None;
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: 64,
+                            Height: 64,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            BindFlags: flags,
+                            ..Default::default()
+                        },
+                        None,
+                        Some(&mut tex),
+                    )
+                    .unwrap();
+                tex.unwrap()
+            };
+            let color = texture(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            );
+            let depth = texture(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL.0 as u32);
+            let (mut rtv, mut dsv) = (None, None);
+            device
+                .CreateRenderTargetView(&color, None, Some(&mut rtv))
+                .unwrap();
+            device
+                .CreateDepthStencilView(&depth, None, Some(&mut dsv))
+                .unwrap();
+            let (rtv, dsv) = (rtv.unwrap(), dsv.unwrap());
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: 64.0,
+                Height: 64.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            let matrix = [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 7., 0., 0., 0., 10.,
+            ];
+            let sync = |on| sync_frame(on, 64, 64, matrix, [0., 0., 10.], [255; 4], 0., 1024., 0.);
+            sync(true);
+            let vertex = |x, y| SnowVertex {
+                pos: [x, y, 0.],
+                nrm: [0, 0, 127, 0],
+                dat: [255, 128, 0, 0],
+            };
+            push_tile(SnowTileMesh {
+                key: 1,
+                vertices: vec![vertex(-9., -9.), vertex(0., 9.), vertex(9., -9.)],
+                indices: vec![0, 1, 2],
+                bounds_min: [-9., -9., 0.],
+                bounds_max: [9., 9., 0.],
+            });
+            let before = SCENE_PASSES.load(Ordering::Relaxed);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
+            finish_frame(&context, &rtv);
+            assert_eq!(SCENE_PASSES.load(Ordering::Relaxed), before);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), Some(&dsv));
+            context.ClearRenderTargetView(&rtv, &[0.0; 4]);
+            context.ClearDepthStencilView(&dsv, D3D11_CLEAR_DEPTH.0 as u32, 0.0, 0);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            color.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            let center_rgb = || {
+                context.CopyResource(&staging, &color);
+                let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut data))
+                    .unwrap();
+                let offset = 32 * data.RowPitch as usize + 32 * 4;
+                let rgb = data.pData.cast::<u8>().add(offset).cast::<[u8; 3]>().read();
+                context.Unmap(&staging, 0);
+                rgb
+            };
+            finish_frame(&context, &rtv);
+            finish_frame(&context, &rtv);
+            assert_eq!(SCENE_PASSES.load(Ordering::Relaxed), before + 1);
+            assert_eq!(LAST_DRAWN_TILES.load(Ordering::Relaxed), 1);
+            assert_ne!(center_rgb(), [0; 3]);
+            sync(false);
+            sync(true);
+            context.ClearRenderTargetView(&rtv, &[0.0; 4]);
+            context.ClearDepthStencilView(&dsv, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
+            finish_frame(&context, &rtv);
+            assert_eq!(LAST_DRAWN_TILES.load(Ordering::Relaxed), 1);
+            assert_eq!(center_rgb(), [0; 3]);
+            shutdown();
+        }
+    }
+
     #[test]
     fn snow_hooks_follow_restored_d3d11_context_state() {
+        let _guard = GPU_TEST.lock();
         unsafe {
             let mut device = None;
             let mut context = None;
